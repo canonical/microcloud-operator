@@ -132,3 +132,30 @@ DPU problems never block the unit. It adds them to its status instead, for examp
 * `cannot pair DPU <name>` or `cannot pair DPUs; see juju debug-log`: the LXD call failed.
 
 The `lxd_dpu` interface has no application data. Each unit publishes `member` (its LXD member name), `cluster-address` (the host's selected cluster address, which LXD advertises in join tokens and the only source the DPU agents accept) and `tokens` (the secret ID per DPU unit waiting to join). Each DPU unit publishes `name`, `host`, `address` and, once joined, `joined`. The `microcloud-dpu` README describes both sides.
+
+## NUMA-steered Ceph OSDs
+
+On a host with a network card on each NUMA node, each Ceph OSD can keep its traffic on the card attached to its disk's NUMA node. The machine's deployment does the networking: for each NUMA node and Ceph network, it puts one address on `lo`, inside a /64 that belongs to that node, and routes it through that node's card. Those addresses have a preferred lifetime of 0, so the kernel never picks them as a source address on its own. The charm manages no addresses or routes for this. It only binds the OSDs.
+
+Give the charm each NUMA node's /64, one map per Ceph network:
+
+```sh
+juju config microcloud \
+  ceph-public-numa-networks='{"0": "fd00:0:0:401::/64", "1": "fd00:0:0:402::/64"}' \
+  ceph-internal-numa-networks='{"0": "fd00:0:0:301::/64", "1": "fd00:0:0:302::/64"}'
+```
+
+In MAAS, name each node's subnet after its space with a `-numa<N>` suffix, such as `ceph-access-numa0` or `ceph-internal-numa1`, so that the maps can be read from MAAS.
+
+On each unit, the address on `lo` inside a node's /64 is that node's steered address. For each OSD whose disk is on a node with steered addresses, the charm sets these Ceph options and restarts the OSD, one at a time and only while every other OSD is up:
+
+| Option | Value |
+|---|---|
+| `public_addr` | The steered address in `ceph-public-numa-networks` |
+| `cluster_addr` | The steered address in `ceph-internal-numa-networks` |
+| `osd_numa_node` | The disk's NUMA node (a disk with no NUMA information counts as node 0) |
+| `ms_bind_before_connect` | `true`, for every OSD, so that outgoing connections also leave from the bound address |
+
+Any other OSD binds the unsteered addresses of `ceph-public-network` and `ceph-internal-network`: the ones the charm derives in them or, with `preconfigured-service-addresses`, the /128s it selects on `lo`. A unit whose host has no steered address reports `NUMA steering disabled on <host>` in its status. The charm checks `lo` again on every `update-status`, so it binds an address that the machine's deployment adds later.
+
+Ceph reports an OSD whose public address is outside `public_network` as unreachable (`OSD_UNREACHABLE`, a `HEALTH_ERR`). `public_network` is fixed when the cluster forms, and today it is the unsteered /64 of `ceph-public-network`. While it doesn't cover the NUMA /64s, the OSDs keep the unsteered public address, still bind their steered cluster address and NUMA node, and the status says so. Once `public_network` covers them, the charm also pins the Ceph manager and metadata server on each unit to the unsteered public address. Without that pin, Ceph would bind them to the newest address on `lo` in its networks, which is a steered one.
