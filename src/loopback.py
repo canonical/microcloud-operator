@@ -66,6 +66,22 @@ def select_provisioned(
     return {network: found[0] for network, found in matches.items()}
 
 
+def host_addresses() -> dict[str, set[ipaddress.IPv6Address]]:
+    """Return this machine's global IPv6 addresses, by interface."""
+    addresses: dict[str, set[ipaddress.IPv6Address]] = {}
+    for link in _links():
+        for addr in link.get("addr_info", []):
+            # "ip" leaves an empty object for each address the scope filter hides.
+            if addr.get("family") != "inet6" or addr.get("scope") != "global":
+                continue
+            try:
+                address = ipaddress.IPv6Address(addr.get("local", ""))
+            except ValueError:
+                continue
+            addresses.setdefault(link.get("ifname", ""), set()).add(address)
+    return addresses
+
+
 def reachable(source: str, target: str) -> bool:
     """Return True if ``target`` answers a ping sent from ``source``.
 
