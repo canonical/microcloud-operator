@@ -89,6 +89,7 @@ import lxd_proxy
 import microcloud
 import session
 import snap
+import steering
 import storage_health
 from cluster import (
     MODE_MEMBER,
@@ -177,6 +178,8 @@ class MicroCloudCharm(ops.CharmBase):
         self._status_held = False
         # Problems with this unit's DPUs, reported in its status.
         self._dpu_notes: list[str] = []
+        # Added to the active status when this host deploys without NUMA steering.
+        self._steering_note = ""
 
         self._cos_agent = COSAgentProvider(
             self,
@@ -381,6 +384,11 @@ class MicroCloudCharm(ops.CharmBase):
         problem = self._network.resolve_service_networks()
         if problem:
             self.unit.status = self._problem_status(problem)
+            return
+
+        _, problem = steering.numa_networks(self.config)
+        if problem:
+            self.unit.status = ops.BlockedStatus(problem)
             return
 
         # Before anything names these addresses: MicroCloud looks for them on
@@ -941,7 +949,7 @@ class MicroCloudCharm(ops.CharmBase):
                     # Not while a join is in flight: MicroCloud adds the disks
                     # and creates the pools after the systems have joined.
                     if not problem and not self._join_pending and current is None:
-                        problem = self._storage_problem()
+                        problem = self._storage_problem() or self._osd_steering_problem()
                     if not problem:
                         problem = self._reconcile_dpus()
                 else:
@@ -1205,6 +1213,79 @@ class MicroCloudCharm(ops.CharmBase):
 
         return paths, None
 
+    def _osd_steering_problem(self) -> str | None:
+        """Bind this unit's OSDs to their NUMA node's addresses, if asked to.
+
+        The NUMA network maps name each node's /64; this host's steered
+        address for a node is the one on "lo" inside it. Restarts each OSD
+        whose options change, one at a time, and only while every other OSD
+        is up. Returns a problem to block on, or None.
+        """
+        maps, problem = steering.numa_networks(self.config)
+        if problem or not maps or not self.config.get("snap-channel-microceph", ""):
+            return problem
+
+        hostname = microcloud.hostname()
+        unsteered = steering.Addresses(
+            self._network.space_address("ceph-public"),
+            self._network.space_address("ceph-internal"),
+        )
+        if not unsteered.public or not unsteered.cluster:
+            # Not known yet, or neither an option nor a binding gives one.
+            return (
+                "NUMA steering needs the unsteered Ceph addresses: set ceph-public-network "
+                "and ceph-internal-network, or bind ceph-public and ceph-internal"
+            )
+
+        try:
+            steered, problem = steering.steered_addresses(
+                maps, loopback.host_addresses().get("lo", set())
+            )
+            if problem:
+                return problem
+            if not steered:
+                # The machine's deployment found no card per NUMA node.
+                self._steering_note = f"NUMA steering disabled on {hostname}"
+
+            disks = steering.local_disks(hostname)
+            if not disks:
+                return None
+            wanted = steering.bindings(steered, unsteered, disks)
+
+            dump = steering.config_dump()
+            steering.ensure_bind_before_connect(dump)
+            pending = steering.changes(
+                wanted,
+                steering.osd_options(dump, sorted(disks)),
+                {osd: steering.runs_bind_before_connect(osd) for osd in disks},
+            )
+            for osd, change in pending.items():
+                down = [other for other in steering.down_osds() if other != osd]
+                if down:
+                    self._hold_status(
+                        ops.WaitingStatus(
+                            f"Waiting for osd.{down[0]} to be up to restart osd.{osd}"
+                        )
+                    )
+                    return None
+                # Another unit may be restarting one of its OSDs at the same time.
+                if not steering.ok_to_stop(osd):
+                    self._hold_status(
+                        ops.WaitingStatus(f"Waiting for Ceph to allow restarting osd.{osd}")
+                    )
+                    return None
+                steering.apply(osd, change)
+                steering.restart(osd)
+                logger.info(
+                    "Restarted osd.%d with %s%s",
+                    osd,
+                    change.set,
+                    f", without {', '.join(change.remove)}" if change.remove else "",
+                )
+        except (steering.SteeringError, loopback.LoopbackError) as exc:
+            return f"Cannot steer the Ceph OSDs: {exc}"
+        return None
+
     def _storage_problem(self) -> str | None:
         """Return what storage attached to this unit is missing from the cluster, or None.
 
@@ -1311,6 +1392,9 @@ class MicroCloudCharm(ops.CharmBase):
             warning = self._control_plane.coverage_warning()
             if warning:
                 message += f"; {warning}"
+
+        if self._steering_note:
+            message += f"; {self._steering_note}"
 
         self.unit.status = ops.ActiveStatus(message)
 
