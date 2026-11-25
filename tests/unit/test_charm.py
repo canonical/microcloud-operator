@@ -4120,3 +4120,75 @@ class TestTransientProblems:
 
         self._hook(stub, problem, now=1500.0)
         assert stub.unit.status == ops.WaitingStatus(problem)
+
+
+# ---------------------------------------------------------------------------
+# dpus relation
+# ---------------------------------------------------------------------------
+
+
+class TestDPUs:
+    def _stub(self):
+        from charm import MicroCloudCharm
+        from dpu_relation import DPURelation
+
+        stub = MagicMock(spec=MicroCloudCharm)
+        stub._dpus = MagicMock(spec=DPURelation)
+        stub._network = MagicMock(spec=UnitNetwork)
+        stub._network.bind_address.return_value = "fd2b:5d1a:7c93:101::10"
+        return stub
+
+    def test_an_expired_join_token_reconciles(self):
+        from charm import MicroCloudCharm
+
+        stub = self._stub()
+        stub._dpus.expired.return_value = True
+        MicroCloudCharm._on_secret_expired(stub, MagicMock())
+        stub._reconcile.assert_called_once()
+
+    def test_another_expired_secret_is_left_alone(self):
+        from charm import MicroCloudCharm
+
+        stub = self._stub()
+        stub._dpus.expired.return_value = False
+        MicroCloudCharm._on_secret_expired(stub, MagicMock())
+        stub._reconcile.assert_not_called()
+
+    def test_pairs_dpus_with_the_member_name_and_cluster_address(self):
+        import lxd_cluster
+        from charm import MicroCloudCharm
+
+        stub = self._stub()
+        with patch.object(lxd_cluster, "own_name", return_value="node-1"):
+            assert MicroCloudCharm._reconcile_dpus(stub) is None
+        stub._dpus.reconcile.assert_called_once_with("node-1", "fd2b:5d1a:7c93:101::10")
+
+    def test_an_lxd_error_does_not_block_the_unit(self):
+        import lxd_cluster
+        from charm import MicroCloudCharm
+
+        stub = self._stub()
+        stub._dpus.reconcile.side_effect = lxd_cluster.LXDClusterError("Not Found")
+        with patch.object(lxd_cluster, "own_name", return_value="node-1"):
+            assert MicroCloudCharm._reconcile_dpus(stub) is None
+
+    def test_an_lxd_that_does_not_answer_waits(self):
+        import lxd_cluster
+        from charm import MicroCloudCharm
+
+        stub = self._stub()
+        down = lxd_cluster.LXDClusterUnavailableError("connection refused")
+        with patch.object(lxd_cluster, "own_name", side_effect=down):
+            problem = MicroCloudCharm._reconcile_dpus(stub)
+        assert isinstance(problem, Transient)
+        stub._dpus.reconcile.assert_not_called()
+
+    def test_another_member_name_error_blocks(self):
+        import lxd_cluster
+        from charm import MicroCloudCharm
+
+        stub = self._stub()
+        bad = lxd_cluster.LXDClusterError("Unexpected response for /1.0: no server name")
+        with patch.object(lxd_cluster, "own_name", side_effect=bad):
+            problem = MicroCloudCharm._reconcile_dpus(stub)
+        assert problem and not isinstance(problem, Transient)
