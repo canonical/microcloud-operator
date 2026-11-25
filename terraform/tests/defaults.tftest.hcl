@@ -161,6 +161,19 @@ run "rejects_a_channel_without_a_risk" {
   expect_failures = [var.channel]
 }
 
+run "accepts_a_dpus_binding" {
+  command = plan
+
+  variables {
+    endpoint_bindings = [{ endpoint = "dpus", space = "microcloud-internal" }]
+  }
+
+  assert {
+    condition     = length(juju_application.microcloud.endpoint_bindings) == 1
+    error_message = "the dpus endpoint should be bindable"
+  }
+}
+
 run "rejects_an_unknown_endpoint" {
   command = plan
 
@@ -262,5 +275,10 @@ run "endpoints_use_the_cc008_shape" {
       output.requires.orchestrator.name == "cloud"
     )
     error_message = "members and orchestrator should be exposed for relating member applications"
+  }
+
+  assert {
+    condition     = output.provides.dpus.endpoint == "dpus"
+    error_message = "dpus should be exposed for relating microcloud-dpu"
   }
 }
