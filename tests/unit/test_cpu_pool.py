@@ -12,6 +12,7 @@ import pytest
 
 import cpu_planner
 import cpu_pool
+import cpu_pool_monitor
 
 
 def _irq_plan():
@@ -341,8 +342,15 @@ def test_verify_service_inherits_memory_nodes_only_without_cpuset_delegation(
 def test_verify_rejects_an_effective_cpu_set_that_differs_from_the_plan(tmp_path, monkeypatch):
     _prepare_verification(tmp_path, monkeypatch, cpu_set="0-2")
 
-    with pytest.raises(cpu_pool.CPUPoolError, match="effective CPU set differs"):
+    with pytest.raises(cpu_pool.CPUPoolError, match="effective CPU set differs") as exc:
         cpu_pool.verify(_plan())
+
+    assert exc.value.status == {
+        "group": "microceph",
+        "reason": "effective CPU set differs from plan",
+        "desired_cpus": "0,1",
+        "effective_cpus": "0,1,2",
+    }
 
 
 def test_verify_rejects_lxd_scope_outside_its_quota_slice(tmp_path, monkeypatch):
@@ -447,7 +455,10 @@ def test_verify_irq_policy_reports_effective_affinity_mismatch(tmp_path, monkeyp
 
     verified = cpu_pool.verify_irq_policy(_irq_plan(), state)
 
-    assert "IRQ 42 effective affinity falls outside the CPU pool policy" in verified.limitations
+    assert (
+        "IRQ 42 effective affinity 0 falls outside requested affinity 6,7; migration may be pending"
+        in (verified.limitations)
+    )
 
 
 def test_restore_irq_policy_restores_previous_masks(tmp_path, monkeypatch):
@@ -540,6 +551,37 @@ def test_apply_irq_policy_reports_unsteerable_irq(tmp_path, monkeypatch):
 
     assert any("IRQ 42 cannot be steered" in limitation for limitation in state.limitations)
     assert not next(mask for mask in state.masks if mask.irq == 42).applied
+
+
+def test_monitor_reports_unsteerable_irq_without_hiding_drift(tmp_path, monkeypatch):
+    irq_root = _prepare_irq_files(tmp_path, monkeypatch)
+    write_affinity = cpu_pool._write_irq_affinity
+
+    def write(irq, affinity):
+        if irq == 42:
+            raise cpu_pool.CPUPoolError("Cannot set affinity") from OSError(
+                errno.EINVAL, "managed IRQ"
+            )
+        write_affinity(irq, affinity)
+
+    monkeypatch.setattr(cpu_pool, "_write_irq_affinity", write)
+    state = cpu_pool.apply_irq_policy(_irq_plan())
+    for irq in (40, 41):
+        (irq_root / str(irq) / "effective_affinity_list").write_text("0\n")
+    verified = cpu_pool.verify_irq_policy(_irq_plan(), state)
+    assert not any("requested affinity differs" in item for item in verified.limitations)
+
+    plan_path = tmp_path / "plan.json"
+    cpu_pool.write_monitor_plan(_irq_plan(), plan_path, state)
+    monkeypatch.setattr(cpu_pool, "verify", lambda plan: None)
+    result = cpu_pool_monitor.check_once(plan_path)
+    assert result["state"] == "ok"
+    assert any("IRQ 42 cannot be steered" in item for item in result["warnings"])
+
+    (irq_root / "42/smp_affinity_list").write_text("6-7\n")
+    result = cpu_pool_monitor.check_once(plan_path)
+    assert result["state"] == "error"
+    assert "IRQ 42 affinity changed" in result["reason"]
 
 
 def test_apply_irq_policy_reports_read_only_managed_irq(tmp_path, monkeypatch):

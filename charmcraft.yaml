@@ -93,6 +93,8 @@ parts:
       python3 tools/fetch-dashboards.py
       python3 tools/fetch-alert-rules.py
       craftctl default
+      install -D -m 0644 src/cpu_pool_monitor.service \
+        "$CRAFT_PART_INSTALL/src/cpu_pool_monitor.service"
 
 peers:
   cluster:
