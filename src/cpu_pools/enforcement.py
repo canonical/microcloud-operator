@@ -11,6 +11,7 @@ import snap
 from . import planner as cpu_planner
 from .common import _SNAP_GROUPS, _format_ids, _parse_ids, _run
 from .common import CPUPoolError as CPUPoolError
+from .state import MonitorPlan
 
 _CGROUP_ROOT = Path("/sys/fs/cgroup")
 _SYSTEMD_UNIT_DIR = Path("/etc/systemd/system")
@@ -30,7 +31,7 @@ class PoolSpec:
 
 
 def _pool_specs(
-    plan: cpu_planner.CPUPlan,
+    plan: cpu_planner.CPUPlan | MonitorPlan,
 ) -> tuple[PoolSpec, ...]:
     pools = {pool.name: pool for pool in plan.pools}
     if len(pools) != len(plan.pools):
@@ -251,7 +252,7 @@ def _verify_lxd_scope(
             raise CPUPoolError(f"LXD managed cgroup {path.parent} exceeds its CPU pool boundary")
 
 
-def verify(plan: cpu_planner.CPUPlan) -> None:
+def verify(plan: cpu_planner.CPUPlan | MonitorPlan) -> None:
     """Verify effective CPU/memory boundaries and active snap service membership."""
     for spec in _pool_specs(plan):
         dropin_path = _dropin_path(spec.quota_group)
