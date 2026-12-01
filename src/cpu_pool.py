@@ -3,8 +3,12 @@
 
 """Apply and verify the host CPU pools planned for snap services."""
 
+import errno
+import os
 import re
+import stat
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 import cpu_planner
@@ -14,6 +18,13 @@ _CGROUP_ROOT = Path("/sys/fs/cgroup")
 _SYSTEMD_UNIT_DIR = Path("/etc/systemd/system")
 _DROPIN_NAME = "50-microcloud-cpu-pool.conf"
 _DROPIN_MARKER = "# Managed by microcloud-operator host CPU pools."
+_SYSFS_ROOT = Path("/sys")
+_PROC_ROOT = Path("/proc")
+_IRQ_ROOT = Path("/proc/irq")
+_IRQ_MANAGER_UNITS = (
+    ("irqbalance.service", "irqbalance"),
+    ("tuned.service", "tuned"),
+)
 _SNAP_GROUPS = {
     "microceph": ("cephcpu", "microceph"),
     "microovn": ("ovncpu", "microovn"),
@@ -24,6 +35,24 @@ _ID_RANGE = re.compile(r"([0-9]+)(?:-([0-9]+))?")
 
 class CPUPoolError(Exception):
     """Raised when a host CPU pool cannot be applied or verified."""
+
+
+@dataclass(frozen=True)
+class IRQMask:
+    """The original and requested affinities for one device IRQ."""
+
+    irq: int
+    previous: str
+    requested: str
+    applied: bool
+
+
+@dataclass(frozen=True)
+class IRQPolicyState:
+    """Saved IRQ affinities and limitations reported while applying the policy."""
+
+    masks: tuple[IRQMask, ...]
+    limitations: tuple[str, ...]
 
 
 def _format_ids(ids: tuple[int, ...], source: str) -> str:
@@ -319,3 +348,373 @@ def verify(plan: cpu_planner.CPUPlan) -> None:
         _verify_service_membership(snap_name, slice_path, expected_nodes)
         if name == "lxd":
             _verify_lxd_scope(slice_path, expected_cpus, expected_nodes)
+
+
+def _read_irq_ids(path: Path, source: str) -> frozenset[int]:
+    try:
+        value = path.read_text().strip()
+    except OSError as exc:
+        raise CPUPoolError(f"Cannot read {source}: {exc}") from exc
+    return _parse_ids(value, source)
+
+
+def _check_irq_managers() -> None:
+    for unit, process_name in _IRQ_MANAGER_UNITS:
+        active_state = _run(["systemctl", "show", "--property=ActiveState", "--value", unit])
+        unit_file_state = _run(["systemctl", "show", "--property=UnitFileState", "--value", unit])
+        if active_state == "active" or unit_file_state in {
+            "enabled",
+            "enabled-runtime",
+            "linked",
+            "linked-runtime",
+            "generated",
+            "indirect",
+            "alias",
+        }:
+            raise CPUPoolError(f"Conflicting IRQ manager is configured: {unit}")
+
+        try:
+            processes = _PROC_ROOT.iterdir()
+            for process in processes:
+                if not process.name.isdecimal():
+                    continue
+                try:
+                    name = (process / "comm").read_text().strip()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise CPUPoolError(
+                        f"Cannot inspect process {process.name} for IRQ manager {process_name}: {exc}"
+                    ) from exc
+                if name == process_name:
+                    raise CPUPoolError(
+                        f"Conflicting IRQ manager process is running: {process_name}"
+                    )
+        except OSError as exc:
+            raise CPUPoolError(f"Cannot inspect running IRQ managers: {exc}") from exc
+
+    _check_default_irq_affinity()
+
+
+def _read_default_irq_affinity() -> frozenset[int]:
+    affinity_list = _IRQ_ROOT / "default_smp_affinity_list"
+    try:
+        value = affinity_list.read_text().strip()
+    except FileNotFoundError:
+        affinity_mask = _IRQ_ROOT / "default_smp_affinity"
+        try:
+            value = affinity_mask.read_text().strip()
+        except OSError as exc:
+            raise CPUPoolError(f"Cannot read default IRQ affinity: {exc}") from exc
+        words = value.split(",")
+        if not words or any(not re.fullmatch(r"[0-9a-fA-F]+", word) for word in words):
+            raise CPUPoolError(f"Invalid default IRQ affinity mask: {value!r}")
+
+        cpus = set()
+        for word_index, word in enumerate(reversed(words)):
+            mask = int(word, 16)
+            cpus.update(word_index * 32 + bit for bit in range(32) if mask & (1 << bit))
+        if not cpus:
+            raise CPUPoolError("Default IRQ affinity mask is empty")
+        return frozenset(cpus)
+    except OSError as exc:
+        raise CPUPoolError(f"Cannot read default IRQ affinity: {exc}") from exc
+    return _parse_ids(value, str(affinity_list))
+
+
+def _check_default_irq_affinity() -> None:
+    possible_path = _SYSFS_ROOT / "devices/system/cpu/possible"
+    possible = _read_irq_ids(possible_path, str(possible_path))
+    default = _read_default_irq_affinity()
+    if default != possible:
+        raise CPUPoolError(
+            "Conflicting system-wide IRQ affinity policy differs from possible CPUs"
+        )
+
+
+def _device_sysfs_path(device: cpu_planner.Device, *, block: bool) -> Path:
+    try:
+        sysfs_devices = (_SYSFS_ROOT / "devices").resolve(strict=True)
+    except OSError as exc:
+        raise CPUPoolError(f"Cannot resolve sysfs devices: {exc}") from exc
+    if block:
+        try:
+            info = os.stat(device.name)
+        except OSError as exc:
+            raise CPUPoolError(
+                f"Cannot inspect configured OSD device {device.name}: {exc}"
+            ) from exc
+        if not stat.S_ISBLK(info.st_mode):
+            raise CPUPoolError(f"Configured OSD device {device.name} is not a block device")
+        path = _SYSFS_ROOT / "dev/block" / f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}"
+    else:
+        if not device.name or Path(device.name).name != device.name or device.name in (".", ".."):
+            raise CPUPoolError(f"Invalid configured network device: {device.name!r}")
+        path = _SYSFS_ROOT / "class/net" / device.name / "device"
+
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as exc:
+        raise CPUPoolError(f"Cannot resolve configured device {device.name}: {exc}") from exc
+    if not resolved.is_relative_to(sysfs_devices):
+        raise CPUPoolError(f"Configured device {device.name} resolves outside sysfs devices")
+    return resolved
+
+
+def _device_irqs(device: cpu_planner.Device, *, block: bool) -> tuple[int, ...]:
+    device_path = _device_sysfs_path(device, block=block)
+    sysfs_devices = (_SYSFS_ROOT / "devices").resolve(strict=True)
+    for parent in (device_path, *device_path.parents):
+        if not parent.is_relative_to(sysfs_devices):
+            break
+        irq_directory = parent / "msi_irqs"
+        try:
+            irqs = {int(path.name) for path in irq_directory.iterdir()}
+        except FileNotFoundError:
+            irqs = set()
+        except (OSError, ValueError) as exc:
+            raise CPUPoolError(
+                f"Cannot inspect IRQs for configured device {device.name}: {exc}"
+            ) from exc
+        steerable_irqs = tuple(sorted(irq for irq in irqs if irq > 0))
+        if steerable_irqs:
+            return steerable_irqs
+
+        irq_path = parent / "irq"
+        try:
+            irq_value = irq_path.read_text().strip()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise CPUPoolError(
+                f"Cannot inspect IRQ for configured device {device.name}: {exc}"
+            ) from exc
+        if not re.fullmatch(r"[0-9]+", irq_value):
+            raise CPUPoolError(f"Invalid IRQ for configured device {device.name}: {irq_value!r}")
+        if int(irq_value) > 0:
+            return (int(irq_value),)
+    return ()
+
+
+def _irq_assignments(plan: cpu_planner.CPUPlan) -> tuple[dict[int, str], tuple[str, ...]]:
+    pools = {pool.name: pool for pool in plan.pools}
+    if len(pools) != len(plan.pools):
+        raise CPUPoolError("CPU plan contains duplicate pools")
+    if set(pools) - {"housekeeping", *_SNAP_GROUPS}:
+        raise CPUPoolError("CPU plan contains an unsupported pool")
+
+    devices = []
+    if "microceph" in pools:
+        devices.extend((device, True) for device in plan.topology.osd_devices)
+    devices.extend((device, False) for device in plan.topology.ovn_devices)
+    if not devices:
+        return {}, ()
+
+    housekeeping = pools.get("housekeeping")
+    if housekeeping is None:
+        raise CPUPoolError("CPU plan does not contain a housekeeping pool")
+    housekeeping_by_node = dict(housekeeping.cpu_ids_by_numa)
+    if len(housekeeping_by_node) != len(housekeeping.cpu_ids_by_numa):
+        raise CPUPoolError("Housekeeping pool contains duplicate NUMA nodes")
+
+    assignments: dict[int, str] = {}
+    limitations = []
+    for device, is_block in devices:
+        cpus = housekeeping_by_node.get(device.numa_node, ())
+        if not cpus:
+            raise CPUPoolError(f"No housekeeping CPUs are planned on NUMA node {device.numa_node}")
+        affinity = _format_ids(cpus, f"housekeeping CPUs on NUMA node {device.numa_node}")
+        irqs = _device_irqs(device, block=is_block)
+        if not irqs:
+            limitations.append(f"No steerable IRQs were found for configured device {device.name}")
+        for irq in irqs:
+            previous = assignments.setdefault(irq, affinity)
+            if previous != affinity:
+                raise CPUPoolError(
+                    f"IRQ {irq} is shared by devices with different housekeeping CPU sets"
+                )
+    return assignments, tuple(limitations)
+
+
+def _irq_affinity_path(irq: int, filename: str) -> Path:
+    if (
+        type(irq) is not int
+        or irq <= 0
+        or filename
+        not in (
+            "smp_affinity_list",
+            "effective_affinity_list",
+        )
+    ):
+        raise CPUPoolError("Invalid IRQ affinity control")
+    return _IRQ_ROOT / str(irq) / filename
+
+
+def _write_irq_affinity(irq: int, affinity: str) -> None:
+    _parse_ids(affinity, f"IRQ {irq} affinity")
+    path = _irq_affinity_path(irq, "smp_affinity_list")
+    try:
+        path.write_text(f"{affinity}\n")
+    except OSError as exc:
+        raise CPUPoolError(f"Cannot set affinity for IRQ {irq}: {exc}") from exc
+
+
+def _irq_affinity_is_read_only(irq: int) -> bool:
+    try:
+        return not _irq_affinity_path(irq, "smp_affinity_list").stat().st_mode & 0o222
+    except OSError:
+        return False
+
+
+def _rollback_irq_masks(masks: list[tuple[int, str]]) -> tuple[str, ...]:
+    errors = []
+    for irq, affinity in reversed(masks):
+        try:
+            _write_irq_affinity(irq, affinity)
+        except CPUPoolError as exc:
+            errors.append(str(exc))
+    return tuple(errors)
+
+
+def apply_irq_policy(
+    plan: cpu_planner.CPUPlan, previous: IRQPolicyState | None = None
+) -> IRQPolicyState:
+    """Steer configured device IRQs to local housekeeping CPUs and save prior masks."""
+    assignments, initial_limitations = _irq_assignments(plan)
+    if not assignments:
+        return IRQPolicyState((), initial_limitations)
+
+    _check_irq_managers()
+    previous_masks = {mask.irq: mask for mask in previous.masks} if previous else {}
+    if len(previous_masks) != (len(previous.masks) if previous else 0):
+        raise CPUPoolError("Previous IRQ policy contains duplicate IRQs")
+    if set(previous_masks) - set(assignments):
+        raise CPUPoolError("Previous IRQ policy contains IRQs outside the current plan")
+
+    planned_masks = []
+    entry_affinities = {}
+    limitations = list(initial_limitations)
+    for irq, requested in sorted(assignments.items()):
+        affinity_path = _irq_affinity_path(irq, "smp_affinity_list")
+        current = _read_irq_ids(affinity_path, str(affinity_path))
+        entry_affinities[irq] = _format_ids(tuple(sorted(current)), f"IRQ {irq} affinity")
+
+        previous_mask = previous_masks.get(irq)
+        if previous_mask is not None:
+            previous_requested = _parse_ids(
+                previous_mask.requested, f"previous IRQ {irq} affinity"
+            )
+            previous_original = _parse_ids(previous_mask.previous, f"previous IRQ {irq} affinity")
+            if current != previous_requested and not (
+                not previous_mask.applied and current == previous_original
+            ):
+                raise CPUPoolError(f"IRQ {irq} affinity changed outside the CPU pool policy")
+            original = previous_mask.previous
+        else:
+            original = _format_ids(tuple(sorted(current)), f"previous IRQ {irq} affinity")
+        requested_ids = _parse_ids(requested, f"requested IRQ {irq} affinity")
+        planned_masks.append(IRQMask(irq, original, requested, current == requested_ids))
+
+    masks = []
+    changed = []
+    for mask in planned_masks:
+        if mask.applied:
+            masks.append(mask)
+            continue
+        try:
+            _write_irq_affinity(mask.irq, mask.requested)
+            changed.append((mask.irq, entry_affinities[mask.irq]))
+            masks.append(IRQMask(mask.irq, mask.previous, mask.requested, True))
+        except CPUPoolError as exc:
+            cause = exc.__cause__
+            unsteerable = isinstance(cause, OSError) and (
+                cause.errno in (errno.EINVAL, errno.EIO, errno.ENXIO, errno.EOPNOTSUPP)
+                or (
+                    cause.errno in (errno.EACCES, errno.EPERM)
+                    and _irq_affinity_is_read_only(mask.irq)
+                )
+            )
+            if unsteerable:
+                limitations.append(f"IRQ {mask.irq} cannot be steered: {cause}")
+                masks.append(mask)
+                continue
+            rollback_errors = _rollback_irq_masks(changed)
+            suffix = f"; rollback failed: {'; '.join(rollback_errors)}" if rollback_errors else ""
+            raise CPUPoolError(f"Cannot apply IRQ policy: {exc}{suffix}") from exc
+
+    return IRQPolicyState(tuple(masks), tuple(dict.fromkeys(limitations)))
+
+
+def verify_irq_policy(plan: cpu_planner.CPUPlan, state: IRQPolicyState) -> IRQPolicyState:
+    """Verify requested and effective IRQ affinities, returning any limitations."""
+    assignments, mapping_limitations = _irq_assignments(plan)
+    state_masks = {mask.irq: mask for mask in state.masks}
+    if len(state_masks) != len(state.masks) or set(assignments) != set(state_masks):
+        raise CPUPoolError("IRQ mapping changed since the policy was applied")
+    _check_irq_managers()
+
+    limitations = list(state.limitations)
+    limitations.extend(mapping_limitations)
+    for irq, requested in sorted(assignments.items()):
+        if state_masks[irq].requested != requested:
+            raise CPUPoolError("IRQ policy differs from the applied CPU pool plan")
+        requested_path = _irq_affinity_path(irq, "smp_affinity_list")
+        effective_path = _irq_affinity_path(irq, "effective_affinity_list")
+        try:
+            requested_ids = _read_irq_ids(requested_path, str(requested_path))
+        except CPUPoolError as exc:
+            limitations.append(str(exc))
+        else:
+            if requested_ids != _parse_ids(requested, f"requested IRQ {irq} affinity"):
+                limitations.append(
+                    f"IRQ {irq} requested affinity differs from the CPU pool policy"
+                )
+
+        try:
+            effective_ids = _read_irq_ids(effective_path, str(effective_path))
+        except CPUPoolError as exc:
+            limitations.append(f"Cannot verify effective affinity for IRQ {irq}: {exc}")
+        else:
+            requested_ids = _parse_ids(requested, f"requested IRQ {irq} affinity")
+            if not effective_ids or not effective_ids <= requested_ids:
+                limitations.append(
+                    f"IRQ {irq} effective affinity falls outside the CPU pool policy"
+                )
+
+    return IRQPolicyState(state.masks, tuple(dict.fromkeys(limitations)))
+
+
+def restore_irq_policy(state: IRQPolicyState) -> None:
+    """Restore saved IRQ affinities without overwriting changes made by another owner."""
+    if not state.masks:
+        return
+    if len({mask.irq for mask in state.masks}) != len(state.masks):
+        raise CPUPoolError("IRQ policy contains duplicate IRQs")
+    _check_irq_managers()
+    errors = []
+    for mask in reversed(state.masks):
+        previous = _format_ids(
+            tuple(sorted(_parse_ids(mask.previous, f"previous IRQ {mask.irq} affinity"))),
+            f"previous IRQ {mask.irq} affinity",
+        )
+        requested = _format_ids(
+            tuple(sorted(_parse_ids(mask.requested, f"requested IRQ {mask.irq} affinity"))),
+            f"requested IRQ {mask.irq} affinity",
+        )
+        try:
+            current = _read_irq_ids(
+                _irq_affinity_path(mask.irq, "smp_affinity_list"), f"IRQ {mask.irq} affinity"
+            )
+            if current == _parse_ids(previous, f"previous IRQ {mask.irq} affinity"):
+                continue
+            if not mask.applied:
+                errors.append(f"IRQ {mask.irq} affinity changed outside the CPU pool policy")
+                continue
+            if current != _parse_ids(requested, f"requested IRQ {mask.irq} affinity"):
+                errors.append(f"IRQ {mask.irq} affinity changed outside the CPU pool policy")
+                continue
+            _write_irq_affinity(mask.irq, previous)
+        except CPUPoolError as exc:
+            errors.append(str(exc))
+    if errors:
+        raise CPUPoolError(f"Cannot fully restore IRQ policy: {'; '.join(errors)}")

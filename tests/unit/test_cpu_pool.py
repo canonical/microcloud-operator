@@ -1,12 +1,90 @@
 # Copyright 2026 Canonical Ltd.
 # See LICENSE file for licensing details.
 
+import errno
+import os
+import stat
+from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import call, patch
 
 import pytest
 
 import cpu_planner
 import cpu_pool
+
+
+def _irq_plan():
+    plan = _plan()
+    constraints = replace(
+        plan.topology.constraints,
+        online_cpus=frozenset(range(8)),
+    )
+    topology = replace(
+        plan.topology,
+        constraints=constraints,
+        osd_devices=(cpu_planner.Device("/dev/test-osd", 0),),
+        ovn_devices=(cpu_planner.Device("eth0", 1),),
+    )
+    housekeeping = replace(
+        plan.pools[0],
+        cpu_ids_by_numa=((0, (0, 1)), (1, (6, 7))),
+    )
+    return replace(plan, topology=topology, pools=(housekeeping, *plan.pools[1:]))
+
+
+def _prepare_irq_files(tmp_path, monkeypatch):
+    sysfs_root = tmp_path / "sys"
+    devices = sysfs_root / "devices"
+    possible_cpus = devices / "system/cpu/possible"
+    possible_cpus.parent.mkdir(parents=True)
+    possible_cpus.write_text("0-7\n")
+    block_device = devices / "pci0000:00" / "0000:01:00.0" / "virtio0" / "block" / "sda"
+    block_device.mkdir(parents=True)
+    block_irq_dir = block_device.parents[2] / "msi_irqs"
+    block_irq_dir.mkdir()
+    (block_irq_dir / "40").touch()
+    (block_irq_dir / "41").touch()
+
+    network_device = devices / "pci0000:00" / "0000:02:00.0" / "virtio1"
+    network_device.mkdir(parents=True)
+    network_irq_dir = network_device.parent / "msi_irqs"
+    network_irq_dir.mkdir()
+    (network_irq_dir / "42").touch()
+
+    (sysfs_root / "dev/block").mkdir(parents=True)
+    (sysfs_root / "dev/block/8:0").symlink_to(block_device)
+    network_link = sysfs_root / "class/net/eth0/device"
+    network_link.parent.mkdir(parents=True)
+    network_link.symlink_to(network_device)
+    monkeypatch.setattr(cpu_pool, "_SYSFS_ROOT", sysfs_root)
+
+    proc_root = tmp_path / "proc"
+    irq_root = proc_root / "irq"
+    (irq_root / "default_smp_affinity_list").parent.mkdir(parents=True)
+    (irq_root / "default_smp_affinity_list").write_text("0-7\n")
+    for irq in (40, 41, 42):
+        irq_dir = irq_root / str(irq)
+        irq_dir.mkdir()
+        (irq_dir / "smp_affinity_list").write_text("0-7\n")
+        (irq_dir / "effective_affinity_list").write_text("0-7\n")
+    monkeypatch.setattr(cpu_pool, "_IRQ_ROOT", irq_root)
+    monkeypatch.setattr(cpu_pool, "_PROC_ROOT", proc_root)
+
+    def run(command):
+        return "disabled" if "--property=UnitFileState" in command else "inactive"
+
+    monkeypatch.setattr(cpu_pool, "_run", run)
+
+    real_stat = os.stat
+
+    def fake_stat(path, *args, **kwargs):
+        if str(path) == "/dev/test-osd":
+            return SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=os.makedev(8, 0))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(cpu_pool.os, "stat", fake_stat)
+    return irq_root
 
 
 def _plan():
@@ -297,3 +375,262 @@ def test_verify_rejects_lxd_descendant_outside_its_cpu_pool(tmp_path, monkeypatc
 
     with pytest.raises(cpu_pool.CPUPoolError, match="exceeds its CPU pool boundary"):
         cpu_pool.verify(_plan())
+
+
+def test_apply_irq_policy_uses_housekeeping_cpus_local_to_each_device(tmp_path, monkeypatch):
+    irq_root = _prepare_irq_files(tmp_path, monkeypatch)
+
+    state = cpu_pool.apply_irq_policy(_irq_plan())
+
+    assert {mask.irq: mask.requested for mask in state.masks} == {
+        40: "0,1",
+        41: "0,1",
+        42: "6,7",
+    }
+    assert all(
+        cpu_pool._parse_ids(mask.previous, "previous IRQ affinity") == frozenset(range(8))
+        for mask in state.masks
+    )
+    assert all(mask.applied for mask in state.masks)
+    assert not state.limitations
+    assert cpu_pool._read_irq_ids(
+        irq_root / "40/smp_affinity_list", "test IRQ affinity"
+    ) == frozenset({0, 1})
+    assert cpu_pool._read_irq_ids(
+        irq_root / "42/smp_affinity_list", "test IRQ affinity"
+    ) == frozenset({6, 7})
+
+
+@pytest.mark.parametrize("with_microceph", [False, True])
+def test_network_irq_policy_without_microovn(tmp_path, monkeypatch, with_microceph):
+    irq_root = _prepare_irq_files(tmp_path, monkeypatch)
+    plan = _irq_plan()
+    pools = tuple(
+        pool
+        for pool in plan.pools
+        if pool.name != "microovn" and (with_microceph or pool.name != "microceph")
+    )
+    topology = plan.topology if with_microceph else replace(plan.topology, osd_devices=())
+    plan = replace(plan, pools=pools, topology=topology)
+
+    state = cpu_pool.apply_irq_policy(plan)
+
+    assert {mask.irq for mask in state.masks} == ({40, 41, 42} if with_microceph else {42})
+    assert cpu_pool._read_irq_ids(irq_root / "42/smp_affinity_list", "IRQ 42") == {6, 7}
+    (irq_root / "42/effective_affinity_list").write_text("6\n")
+    monitor_plan = cpu_pool.monitor_plan_from_data(cpu_pool.monitor_plan_data(plan))
+    assert not cpu_pool.check_irq_policy(monitor_plan).errors
+    (irq_root / "42/smp_affinity_list").write_text("0\n")
+    assert any(
+        "IRQ 42 requested affinity differs" in error
+        for error in cpu_pool.check_irq_policy(monitor_plan).errors
+    )
+
+
+def test_verify_irq_policy_accepts_matching_effective_affinity(tmp_path, monkeypatch):
+    irq_root = _prepare_irq_files(tmp_path, monkeypatch)
+    state = cpu_pool.apply_irq_policy(_irq_plan())
+    for irq, affinity in ((40, "0"), (41, "1"), (42, "6")):
+        (irq_root / str(irq) / "effective_affinity_list").write_text(f"{affinity}\n")
+
+    verified = cpu_pool.verify_irq_policy(_irq_plan(), state)
+
+    assert not verified.limitations
+
+
+def test_verify_irq_policy_reports_effective_affinity_mismatch(tmp_path, monkeypatch):
+    irq_root = _prepare_irq_files(tmp_path, monkeypatch)
+    state = cpu_pool.apply_irq_policy(_irq_plan())
+    (irq_root / "40/effective_affinity_list").write_text("0-1\n")
+    (irq_root / "41/effective_affinity_list").write_text("0-1\n")
+    (irq_root / "42/effective_affinity_list").write_text("0\n")
+
+    verified = cpu_pool.verify_irq_policy(_irq_plan(), state)
+
+    assert "IRQ 42 effective affinity falls outside the CPU pool policy" in verified.limitations
+
+
+def test_restore_irq_policy_restores_previous_masks(tmp_path, monkeypatch):
+    irq_root = _prepare_irq_files(tmp_path, monkeypatch)
+    state = cpu_pool.apply_irq_policy(_irq_plan())
+
+    cpu_pool.restore_irq_policy(state)
+
+    assert all(
+        cpu_pool._read_irq_ids(irq_root / str(irq) / "smp_affinity_list", "test IRQ affinity")
+        == frozenset(range(8))
+        for irq in (40, 41, 42)
+    )
+
+
+def test_apply_irq_policy_blocks_irqbalance(tmp_path, monkeypatch):
+    _prepare_irq_files(tmp_path, monkeypatch)
+
+    def run(command):
+        if command[-1] == "irqbalance.service" and "--property=ActiveState" in command:
+            return "active"
+        return "disabled" if "--property=UnitFileState" in command else "inactive"
+
+    monkeypatch.setattr(cpu_pool, "_run", run)
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="Conflicting IRQ manager"):
+        cpu_pool.apply_irq_policy(_irq_plan())
+
+
+def test_apply_irq_policy_blocks_enabled_tuned_manager(tmp_path, monkeypatch):
+    _prepare_irq_files(tmp_path, monkeypatch)
+
+    def run(command):
+        if command[-1] == "tuned.service" and "--property=UnitFileState" in command:
+            return "enabled"
+        return "disabled" if "--property=UnitFileState" in command else "inactive"
+
+    monkeypatch.setattr(cpu_pool, "_run", run)
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="tuned.service"):
+        cpu_pool.apply_irq_policy(_irq_plan())
+
+
+def test_apply_irq_policy_blocks_running_manager_process(tmp_path, monkeypatch):
+    _prepare_irq_files(tmp_path, monkeypatch)
+    proc_root = cpu_pool._PROC_ROOT
+    process = proc_root / "123"
+    process.mkdir()
+    (process / "comm").write_text("irqbalance\n")
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="process is running"):
+        cpu_pool.apply_irq_policy(_irq_plan())
+
+
+def test_apply_irq_policy_blocks_custom_system_wide_affinity(tmp_path, monkeypatch):
+    irq_root = _prepare_irq_files(tmp_path, monkeypatch)
+    (irq_root / "default_smp_affinity_list").write_text("0-3\n")
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="system-wide IRQ affinity"):
+        cpu_pool.apply_irq_policy(_irq_plan())
+
+    assert (irq_root / "40/smp_affinity_list").read_text().strip() == "0-7"
+
+
+def test_apply_irq_policy_saves_nondefault_affinity_for_restore(tmp_path, monkeypatch):
+    irq_root = _prepare_irq_files(tmp_path, monkeypatch)
+    (irq_root / "42/smp_affinity_list").write_text("2\n")
+
+    state = cpu_pool.apply_irq_policy(_irq_plan())
+
+    assert next(mask for mask in state.masks if mask.irq == 42).previous == "2"
+    cpu_pool.restore_irq_policy(state)
+    assert (irq_root / "42/smp_affinity_list").read_text().strip() == "2"
+
+
+def test_apply_irq_policy_reports_unsteerable_irq(tmp_path, monkeypatch):
+    _prepare_irq_files(tmp_path, monkeypatch)
+    write_affinity = cpu_pool._write_irq_affinity
+
+    def write(irq, affinity):
+        if irq == 42:
+            raise cpu_pool.CPUPoolError("Cannot set affinity") from OSError(
+                errno.EINVAL, "managed IRQ"
+            )
+        write_affinity(irq, affinity)
+
+    monkeypatch.setattr(cpu_pool, "_write_irq_affinity", write)
+
+    state = cpu_pool.apply_irq_policy(_irq_plan())
+
+    assert any("IRQ 42 cannot be steered" in limitation for limitation in state.limitations)
+    assert not next(mask for mask in state.masks if mask.irq == 42).applied
+
+
+def test_apply_irq_policy_reports_read_only_managed_irq(tmp_path, monkeypatch):
+    irq_root = _prepare_irq_files(tmp_path, monkeypatch)
+    affinity_path = irq_root / "42/smp_affinity_list"
+    affinity_path.chmod(0o444)
+    write_affinity = cpu_pool._write_irq_affinity
+
+    def write(irq, affinity):
+        if irq == 42:
+            raise cpu_pool.CPUPoolError("Cannot set affinity") from PermissionError(
+                errno.EPERM, "read-only affinity"
+            )
+        write_affinity(irq, affinity)
+
+    monkeypatch.setattr(cpu_pool, "_write_irq_affinity", write)
+
+    state = cpu_pool.apply_irq_policy(_irq_plan())
+
+    assert any("IRQ 42 cannot be steered" in limitation for limitation in state.limitations)
+    assert not next(mask for mask in state.masks if mask.irq == 42).applied
+
+
+def test_restore_irq_policy_does_not_overwrite_an_unapplied_irq(tmp_path, monkeypatch):
+    irq_root = _prepare_irq_files(tmp_path, monkeypatch)
+    write_affinity = cpu_pool._write_irq_affinity
+
+    def write(irq, affinity):
+        if irq == 42:
+            raise cpu_pool.CPUPoolError("Cannot set affinity") from OSError(
+                errno.EINVAL, "managed IRQ"
+            )
+        write_affinity(irq, affinity)
+
+    monkeypatch.setattr(cpu_pool, "_write_irq_affinity", write)
+    state = cpu_pool.apply_irq_policy(_irq_plan())
+    (irq_root / "42/smp_affinity_list").write_text("6-7\n")
+    monkeypatch.setattr(cpu_pool, "_write_irq_affinity", write_affinity)
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="Cannot fully restore IRQ policy"):
+        cpu_pool.restore_irq_policy(state)
+
+    assert cpu_pool._read_irq_ids(
+        irq_root / "42/smp_affinity_list", "test IRQ affinity"
+    ) == frozenset({6, 7})
+
+
+def test_apply_irq_policy_rolls_back_after_unexpected_write_failure(tmp_path, monkeypatch):
+    irq_root = _prepare_irq_files(tmp_path, monkeypatch)
+    write_affinity = cpu_pool._write_irq_affinity
+
+    def write(irq, affinity):
+        if irq == 42:
+            raise cpu_pool.CPUPoolError("Cannot set affinity") from PermissionError(
+                errno.EPERM, "unexpected permission failure"
+            )
+        write_affinity(irq, affinity)
+
+    monkeypatch.setattr(cpu_pool, "_write_irq_affinity", write)
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="Cannot apply IRQ policy"):
+        cpu_pool.apply_irq_policy(_irq_plan())
+
+    assert all(
+        cpu_pool._read_irq_ids(irq_root / str(irq) / "smp_affinity_list", "test IRQ affinity")
+        == frozenset(range(8))
+        for irq in (40, 41)
+    )
+
+
+def test_reapplying_irq_policy_rolls_back_to_entry_affinities(tmp_path, monkeypatch):
+    irq_root = _prepare_irq_files(tmp_path, monkeypatch)
+    plan = _irq_plan()
+    previous = cpu_pool.apply_irq_policy(plan)
+    housekeeping = replace(plan.pools[0], cpu_ids_by_numa=((0, (2, 3)), (1, (6, 7))))
+    updated = replace(plan, pools=(housekeeping, *plan.pools[1:]))
+    write_affinity = cpu_pool._write_irq_affinity
+
+    def fail_second_irq(irq, affinity):
+        if irq == 41 and affinity == "2,3":
+            raise cpu_pool.CPUPoolError("Cannot set affinity")
+        write_affinity(irq, affinity)
+
+    monkeypatch.setattr(cpu_pool, "_write_irq_affinity", fail_second_irq)
+    with pytest.raises(cpu_pool.CPUPoolError, match="Cannot apply IRQ policy"):
+        cpu_pool.apply_irq_policy(updated, previous)
+
+    assert cpu_pool._read_irq_ids(irq_root / "40/smp_affinity_list", "IRQ 40") == {0, 1}
+    assert cpu_pool._read_irq_ids(irq_root / "41/smp_affinity_list", "IRQ 41") == {0, 1}
+
+    monkeypatch.setattr(cpu_pool, "_write_irq_affinity", write_affinity)
+    reapplied = cpu_pool.apply_irq_policy(updated, previous)
+    cpu_pool.restore_irq_policy(reapplied)
+    assert cpu_pool._read_irq_ids(irq_root / "40/smp_affinity_list", "IRQ 40") == set(range(8))
