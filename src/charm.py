@@ -871,7 +871,18 @@ class MicroCloudCharm(ops.CharmBase):
                     self._stored.lxd_join_since = 0.0
                     current = self._open_session()
                     if current is None or microcloud.hostname() not in current.systems:
-                        problem = self._failure_domains.reconcile()
+                        try:
+                            problem = self._failure_domains.reconcile()
+                        except lxd_cluster.LXDClusterError as exc:
+                            # Most likely another member joining, which
+                            # current does not show: a members relation's
+                            # session is in application data only the leader
+                            # can read. The next hook tries again.
+                            logger.info("Cannot read the LXD cluster yet: %s", exc)
+                            self.unit.status = ops.WaitingStatus(
+                                "Waiting for the LXD cluster to answer"
+                            )
+                            return
                     # Cluster-wide, so for the orchestrator's leader alone.
                     if not problem and self._is_orchestrator() and self.unit.is_leader():
                         problem = self._ensure_lxd_proxy()

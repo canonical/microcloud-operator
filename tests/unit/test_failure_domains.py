@@ -5,6 +5,8 @@
 
 from unittest.mock import patch
 
+import pytest
+
 import lxd_cluster
 from failure_domains import FailureDomains
 
@@ -29,12 +31,24 @@ class TestZone:
 
 
 class TestReconcile:
-    def _set(self, members, *, zone="zone-1", set_side_effect=None, own_name="node1"):
+    def _set(
+        self,
+        members,
+        *,
+        zone="zone-1",
+        set_side_effect=None,
+        own_name="node1",
+        members_effect=None,
+    ):
         with (
             _zone(zone),
             patch("failure_domains.microcloud.hostname", return_value="node1"),
             patch("failure_domains.lxd_cluster.own_name", return_value=own_name),
-            patch("failure_domains.lxd_cluster.members", return_value=members),
+            patch(
+                "failure_domains.lxd_cluster.members",
+                return_value=members,
+                side_effect=members_effect,
+            ),
             patch(
                 "failure_domains.lxd_cluster.set_failure_domain", side_effect=set_side_effect
             ) as set_failure_domain,
@@ -81,3 +95,10 @@ class TestReconcile:
         )
 
         assert problem == "Cannot set the failure domain of node1 to 'zone-1': denied"
+
+    def test_raises_when_the_cluster_cannot_be_read(self):
+        """A join elsewhere in the cluster: the charm waits rather than blocks."""
+        error = lxd_cluster.LXDClusterError("Failed getting the address of the cluster leader")
+
+        with pytest.raises(lxd_cluster.LXDClusterError):
+            self._set([], members_effect=error)
