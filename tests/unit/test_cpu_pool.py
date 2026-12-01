@@ -1,0 +1,325 @@
+# Copyright 2026 Canonical Ltd.
+# See LICENSE file for licensing details.
+
+from unittest.mock import call, patch
+
+import pytest
+
+from cpu_pools import enforcement as cpu_pool
+from cpu_pools import planner as cpu_planner
+
+
+def _plan():
+    constraints = cpu_planner.CPUConstraints(
+        present_cpus=frozenset(),
+        online_cpus=frozenset(),
+        parent_effective_cpus=frozenset(),
+        allowed_cpus=frozenset(),
+        isolated_cpus=frozenset(),
+        reserved_cpus=frozenset(),
+        online_nodes=frozenset(),
+        online_memory_nodes=frozenset(),
+        allowed_memory_nodes=frozenset(),
+    )
+    topology = cpu_planner.HostTopology("amd64", (), "", (), (), constraints, (), ())
+
+    def pool(name, node, cpus, memory_nodes):
+        return cpu_planner.CPUPool(
+            name,
+            (),
+            ((node, cpus),) if cpus else (),
+            memory_nodes,
+        )
+
+    return cpu_planner.CPUPlan(
+        "test",
+        1,
+        topology,
+        (
+            pool("housekeeping", 0, (6, 7), ()),
+            pool("lxd", 0, (2, 3), (0,)),
+            pool("microceph", 0, (0, 1), (0,)),
+            pool("microovn", 1, (4, 5), (1,)),
+        ),
+        (),
+        0,
+        0,
+    )
+
+
+def _prepare_verification(
+    tmp_path,
+    monkeypatch,
+    *,
+    partition="root",
+    cpu_set="0-1",
+    service_ok=True,
+    service_cpus=None,
+    service_memory_nodes=None,
+):
+    cgroup_root = tmp_path / "cgroup"
+    systemd_dir = tmp_path / "systemd"
+    monkeypatch.setattr(cpu_pool, "_CGROUP_ROOT", cgroup_root)
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", systemd_dir)
+    group_values = {
+        "cephcpu": ("0-1", "0"),
+        "ovncpu": ("4-5", "1"),
+        "lxdcpu": ("2-3", "0"),
+    }
+    snap_names = {"cephcpu": "microceph", "ovncpu": "microovn", "lxdcpu": "lxd"}
+
+    for quota_group, (cpus, nodes) in group_values.items():
+        slice_dir = cgroup_root / "system.slice" / f"snap.{quota_group}.slice"
+        slice_dir.mkdir(parents=True)
+        (slice_dir / "cpuset.cpus.partition").write_text(partition)
+        (slice_dir / "cpuset.cpus.effective").write_text(
+            cpu_set if quota_group == "cephcpu" else cpus
+        )
+        (slice_dir / "cpuset.cpus.exclusive.effective").write_text(cpus)
+        (slice_dir / "cpuset.mems.effective").write_text(nodes)
+        service_dir = slice_dir / f"snap.{snap_names[quota_group]}.daemon.service"
+        service_dir.mkdir()
+        service_nodes = (
+            service_memory_nodes
+            if snap_names[quota_group] == "microceph" and service_memory_nodes is not None
+            else nodes
+        )
+        service_cpu_set = (
+            service_cpus
+            if snap_names[quota_group] == "microceph" and service_cpus is not None
+            else cpus
+        )
+        (service_dir / "cpuset.cpus.effective").write_text(service_cpu_set)
+        (service_dir / "cpuset.mems.effective").write_text(service_nodes)
+
+    scope_dir = cgroup_root / "system.slice" / "snap.lxdcpu.slice" / "snap.lxd.cpu-pool.scope"
+    scope_dir.mkdir()
+    (scope_dir / "cpuset.cpus.effective").write_text("2-3")
+    (scope_dir / "cpuset.mems.effective").write_text("0")
+    (scope_dir / "cgroup.controllers").write_text("cpuset")
+    (scope_dir / "cgroup.subtree_control").write_text("cpuset")
+    (scope_dir / "lxd").mkdir()
+    (scope_dir / "lxd" / "cpuset.cpus.effective").write_text("2")
+    (scope_dir / "lxd" / "cpuset.mems.effective").write_text("0")
+
+    for quota_group, snap_name, nodes in (
+        ("cephcpu", "microceph", "0"),
+        ("ovncpu", "microovn", "1"),
+        ("lxdcpu", "lxd", "0"),
+    ):
+        dropin = systemd_dir / f"snap.{quota_group}.slice.d" / cpu_pool._DROPIN_NAME
+        dropin.parent.mkdir(parents=True)
+        dropin.write_text(cpu_pool._dropin_contents(nodes))
+
+    def run(command):
+        if "list-units" in command:
+            snap_name = command[-1].split(".")[1]
+            services = f"snap.{snap_name}.daemon.service loaded active running"
+            if snap_name == "lxd":
+                services += "\nsnap.lxd.workaround.service loaded active exited"
+            return services
+        if "--property=ActiveState,UnitFileState" in command:
+            return "ActiveState=inactive\nUnitFileState=disabled"
+        if "--property=MainPID" in command:
+            return "0"
+        unit = command[-1]
+        if unit.endswith(".slice"):
+            return f"/system.slice/{unit}"
+        if unit == "snap.lxd.cpu-pool.scope":
+            return "/system.slice/snap.lxdcpu.slice/snap.lxd.cpu-pool.scope"
+        if unit == "snap.lxd.workaround.service":
+            return ""
+        snap_name = unit.split(".")[1]
+        quota_group = {"microceph": "cephcpu", "microovn": "ovncpu", "lxd": "lxdcpu"}[snap_name]
+        if not service_ok:
+            return f"/system.slice/snap.{snap_name}.daemon.service"
+        return f"/system.slice/snap.{quota_group}.slice/snap.{snap_name}.daemon.service"
+
+    monkeypatch.setattr(cpu_pool, "_run", run)
+    return cgroup_root
+
+
+def test_apply_sets_snap_quota_groups_and_owned_slice_dropins(tmp_path, monkeypatch):
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path)
+    events = []
+
+    def run(command):
+        events.append(("run", command))
+        return ""
+
+    def set_quota(*args):
+        events.append(("quota", args))
+
+    with (
+        patch.object(cpu_pool.snap, "quota_groups", return_value=frozenset()),
+        patch.object(cpu_pool.snap, "set_cpu_set_quota", side_effect=set_quota) as set_quota_mock,
+        patch.object(cpu_pool, "_run", side_effect=run) as run_mock,
+    ):
+        cpu_pool.apply(_plan())
+
+    assert set_quota_mock.call_args_list == [
+        call("cephcpu", "microceph", "0,1"),
+        call("ovncpu", "microovn", "4,5"),
+        call("lxdcpu", "lxd", "2,3"),
+    ]
+    assert (
+        tmp_path / "snap.cephcpu.slice.d" / cpu_pool._DROPIN_NAME
+    ).read_text() == cpu_pool._dropin_contents("0")
+    assert (
+        tmp_path / "snap.ovncpu.slice.d" / cpu_pool._DROPIN_NAME
+    ).read_text() == cpu_pool._dropin_contents("1")
+    reload_index = events.index(("run", ["systemctl", "daemon-reload"]))
+    quota_index = events.index(("quota", ("cephcpu", "microceph", "0,1")))
+    assert reload_index < quota_index
+    assert run_mock.call_count == 4
+
+
+def test_apply_refuses_to_overwrite_an_unowned_dropin(tmp_path, monkeypatch):
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path)
+    dropin = tmp_path / "snap.cephcpu.slice.d" / cpu_pool._DROPIN_NAME
+    dropin.parent.mkdir()
+    dropin.write_text("[Slice]\nCPUSetPartition=root\n")
+
+    with (
+        patch.object(cpu_pool.snap, "quota_groups", return_value=frozenset()),
+        patch.object(cpu_pool.snap, "set_cpu_set_quota") as set_quota,
+        pytest.raises(cpu_pool.CPUPoolError, match="Unowned systemd drop-in"),
+    ):
+        cpu_pool.apply(_plan())
+
+    set_quota.assert_not_called()
+
+
+def test_apply_refuses_to_mutate_an_existing_unowned_quota_slice(tmp_path, monkeypatch):
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path)
+    with (
+        patch.object(cpu_pool.snap, "quota_groups", return_value=frozenset()),
+        patch.object(cpu_pool.snap, "set_cpu_set_quota") as set_quota,
+        patch.object(
+            cpu_pool,
+            "_run",
+            return_value="/etc/systemd/system/snap.cephcpu.slice",
+        ),
+        pytest.raises(cpu_pool.CPUPoolError, match="Unowned systemd slice already exists"),
+    ):
+        cpu_pool.apply(_plan())
+
+    set_quota.assert_not_called()
+
+
+def test_apply_refuses_to_mutate_an_existing_unowned_snap_quota_group(tmp_path, monkeypatch):
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path)
+    with (
+        patch.object(cpu_pool.snap, "quota_groups", return_value=frozenset({"cephcpu"})),
+        patch.object(cpu_pool.snap, "set_cpu_set_quota") as set_quota,
+        pytest.raises(cpu_pool.CPUPoolError, match="Unowned snap quota group"),
+    ):
+        cpu_pool.apply(_plan())
+
+    set_quota.assert_not_called()
+
+
+def test_verify_checks_partition_effective_sets_and_service_membership(tmp_path, monkeypatch):
+    _prepare_verification(tmp_path, monkeypatch)
+
+    cpu_pool.verify(_plan())
+
+
+def test_verify_rejects_a_slice_that_is_not_a_root_partition(tmp_path, monkeypatch):
+    _prepare_verification(tmp_path, monkeypatch, partition="member")
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="not a valid root partition"):
+        cpu_pool.verify(_plan())
+
+
+def test_verify_rejects_a_service_outside_its_quota_slice(tmp_path, monkeypatch):
+    _prepare_verification(tmp_path, monkeypatch, service_ok=False)
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="outside its CPU quota slice"):
+        cpu_pool.verify(_plan())
+
+
+def test_verify_rejects_a_service_with_different_effective_memory_nodes(tmp_path, monkeypatch):
+    _prepare_verification(tmp_path, monkeypatch, service_memory_nodes="1")
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="service.*effective memory nodes differ"):
+        cpu_pool.verify(_plan())
+
+
+def test_verify_rejects_a_service_with_different_effective_cpus(tmp_path, monkeypatch):
+    _prepare_verification(tmp_path, monkeypatch, service_cpus="0-2")
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="Service .* effective CPUs differ"):
+        cpu_pool.verify(_plan())
+
+
+@pytest.mark.parametrize(
+    "parent_controllers,service_exists", [("memory pids", True), ("cpuset", True), ("", False)]
+)
+def test_verify_service_inherits_memory_nodes_only_without_cpuset_delegation(
+    tmp_path, monkeypatch, parent_controllers, service_exists
+):
+    root = _prepare_verification(tmp_path, monkeypatch)
+    slice_dir = root / "system.slice" / "snap.cephcpu.slice"
+    service_dir = slice_dir / "snap.microceph.daemon.service"
+    (service_dir / "cpuset.cpus.effective").unlink()
+    (service_dir / "cpuset.mems.effective").unlink()
+    (slice_dir / "cgroup.subtree_control").write_text(parent_controllers)
+    if service_exists:
+        (service_dir / "cgroup.events").write_text("populated 1\n")
+    else:
+        service_dir.rmdir()
+
+    if service_exists and "cpuset" not in parent_controllers:
+        cpu_pool.verify(_plan())
+    else:
+        with pytest.raises(
+            cpu_pool.CPUPoolError, match="Cannot inspect effective CPU sets for service"
+        ):
+            cpu_pool.verify(_plan())
+
+
+def test_verify_rejects_an_effective_cpu_set_that_differs_from_the_plan(tmp_path, monkeypatch):
+    _prepare_verification(tmp_path, monkeypatch, cpu_set="0-2")
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="effective CPU set differs") as exc:
+        cpu_pool.verify(_plan())
+
+    assert exc.value.status == {
+        "group": "microceph",
+        "reason": "effective CPU set differs from plan",
+        "desired_cpus": "0,1",
+        "effective_cpus": "0,1,2",
+    }
+
+
+def test_verify_rejects_lxd_scope_outside_its_quota_slice(tmp_path, monkeypatch):
+    _prepare_verification(tmp_path, monkeypatch)
+    run = cpu_pool._run
+
+    def run_outside_scope(command):
+        if command[-1] == "snap.lxd.cpu-pool.scope":
+            return "/system.slice/snap.lxd.cpu-pool.scope"
+        return run(command)
+
+    monkeypatch.setattr(cpu_pool, "_run", run_outside_scope)
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="LXD CPU pool scope is outside"):
+        cpu_pool.verify(_plan())
+
+
+def test_verify_rejects_lxd_descendant_outside_its_cpu_pool(tmp_path, monkeypatch):
+    _prepare_verification(tmp_path, monkeypatch)
+    descendant = (
+        tmp_path
+        / "cgroup"
+        / "system.slice"
+        / "snap.lxdcpu.slice"
+        / "snap.lxd.cpu-pool.scope"
+        / "lxd"
+        / "cpuset.cpus.effective"
+    )
+    descendant.write_text("0")
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="exceeds its CPU pool boundary"):
+        cpu_pool.verify(_plan())
