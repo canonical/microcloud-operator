@@ -100,6 +100,7 @@ from control_plane import ControlPlane
 from failure_domains import FailureDomains
 from network import UnitNetwork
 from observability import ALERT_RULES_DIR, DASHBOARD_DIRS, Observability
+from problems import Transient, problem_status
 
 logger = logging.getLogger(__name__)
 
@@ -137,8 +138,14 @@ class MicroCloudCharm(ops.CharmBase):
     def __init__(self, *args: Any) -> None:
         super().__init__(*args)
         self._stored.set_default(
-            session_failures=0, worker_pid=0, worker_session="", lxd_join_since=0.0
+            session_failures=0,
+            worker_pid=0,
+            worker_session="",
+            lxd_join_since=0.0,
+            transient_since=0.0,
         )
+        # Set while a hook reports a transient problem; see _reconcile.
+        self._transient_seen = False
 
         self._coordinator = ClusterCoordinator(self)
         self._relations = ClusterRelation(self)
@@ -319,6 +326,24 @@ class MicroCloudCharm(ops.CharmBase):
     # ------------------------------------------------------------------
 
     def _reconcile(self) -> None:
+        """Reconcile, and restart the transient clock once a hook ends without one."""
+        self._transient_seen = False
+        self._reconcile_unit()
+        if not self._transient_seen:
+            self._stored.transient_since = 0.0
+
+    def _problem_status(self, problem: str) -> ops.StatusBase:
+        """Return the status for ``problem``, timing a transient one across hooks."""
+        if not isinstance(problem, Transient):
+            return problem_status(problem)
+        self._transient_seen = True
+        now = time.time()
+        if not self._stored.transient_since:
+            self._stored.transient_since = now
+        limit = int(self.config.get("session-timeout", 300)) + session.SESSION_GRACE
+        return problem_status(problem, now - float(self._stored.transient_since), limit)
+
+    def _reconcile_unit(self) -> None:
         """Drive deployment or observe-only mode, then set status."""
         initialized = microcloud.is_initialized()
 
@@ -328,12 +353,12 @@ class MicroCloudCharm(ops.CharmBase):
 
         ovn_uplink_interface, problem = self._network.ovn_uplink_interface()
         if problem:
-            self.unit.status = ops.BlockedStatus(problem)
+            self.unit.status = self._problem_status(problem)
             return
 
         problem = self._network.network_options_problem()
         if problem:
-            self.unit.status = ops.BlockedStatus(problem)
+            self.unit.status = self._problem_status(problem)
             return
 
         # Before anything names these addresses: MicroCloud looks for them on
@@ -341,19 +366,19 @@ class MicroCloudCharm(ops.CharmBase):
         derived = self._network.derived_addresses()
         problem = loopback.ensure(derived)
         if problem:
-            self.unit.status = ops.BlockedStatus(problem)
+            self.unit.status = self._problem_status(problem)
             return
 
         # On every hook once the snap is in: keeps BIRD alone and up to date.
         if bgp.installed():
             problem = self._ensure_bgp()
             if problem:
-                self.unit.status = ops.BlockedStatus(problem)
+                self.unit.status = self._problem_status(problem)
                 return
 
         storage_ceph_paths, problem = self._storage_ceph_paths()
         if problem:
-            self.unit.status = ops.BlockedStatus(problem)
+            self.unit.status = self._problem_status(problem)
             return
 
         # Publish our identity for peers as early as possible.
@@ -374,7 +399,7 @@ class MicroCloudCharm(ops.CharmBase):
         self._coordinator.publish_identity(**system)
 
         if mode_problem:
-            self.unit.status = ops.BlockedStatus(mode_problem)
+            self.unit.status = self._problem_status(mode_problem)
             return
 
         # Set by the orchestrator's leader while systems wait to join.
@@ -385,7 +410,7 @@ class MicroCloudCharm(ops.CharmBase):
         else:
             problem = self._reconcile_member(initialized, system)
             if problem:
-                self.unit.status = ops.BlockedStatus(problem)
+                self.unit.status = self._problem_status(problem)
                 return
 
         self._reconcile_clustered(initialized)
@@ -419,7 +444,9 @@ class MicroCloudCharm(ops.CharmBase):
                 self.unit.is_leader() and initialized and self._sessions.has_member_candidates()
             )
         except microcloud.MicroCloudError as exc:
-            self.unit.status = ops.BlockedStatus(f"Cannot read MicroCloud members: {exc}")
+            self.unit.status = self._problem_status(
+                Transient(f"Cannot read MicroCloud members: {exc}")
+            )
             return False
 
         # The leader also stays on the deploy path while its join session is
@@ -441,7 +468,7 @@ class MicroCloudCharm(ops.CharmBase):
             self._publish_to_members(microcloud.is_initialized(), held_back=initialized)
 
         if problem:
-            self.unit.status = ops.BlockedStatus(problem)
+            self.unit.status = self._problem_status(problem)
             return False
         return True
 
@@ -839,7 +866,7 @@ class MicroCloudCharm(ops.CharmBase):
         try:
             members = {member.name for member in microcloud.list_members()}
         except microcloud.MicroCloudError as exc:
-            return f"Cannot read MicroCloud members: {exc}"
+            return Transient(f"Cannot read MicroCloud members: {exc}")
         clustered = {
             system.name for system in self._coordinator.peer_systems() if system.initialized
         }
@@ -866,23 +893,18 @@ class MicroCloudCharm(ops.CharmBase):
                 lxd_clustered = lxd_cluster.is_clustered()
             except lxd_cluster.LXDClusterError as exc:
                 problem = f"Cannot read the LXD cluster: {exc}"
+                if isinstance(exc, lxd_cluster.LXDClusterUnavailableError):
+                    problem = Transient(problem)
             else:
                 if lxd_clustered:
                     self._stored.lxd_join_since = 0.0
                     current = self._open_session()
+                    # Another member can be joining even when current is
+                    # None: a members relation's session is in application
+                    # data only the leader can read. Reading the cluster then
+                    # fails for a moment, which reconcile reports as transient.
                     if current is None or microcloud.hostname() not in current.systems:
-                        try:
-                            problem = self._failure_domains.reconcile()
-                        except lxd_cluster.LXDClusterError as exc:
-                            # Most likely another member joining, which
-                            # current does not show: a members relation's
-                            # session is in application data only the leader
-                            # can read. The next hook tries again.
-                            logger.info("Cannot read the LXD cluster yet: %s", exc)
-                            self.unit.status = ops.WaitingStatus(
-                                "Waiting for the LXD cluster to answer"
-                            )
-                            return
+                        problem = self._failure_domains.reconcile()
                     # Cluster-wide, so for the orchestrator's leader alone.
                     if not problem and self._is_orchestrator() and self.unit.is_leader():
                         problem = self._ensure_lxd_proxy()
@@ -894,13 +916,13 @@ class MicroCloudCharm(ops.CharmBase):
                     problem = self._await_lxd_join()
 
         if problem:
-            self.unit.status = ops.BlockedStatus(problem)
+            self.unit.status = self._problem_status(problem)
             return
 
         if self._cos_related():
             obs_problem = self._observability.reconcile()
             if obs_problem:
-                self.unit.status = ops.BlockedStatus(obs_problem)
+                self.unit.status = self._problem_status(obs_problem)
                 return
             self._cos_agent_refresh()
 
@@ -1038,6 +1060,8 @@ class MicroCloudCharm(ops.CharmBase):
         """
         try:
             applied = lxd_proxy.reconcile(self._coordinator.lxd_proxy_applied())
+        except lxd_cluster.LXDClusterUnavailableError as exc:
+            return Transient(f"Cannot set the LXD proxy: {exc}")
         except lxd_cluster.LXDClusterError as exc:
             return f"Cannot set the LXD proxy: {exc}"
         self._coordinator.publish_lxd_proxy_applied(applied)
@@ -1152,7 +1176,9 @@ class MicroCloudCharm(ops.CharmBase):
                 ceph_disks=len(ceph_paths),
                 cephfs=bool(self.config.get("ceph-cephfs", False)),
             )
-        except (storage_health.StorageHealthError, lxd_cluster.LXDClusterError) as exc:
+        except (storage_health.StorageHealthError, lxd_cluster.LXDClusterUnavailableError) as exc:
+            return Transient(f"Cannot check the storage of {hostname}: {exc}")
+        except lxd_cluster.LXDClusterError as exc:
             return f"Cannot check the storage of {hostname}: {exc}"
 
         if found:
@@ -1173,7 +1199,7 @@ class MicroCloudCharm(ops.CharmBase):
         try:
             member_names = self._sessions.member_names()
         except microcloud.MicroCloudError as exc:
-            return f"Cannot read MicroCloud members: {exc}"
+            return Transient(f"Cannot read MicroCloud members: {exc}")
 
         juju_hostnames = {name for name, _ in self._coordinator.all_members()}
         # Member units are expected once they report being in this cluster,

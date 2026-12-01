@@ -13,6 +13,7 @@ import os
 
 import lxd_cluster
 import microcloud
+from problems import Transient
 
 logger = logging.getLogger(__name__)
 
@@ -29,10 +30,6 @@ class FailureDomains:
 
         A unit whose machine reports no zone keeps whatever failure domain it
         has, which on substrates without zones is LXD's "default".
-
-        Raises lxd_cluster.LXDClusterError when the cluster cannot be read.
-        Any member's join makes that happen for a moment on every member, as
-        LXD cannot find the database leader while the join changes it.
         """
         hostname = microcloud.hostname()
         zone = self.zone()
@@ -40,16 +37,18 @@ class FailureDomains:
             logger.debug("%s has no zone; leaving its failure domain alone", hostname)
             return None
 
-        name = lxd_cluster.own_name()
-        member = next((m for m in lxd_cluster.members() if m.name == name), None)
-        if member is None:
-            return f"{hostname} is not an LXD cluster member"
-        if member.failure_domain == zone:
-            return None
-
+        problem = f"Cannot set the failure domain of {hostname} to {zone!r}"
         try:
+            name = lxd_cluster.own_name()
+            member = next((m for m in lxd_cluster.members() if m.name == name), None)
+            if member is None:
+                return f"{hostname} is not an LXD cluster member"
+            if member.failure_domain == zone:
+                return None
             logger.info("Setting the failure domain of %s to %s", name, zone)
             lxd_cluster.set_failure_domain(name, zone)
+        except lxd_cluster.LXDClusterUnavailableError as exc:
+            return Transient(f"{problem}: {exc}")
         except lxd_cluster.LXDClusterError as exc:
-            return f"Cannot set the failure domain of {hostname} to {zone!r}: {exc}"
+            return f"{problem}: {exc}"
         return None

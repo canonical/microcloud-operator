@@ -12,9 +12,23 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
+import ops
 import pytest
 
 _cos_agent_stub = ModuleType("charms.grafana_agent.v0.cos_agent")
+
+
+def _charm_stub():
+    """Return a MicroCloudCharm stub that reconciles and reports problems as the charm does."""
+    from charm import MicroCloudCharm
+
+    stub = MagicMock(spec=MicroCloudCharm)
+    stub._stored.transient_since = 0.0
+    stub._reconcile_unit.side_effect = lambda: MicroCloudCharm._reconcile_unit(stub)
+    stub._problem_status.side_effect = lambda problem: MicroCloudCharm._problem_status(
+        stub, problem
+    )
+    return stub
 
 
 class _FakeCOSAgentProvider:
@@ -58,6 +72,7 @@ from failure_domains import FailureDomains
 from network import UnitNetwork
 from observability import Observability
 from ovn_exporter import OVNExporter
+from problems import Transient
 
 
 def _no_member_relations():
@@ -73,9 +88,8 @@ def _no_member_relations():
 
 class TestLokiRelationHandlers:
     def _make_charm_stub(self):
-        from charm import MicroCloudCharm
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub._observability = MagicMock(spec=Observability)
         stub._loki_consumer = MagicMock()
         return stub
@@ -699,7 +713,7 @@ class TestUnreachablePeer:
 
         from charm import MicroCloudCharm
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.derived_addresses.return_value = {
             ipaddress.IPv6Network(network): ipaddress.IPv6Address(address)
@@ -821,7 +835,7 @@ class TestEnsureBGP:
     def _stub(self, config: dict, derived: dict):
         from charm import MicroCloudCharm
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub.config = config
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.derived_addresses.return_value = derived
@@ -1008,7 +1022,7 @@ class TestStorageProblem:
     ):
         from charm import MicroCloudCharm
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub.config = {"snap-channel-microceph": microceph, "ceph-cephfs": cephfs}
         stub._storage_local_path.return_value = local
         stub._storage_ceph_paths.return_value = (list(ceph), None)
@@ -1061,6 +1075,7 @@ class TestStorageProblem:
             ceph=["/dev/sdc"], error=storage_health.StorageHealthError("microceph is down")
         )
         assert problem == "Cannot check the storage of node1: microceph is down"
+        assert isinstance(problem, Transient)
 
 
 # ---------------------------------------------------------------------------
@@ -1125,9 +1140,8 @@ class TestMicroCloudWrappers:
 
 class TestHeldStatus:
     def test_held_status_is_not_overwritten(self):
-        from charm import MicroCloudCharm
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub._status_held = False
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.ovn_uplink_interface.return_value = ("", None)
@@ -1158,7 +1172,7 @@ class TestHeldStatus:
 
         from charm import MicroCloudCharm
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.ovn_uplink_interface.return_value = ("", None)
         stub._network.network_options_problem.return_value = (
@@ -1178,7 +1192,7 @@ class TestHeldStatus:
 
         from charm import MicroCloudCharm
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.ovn_uplink_interface.return_value = ("", None)
         stub._network.network_options_problem.return_value = None
@@ -1191,9 +1205,8 @@ class TestHeldStatus:
         stub._coordinator.publish_identity.assert_not_called()
 
     def test_status_set_when_nothing_is_held(self):
-        from charm import MicroCloudCharm
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub._status_held = False
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.ovn_uplink_interface.return_value = ("", None)
@@ -1606,15 +1619,14 @@ class TestGrowCharm:
         return PeerSystem(name=name, address=address, initialized=initialized)
 
     def _stub(self, *, leader, systems=(), current=None):
-        from charm import MicroCloudCharm
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub.unit.is_leader.return_value = leader
         stub.unit.name = "microcloud/0"
         stub.charm_dir = Path("/charm")
         stub.config = {"session-timeout": 300}
         stub._status_held = False
-        stub._stored = SimpleNamespace(session_failures=0)
+        stub._stored = SimpleNamespace(session_failures=0, transient_since=0.0)
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.bind_address.return_value = "10.0.0.1"
         stub._network.ovn_uplink_interface.return_value = ("", None)
@@ -1896,7 +1908,8 @@ class TestGrowCharm:
         stub._reconcile_observe_only.assert_called_once()
         stub._reconcile_deploy.assert_not_called()
 
-    def test_unreadable_membership_blocks(self):
+    def test_unreadable_membership_waits(self):
+        """MicroCloud cannot answer while a member joins, so this needs no operator."""
         import ops
 
         import microcloud
@@ -1924,7 +1937,7 @@ class TestGrowCharm:
         ):
             _reconcile_orchestrator(stub)
 
-        assert isinstance(stub.unit.status, ops.BlockedStatus)
+        assert stub.unit.status == ops.WaitingStatus("Cannot read MicroCloud members: boom")
         stub._reconcile_deploy.assert_not_called()
         stub._reconcile_observe_only.assert_not_called()
 
@@ -2780,19 +2793,60 @@ class TestLxdCluster:
 
         assert json.loads(run.call_args_list[1].args[0][5])["roles"] == ["database"]
 
-    def test_failed_query_raises(self):
+    @pytest.mark.parametrize(
+        ("method", "error", "unavailable"),
+        [
+            # LXD answers, but cannot reach its leader while a member joins.
+            (
+                "GET",
+                "Error: Failed getting the address of the cluster leader: "
+                "context deadline exceeded",
+                True,
+            ),
+            ("PUT", "Error: Failed getting the address of the cluster leader", True),
+            (
+                "GET",
+                'Error: Get "http://unix.socket/1.0": dial unix '
+                "/var/snap/lxd/common/lxd/unix.socket: connect: connection refused",
+                True,
+            ),
+            ("GET", "Error: not clustered", False),
+            ("PUT", "Error: denied", False),
+        ],
+    )
+    def test_a_failed_query_is_classified_by_its_error(self, method, error, unavailable):
+        import subprocess
+
+        import lxd_cluster
+
+        failure = subprocess.CalledProcessError(1, "lxc", stderr=error)
+        with (
+            patch("lxd_cluster.subprocess.run", side_effect=failure),
+            pytest.raises(lxd_cluster.LXDClusterError) as raised,
+        ):
+            lxd_cluster._query("/1.0", method=method)
+        assert isinstance(raised.value, lxd_cluster.LXDClusterUnavailableError) is unavailable
+
+    def test_a_query_that_times_out_is_unavailable(self):
         import subprocess
 
         import lxd_cluster
 
         with (
-            patch(
-                "lxd_cluster.subprocess.run",
-                side_effect=subprocess.CalledProcessError(1, "lxc", stderr="Error: not clustered"),
-            ),
-            pytest.raises(lxd_cluster.LXDClusterError, match="not clustered"),
+            patch("lxd_cluster.subprocess.run", side_effect=subprocess.TimeoutExpired("lxc", 30)),
+            pytest.raises(lxd_cluster.LXDClusterUnavailableError, match="timed out"),
+        ):
+            lxd_cluster.update_server_config({"core.proxy_http": ""})
+
+    def test_a_missing_lxc_is_not_unavailable(self):
+        import lxd_cluster
+
+        with (
+            patch("lxd_cluster.subprocess.run", side_effect=FileNotFoundError("lxc")),
+            pytest.raises(lxd_cluster.LXDClusterError) as raised,
         ):
             lxd_cluster.members()
+        assert not isinstance(raised.value, lxd_cluster.LXDClusterUnavailableError)
 
     def test_render_table(self):
         import lxd_cluster
@@ -2817,9 +2871,8 @@ class TestFailureDomains:
     """How the charm uses this unit's zone and LXD failure domain."""
 
     def _stub(self):
-        from charm import MicroCloudCharm
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub._failure_domains = MagicMock(spec=FailureDomains)
         stub._failure_domains.reconcile.return_value = None
         stub._sessions = MagicMock()
@@ -2905,13 +2958,11 @@ class TestFailureDomains:
 
         stub = self._stub()
         stub._sessions.pending.return_value = []
-        stub._failure_domains.reconcile.side_effect = lxd_cluster.LXDClusterError(
-            "Failed getting the address of the cluster leader: context deadline exceeded"
-        )
+        stub._failure_domains.reconcile.return_value = Transient("Cannot set it: timed out")
 
         self._reconcile(stub, session=None)
 
-        assert stub.unit.status == ops.WaitingStatus("Waiting for the LXD cluster to answer")
+        assert stub.unit.status == ops.WaitingStatus("Cannot set it: timed out")
         stub._storage_problem.assert_not_called()
 
     @pytest.mark.parametrize("leader", [True, False])
@@ -2953,6 +3004,19 @@ class TestFailureDomains:
 
         assert problem == "Cannot set the LXD proxy: boom"
         stub._coordinator.publish_lxd_proxy_applied.assert_not_called()
+
+    def test_an_lxd_that_cannot_set_the_proxy_now_is_transient(self):
+        from charm import MicroCloudCharm
+
+        stub = self._stub()
+        stub._coordinator = MagicMock()
+        stub._coordinator.lxd_proxy_applied.return_value = {}
+        error = lxd_cluster.LXDClusterUnavailableError("boom")
+        with patch("charm.lxd_proxy.reconcile", side_effect=error):
+            problem = MicroCloudCharm._ensure_lxd_proxy(stub)
+
+        assert isinstance(problem, Transient)
+        assert problem == "Cannot set the LXD proxy: boom"
 
     def test_the_leader_records_the_lxd_proxy_it_set(self):
         from charm import MicroCloudCharm
@@ -3036,10 +3100,15 @@ class TestFailureDomains:
         stub._failure_domains.reconcile.assert_not_called()
         stub._await_lxd_join.assert_called_once()
 
-    def test_unreadable_lxd_cluster_blocks(self):
-        import ops
-
-        import lxd_cluster
+    @pytest.mark.parametrize(
+        ("error", "status"),
+        [
+            (lxd_cluster.LXDClusterUnavailableError, ops.WaitingStatus),
+            (lxd_cluster.LXDClusterError, ops.BlockedStatus),
+        ],
+    )
+    def test_unreadable_lxd_cluster(self, error, status):
+        """A failed read waits for the next hook; any other failure blocks."""
 
         stub = self._stub()
         stub.unit.is_leader.return_value = False
@@ -3057,20 +3126,18 @@ class TestFailureDomains:
         with (
             patch("charm.microcloud.hostname", return_value="node1"),
             patch("charm.microcloud.is_initialized", return_value=True),
-            patch(
-                "charm.lxd_cluster.is_clustered", side_effect=lxd_cluster.LXDClusterError("boom")
-            ),
+            patch("charm.lxd_cluster.is_clustered", side_effect=error("boom")),
         ):
             _reconcile_orchestrator(stub)
 
-        assert stub.unit.status == ops.BlockedStatus("Cannot read the LXD cluster: boom")
+        assert stub.unit.status == status("Cannot read the LXD cluster: boom")
         stub._failure_domains.reconcile.assert_not_called()
 
     def _set_status(self, *, leader, warning="control-plane: rack2 has 1 online role holder"):
         from charm import MicroCloudCharm
         from control_plane import ControlPlane
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub.unit.is_leader.return_value = leader
         stub._cos_related.return_value = False
         stub._control_plane = MagicMock(spec=ControlPlane)
@@ -3108,7 +3175,7 @@ class TestFailureDomains:
         from control_plane import ControlPlane
         from microcloud import Member
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub._control_plane = MagicMock(spec=ControlPlane)
         stub._control_plane.mode.return_value = "inactive (0 of 3 role holders)"
         stub._control_plane.mode.side_effect = mode_side_effect
@@ -3162,7 +3229,7 @@ class TestClusterMode:
         from charm import MicroCloudCharm
         from cluster_relation import ClusterRelation
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub.unit.is_leader.return_value = leader
         stub.config = {"snap-channel-microceph": "tentacle/stable", **(config or {})}
         stub._orchestrator_option.return_value = orchestrator
@@ -3231,7 +3298,7 @@ class TestClusterMode:
 
         from charm import MicroCloudCharm
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.ovn_uplink_interface.return_value = ("", "no uplink for node0")
         stub._check_cluster_mode.return_value = None
@@ -3323,7 +3390,7 @@ class TestMemberReconcile:
         from charm import MicroCloudCharm
         from cluster_relation import ClusterRelation, OrchestratorFacts
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub.unit.is_leader.return_value = False
         stub._hold_status.side_effect = lambda status: setattr(stub.unit, "status", status)
         stub._coordinator = MagicMock()
@@ -3596,7 +3663,7 @@ class TestPublishToMembers:
         from charm import MicroCloudCharm
         from cluster_relation import ClusterRelation
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub.config = {"session-timeout": 300}
         stub._publish_facts.side_effect = lambda *args: MicroCloudCharm._publish_facts(stub, *args)
         stub._snap_channels.return_value = dict(self._CONFIGURED)
@@ -3716,7 +3783,7 @@ class TestPublishToMembers:
     def _reconcile_ending_session(self, *, sessions, problem=None, initialized=False):
         from charm import MicroCloudCharm
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub.unit.is_leader.return_value = True
         stub._coordinator = MagicMock()
         stub._coordinator.session.side_effect = sessions
@@ -3788,7 +3855,7 @@ class TestMembershipAcrossApplications:
         from charm import MicroCloudCharm
         from cluster_relation import ClusterRelation
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub.unit.is_leader.return_value = True
         stub._coordinator = MagicMock()
         stub._coordinator.all_members.return_value = [("node0", "10.0.0.1")]
@@ -3836,7 +3903,7 @@ class TestJoinedUnits:
         from charm import MicroCloudCharm
         from cluster_relation import ClusterRelation
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub._coordinator = MagicMock()
         stub._coordinator.joined_units.return_value = joined
         stub._relations = MagicMock(spec=ClusterRelation)
@@ -3863,7 +3930,7 @@ class TestJoinedUnits:
     def test_a_removed_member_of_a_detached_application_is_dropped(self):
         from charm import MicroCloudCharm
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub._coordinator = MagicMock()
         stub._coordinator.joined_units.return_value = {"arm0": "arm/0", "arm1": "arm/1"}
         stub._sessions = MagicMock()
@@ -3878,7 +3945,7 @@ class TestJoinedUnits:
         from cluster import PeerSystem
         from cluster_relation import ClusterRelation, MemberSystem
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub._coordinator = MagicMock()
         stub._coordinator.joined_units.return_value = {
             "arm0": "arm/0",
@@ -3962,7 +4029,7 @@ peers:
     def test_the_leader_records_what_its_snaps_track(self):
         from charm import MicroCloudCharm
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub._coordinator = MagicMock()
         stub._sessions = MagicMock()
         stub._cluster_channels.return_value = {"microcloud": "3/candidate"}
@@ -3975,7 +4042,7 @@ peers:
     def test_unreadable_snaps_leave_the_record_alone(self):
         from charm import MicroCloudCharm
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub._coordinator = MagicMock()
         stub._sessions = MagicMock()
         stub._cluster_channels.return_value = None
@@ -3993,7 +4060,7 @@ peers:
     def test_only_a_clustered_leader_records(self, leader, initialized, records):
         from charm import MicroCloudCharm
 
-        stub = MagicMock(spec=MicroCloudCharm)
+        stub = _charm_stub()
         stub._coordinator = MagicMock()
         stub._sessions = MagicMock()
         stub.unit.is_leader.return_value = leader
@@ -4004,3 +4071,47 @@ peers:
         stub._reconcile_deploy.return_value = None
         MicroCloudCharm._reconcile_orchestrator(stub, initialized)
         assert stub._record_cluster_channels.called is records
+
+
+class TestTransientProblems:
+    """A transient problem waits across hooks, until it outlasts a join."""
+
+    @staticmethod
+    def _hook(stub, problem, now):
+        from charm import MicroCloudCharm
+
+        def reconcile_unit():
+            if problem:
+                stub.unit.status = stub._problem_status(problem)
+
+        stub._reconcile_unit.side_effect = reconcile_unit
+        with patch("charm.time.time", return_value=now):
+            MicroCloudCharm._reconcile(stub)
+
+    def test_a_lasting_transient_problem_blocks(self):
+        import ops
+
+        stub = _charm_stub()
+        stub.config = {"session-timeout": 300}
+        problem = Transient("Cannot read MicroCloud members: boom")
+
+        self._hook(stub, problem, now=1000.0)
+        assert stub.unit.status == ops.WaitingStatus(problem)
+
+        # session-timeout plus the session grace, measured from the first hook.
+        self._hook(stub, problem, now=1000.0 + 300 + session.SESSION_GRACE)
+        assert stub.unit.status == ops.BlockedStatus(f"{problem} (for 420s)")
+
+    def test_a_hook_without_a_transient_problem_restarts_the_clock(self):
+        import ops
+
+        stub = _charm_stub()
+        stub.config = {"session-timeout": 300}
+        problem = Transient("Cannot read MicroCloud members: boom")
+
+        self._hook(stub, problem, now=1000.0)
+        self._hook(stub, None, now=1100.0)
+        assert stub._stored.transient_since == 0.0
+
+        self._hook(stub, problem, now=1500.0)
+        assert stub.unit.status == ops.WaitingStatus(problem)

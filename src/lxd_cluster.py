@@ -27,6 +27,25 @@ class LXDClusterError(Exception):
     """Raised when an LXD cluster API call fails."""
 
 
+class LXDClusterUnavailableError(LXDClusterError):
+    """Raised when LXD does not answer, or cannot reach its cluster leader or database."""
+
+
+# lxc query errors that clear once LXD, its leader or its database answers again,
+# as while any member joins. LXD answers with some of them itself, such as
+# "Failed getting the address of the cluster leader: context deadline exceeded".
+_UNAVAILABLE = (
+    "cluster leader",
+    "dqlite leader",
+    "database is locked",
+    "context deadline exceeded",
+    "connection refused",
+    "connection reset",
+    "i/o timeout",
+    "unix.socket: connect",
+)
+
+
 @dataclass
 class Member:
     """An LXD cluster member, as far as the charm is concerned."""
@@ -45,9 +64,13 @@ def _query(path: str, method: str = "GET", data: dict | None = None) -> object:
     command.append(path)
     try:
         result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=30)
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        detail = getattr(exc, "stderr", "") or str(exc)
-        raise LXDClusterError(f"lxc query {method} {path} failed: {detail.strip()}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise LXDClusterUnavailableError(f"lxc query {method} {path} timed out") from exc
+    except (OSError, subprocess.CalledProcessError) as exc:
+        detail = (getattr(exc, "stderr", "") or str(exc)).strip()
+        unavailable = any(marker in detail for marker in _UNAVAILABLE)
+        error = LXDClusterUnavailableError if unavailable else LXDClusterError
+        raise error(f"lxc query {method} {path} failed: {detail}") from exc
     if not result.stdout.strip():
         return None
     try:
