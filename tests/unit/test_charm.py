@@ -2899,6 +2899,21 @@ class TestFailureDomains:
 
         assert stub._failure_domains.reconcile.called is reconciled
 
+    def test_a_cluster_that_cannot_be_read_waits(self):
+        """Another member's join makes LXD unreadable for a moment, so not blocked."""
+        import ops
+
+        stub = self._stub()
+        stub._sessions.pending.return_value = []
+        stub._failure_domains.reconcile.side_effect = lxd_cluster.LXDClusterError(
+            "Failed getting the address of the cluster leader: context deadline exceeded"
+        )
+
+        self._reconcile(stub, session=None)
+
+        assert stub.unit.status == ops.WaitingStatus("Waiting for the LXD cluster to answer")
+        stub._storage_problem.assert_not_called()
+
     @pytest.mark.parametrize("leader", [True, False])
     def test_only_the_leader_sets_the_cluster_wide_lxd_proxy(self, leader):
         stub = self._stub()
