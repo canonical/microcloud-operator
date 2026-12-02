@@ -513,6 +513,25 @@ def test_unknown_and_ambiguous_profiles_fail(monkeypatch):
         plan_cpu_pools(topology, components=frozenset({"lxd"}))
 
 
+def test_deployment_requires_a_validated_host_profile(monkeypatch):
+    topology = _planner_topology()
+    profile = _planner_profile(topology)
+    monkeypatch.setattr(cpu_planner, "_CPU_PROFILES", (profile,))
+
+    with pytest.raises(CPUPlannerError, match="profile test version 1 is not validated"):
+        cpu_planner.validated_cpu_plan(topology, components=frozenset({"lxd"}))
+
+    monkeypatch.setattr(
+        cpu_planner,
+        "_CPU_PROFILES",
+        (replace(profile, validated_components=(frozenset({"lxd"}),)),),
+    )
+    plan = cpu_planner.validated_cpu_plan(topology, components=frozenset({"lxd"}))
+    assert plan.profile_name == "test"
+    with pytest.raises(CPUPlannerError, match="is not validated"):
+        cpu_planner.validated_cpu_plan(topology, components=frozenset({"lxd", "microceph"}))
+
+
 @pytest.mark.parametrize(
     "percentages",
     [

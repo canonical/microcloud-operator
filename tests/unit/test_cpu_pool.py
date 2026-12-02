@@ -2,6 +2,7 @@
 # See LICENSE file for licensing details.
 
 import errno
+import json
 import os
 import stat
 from dataclasses import replace
@@ -124,6 +125,436 @@ def _plan():
         0,
         0,
     )
+
+
+def test_initial_setup_persists_only_after_verification(tmp_path, monkeypatch):
+    plan = _plan()
+    path = tmp_path / "plan.json"
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", path)
+    calls = []
+    monkeypatch.setattr(cpu_pool, "check_initial_controls", lambda plan: calls.append("preflight"))
+    monkeypatch.setattr(cpu_pool, "apply", lambda plan, **kwargs: calls.append("apply"))
+    monkeypatch.setattr(cpu_pool, "_run", lambda command, **kwargs: calls.append(command[0]))
+    monkeypatch.setattr(cpu_pool, "verify", lambda plan: calls.append("verify"))
+    monkeypatch.setattr(cpu_pool, "_verify_quota_groups", lambda plan: calls.append("quotas"))
+    monkeypatch.setattr(cpu_pool, "_verify_lxd_option", lambda cpus: calls.append("verify-lxd"))
+    state = cpu_pool.IRQPolicyState((), ())
+    monkeypatch.setattr(cpu_pool, "apply_irq_policy", lambda plan: state)
+    monkeypatch.setattr(cpu_pool, "verify_irq_policy", lambda plan, state: state)
+    monkeypatch.setattr(cpu_pool, "_collect_applied_topology", lambda plan: plan.topology)
+
+    cpu_pool.apply_initial_setup(plan)
+
+    data = json.loads(path.read_text())
+    assert data["setup_state"] == "verified"
+    assert data["full_plan"]["profile_name"] == plan.profile_name
+    assert calls.index("verify") > calls.index("apply")
+    assert calls.index("verify-lxd") > calls.index("verify")
+
+
+def test_initial_setup_records_and_reports_unsteerable_irqs(tmp_path, monkeypatch, caplog):
+    plan = _plan()
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    monkeypatch.setattr(cpu_pool, "check_initial_controls", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "apply", lambda plan, **kwargs: None)
+    monkeypatch.setattr(cpu_pool, "_run", lambda command, **kwargs: "")
+    monkeypatch.setattr(cpu_pool, "verify", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "_verify_quota_groups", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "_verify_lxd_option", lambda cpus: None)
+    monkeypatch.setattr(cpu_pool, "_collect_applied_topology", lambda ignored: plan.topology)
+    monkeypatch.setattr(cpu_pool, "_irq_assignments", lambda plan: ({42: "0,1"}, ()))
+    monkeypatch.setattr(cpu_pool, "_check_irq_managers", lambda: None)
+    irq_dir = tmp_path / "irq" / "42"
+    irq_dir.mkdir(parents=True)
+    requested = irq_dir / "smp_affinity_list"
+    requested.write_text("0-2\n")
+    (irq_dir / "effective_affinity_list").write_text("2\n")
+    monkeypatch.setattr(cpu_pool, "_IRQ_ROOT", irq_dir.parent)
+
+    def reject_affinity(irq, affinity):
+        raise cpu_pool.CPUPoolError("Cannot set IRQ affinity") from OSError(
+            errno.EINVAL, "unsteerable"
+        )
+
+    monkeypatch.setattr(cpu_pool, "_write_irq_affinity", reject_affinity)
+
+    cpu_pool.apply_initial_setup(plan)
+
+    data = json.loads(cpu_pool._PLAN_PATH.read_text())
+    assert any("IRQ 42 cannot be steered" in item for item in data["irq_limitations"])
+    assert data["irq_masks"][0]["applied"] is False
+    assert "IRQ 42 cannot be steered" in caplog.text
+    components = frozenset({"lxd", "microceph", "microovn"})
+    assert cpu_pool.verify_recorded_setup(components, (), ())
+    record = cpu_pool_monitor.check_once(cpu_pool._PLAN_PATH)
+    assert record["state"] == "ok"
+    assert any("IRQ 42 cannot be steered" in item for item in record["warnings"])
+
+    requested.write_text("3\n")
+    with pytest.raises(cpu_pool.CPUPoolError, match="affinity changed outside"):
+        cpu_pool.verify_recorded_setup(components, (), ())
+    record = cpu_pool_monitor.check_once(cpu_pool._PLAN_PATH)
+    assert record["state"] == "error"
+    assert "affinity changed outside" in record["reason"]
+
+
+@pytest.mark.parametrize("change", ["architecture", "allowed", "unowned-parent"])
+def test_initial_setup_rolls_back_if_applied_topology_changed(tmp_path, monkeypatch, change):
+    plan = _plan()
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    monkeypatch.setattr(cpu_pool, "check_initial_controls", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "apply", lambda plan, **kwargs: None)
+    monkeypatch.setattr(cpu_pool, "_run", lambda command, **kwargs: "")
+    monkeypatch.setattr(cpu_pool, "_lxd_option", lambda: "")
+    monkeypatch.setattr(cpu_pool, "_lxd_server", lambda: {"environment": {"cpu_pool": ""}})
+    monkeypatch.setattr(cpu_pool, "verify", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "_verify_quota_groups", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "_verify_lxd_option", lambda cpus: None)
+    state = cpu_pool.IRQPolicyState((), ())
+    monkeypatch.setattr(cpu_pool, "apply_irq_policy", lambda plan: state)
+    monkeypatch.setattr(cpu_pool, "verify_irq_policy", lambda plan, state: state)
+    restored = []
+    monkeypatch.setattr(cpu_pool, "restore_irq_policy", lambda state: restored.append(state))
+    topology = plan.topology
+    if change == "architecture":
+        topology = replace(topology, architecture="changed")
+    elif change == "allowed":
+        topology = replace(
+            topology, constraints=replace(topology.constraints, allowed_cpus=frozenset({9}))
+        )
+    else:
+        topology = replace(
+            topology,
+            constraints=replace(topology.constraints, parent_effective_cpus=frozenset({9})),
+        )
+    monkeypatch.setattr(cpu_pool, "_collect_applied_topology", lambda plan: topology)
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="topology or constraints changed"):
+        cpu_pool.apply_initial_setup(plan)
+
+    assert restored == [state]
+    assert not cpu_pool._PLAN_PATH.exists()
+
+
+def test_initial_setup_allows_parent_effective_change_for_owned_cpus(tmp_path, monkeypatch):
+    plan = _plan()
+    constraints = replace(plan.topology.constraints, parent_effective_cpus=frozenset({2, 6}))
+    plan = replace(plan, topology=replace(plan.topology, constraints=constraints))
+    applied = replace(
+        plan.topology,
+        constraints=replace(constraints, parent_effective_cpus=frozenset({6})),
+    )
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    monkeypatch.setattr(cpu_pool, "check_initial_controls", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "apply", lambda plan, **kwargs: None)
+    monkeypatch.setattr(cpu_pool, "_run", lambda command, **kwargs: "")
+    monkeypatch.setattr(cpu_pool, "verify", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "_verify_quota_groups", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "_verify_lxd_option", lambda cpus: None)
+    state = cpu_pool.IRQPolicyState((), ())
+    monkeypatch.setattr(cpu_pool, "apply_irq_policy", lambda plan: state)
+    monkeypatch.setattr(cpu_pool, "verify_irq_policy", lambda plan, state: state)
+    monkeypatch.setattr(cpu_pool, "_collect_applied_topology", lambda plan: applied)
+
+    cpu_pool.apply_initial_setup(plan)
+
+    assert json.loads(cpu_pool._PLAN_PATH.read_text())["setup_state"] == "verified"
+
+
+def test_initial_setup_restores_lxd_after_verification_failure(tmp_path, monkeypatch):
+    plan = _plan()
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    monkeypatch.setattr(cpu_pool, "check_initial_controls", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "apply", lambda plan, **kwargs: None)
+    commands = []
+    option = [""]
+
+    def run(command, **kwargs):
+        commands.append(command)
+        if command[:3] == ["snap", "set", "lxd"]:
+            option[0] = command[3].removeprefix("cpus=")
+        if command[:3] == ["snap", "unset", "lxd"]:
+            option[0] = ""
+        return ""
+
+    monkeypatch.setattr(cpu_pool, "_run", run)
+    monkeypatch.setattr(cpu_pool, "_lxd_option", lambda: option[0])
+    monkeypatch.setattr(cpu_pool, "_lxd_server", lambda: {"environment": {"cpu_pool": ""}})
+
+    def fail(plan):
+        raise cpu_pool.CPUPoolError("invalid partition")
+
+    monkeypatch.setattr(cpu_pool, "verify", fail)
+    with pytest.raises(cpu_pool.CPUPoolError, match="invalid partition"):
+        cpu_pool.apply_initial_setup(plan)
+
+    assert ["snap", "unset", "lxd", "cpus"] in commands
+    assert ["systemctl", "start", "snap.lxd.daemon.service"] in commands
+    assert not cpu_pool._PLAN_PATH.exists()
+
+
+def test_initial_setup_refuses_preexisting_quota(tmp_path, monkeypatch):
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path)
+    monkeypatch.setattr(cpu_pool.snap, "quota_groups", lambda: frozenset({"lxdcpu"}))
+    monkeypatch.setattr(cpu_pool, "_run", lambda command, **kwargs: "")
+    with pytest.raises(cpu_pool.CPUPoolError, match="Existing CPU pool control for lxdcpu"):
+        cpu_pool.apply_initial_setup(_plan())
+
+
+def test_recording_plan_does_not_replace_an_existing_file(tmp_path):
+    path = tmp_path / "plan.json"
+    path.write_text("external")
+    with pytest.raises(cpu_pool.CPUPoolError, match="Cannot write CPU pool state"):
+        cpu_pool.write_json_atomic(path, {"setup_state": "verified"}, overwrite=False)
+    assert path.read_text() == "external"
+
+
+def test_initial_setup_does_not_remove_changed_quota_on_rollback(tmp_path, monkeypatch):
+    plan = _plan()
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path)
+    monkeypatch.setattr(cpu_pool, "check_initial_controls", lambda plan: None)
+    monkeypatch.setattr(cpu_pool.snap, "quota_groups", lambda: frozenset({"lxdcpu"}))
+    monkeypatch.setattr(cpu_pool.snap, "quota_group_matches", lambda *args: False)
+    commands = []
+    monkeypatch.setattr(cpu_pool, "_run", lambda command, **kwargs: commands.append(command) or "")
+
+    def apply(plan, *, created_dropins, attempted_groups, uncertain_groups):
+        path = cpu_pool._dropin_path("lxdcpu")
+        path.parent.mkdir(parents=True)
+        path.write_text(cpu_pool._dropin_contents("0"))
+        created_dropins.append(path)
+        attempted_groups.append("lxdcpu")
+        raise cpu_pool.CPUPoolError("injected failure")
+
+    monkeypatch.setattr(cpu_pool, "apply", apply)
+    with pytest.raises(cpu_pool.CPUPoolError, match="recovery incomplete.*changed outside"):
+        cpu_pool.apply_initial_setup(plan)
+    assert not any(command[:2] == ["snap", "remove-quota"] for command in commands)
+    assert cpu_pool._dropin_path("lxdcpu").exists()
+
+
+def test_initial_setup_removes_proven_quota_after_watch_failure(tmp_path, monkeypatch):
+    plan = _plan()
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path)
+    monkeypatch.setattr(cpu_pool, "check_initial_controls", lambda plan: None)
+    groups = set()
+    monkeypatch.setattr(cpu_pool.snap, "quota_groups", lambda: frozenset(groups))
+    monkeypatch.setattr(cpu_pool.snap, "quota_group_matches", lambda *args: True)
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        if command[:2] == ["snap", "remove-quota"]:
+            groups.remove(command[2])
+        return ""
+
+    def create(group, name, cpus):
+        groups.add(group)
+        raise cpu_pool.snap.QuotaCreationError("watch failed", created=True)
+
+    monkeypatch.setattr(cpu_pool, "_run", run)
+    monkeypatch.setattr(cpu_pool.snap, "create_cpu_set_quota", create)
+    with pytest.raises(cpu_pool.CPUPoolError, match="watch failed") as error:
+        cpu_pool.apply_initial_setup(plan)
+    assert "recovery incomplete" not in str(error.value)
+    assert ["snap", "remove-quota", "cephcpu"] in commands
+    assert not groups
+    assert not cpu_pool._dropin_path("cephcpu").exists()
+
+
+def test_initial_setup_keeps_dropin_when_quota_outcome_is_uncertain(tmp_path, monkeypatch):
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path)
+    monkeypatch.setattr(cpu_pool, "check_initial_controls", lambda plan: None)
+    monkeypatch.setattr(cpu_pool.snap, "quota_groups", lambda: frozenset())
+    monkeypatch.setattr(cpu_pool.snap, "quota_changes_pending", lambda: True)
+    monkeypatch.setattr(cpu_pool, "_run", lambda command, **kwargs: "")
+
+    def create(*args):
+        raise cpu_pool.snap.QuotaCreationError("change still running")
+
+    monkeypatch.setattr(cpu_pool.snap, "create_cpu_set_quota", create)
+    with pytest.raises(cpu_pool.CPUPoolError, match="recovery incomplete.*still in progress"):
+        cpu_pool.apply_initial_setup(_plan())
+    assert cpu_pool._dropin_path("cephcpu").exists()
+    assert cpu_pool._recovery_path().exists()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_retry_uncertain_quota_rollback_after_snapd_recovers(tmp_path, monkeypatch, changed):
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path)
+    monkeypatch.setattr(cpu_pool, "check_initial_controls", lambda plan: None)
+    groups = set()
+    monkeypatch.setattr(cpu_pool.snap, "quota_groups", lambda: frozenset(groups))
+    monkeypatch.setattr(cpu_pool.snap, "quota_group_matches", lambda *args: not changed)
+    monkeypatch.setattr(cpu_pool.snap, "quota_changes_pending", lambda: True)
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        if command[:2] == ["snap", "remove-quota"]:
+            groups.remove(command[2])
+        return ""
+
+    monkeypatch.setattr(cpu_pool, "_run", run)
+    monkeypatch.setattr(
+        cpu_pool.snap,
+        "create_cpu_set_quota",
+        lambda *args: (_ for _ in ()).throw(cpu_pool.snap.QuotaCreationError("unavailable")),
+    )
+    with pytest.raises(cpu_pool.CPUPoolError, match="recovery incomplete"):
+        cpu_pool.apply_initial_setup(_plan())
+    groups.add("cephcpu")
+    monkeypatch.setattr(cpu_pool.snap, "quota_changes_pending", lambda: False)
+
+    if changed:
+        with pytest.raises(cpu_pool.CPUPoolError, match="Cannot safely recover"):
+            cpu_pool.recover_initial_setup()
+        assert groups == {"cephcpu"}
+        assert cpu_pool._recovery_path().exists()
+    else:
+        cpu_pool.recover_initial_setup()
+        assert not groups
+        assert not cpu_pool._dropin_path("cephcpu").exists()
+        assert not cpu_pool._recovery_path().exists()
+
+
+def test_setup_accepts_irq_warning_but_rejects_later_error(tmp_path, monkeypatch, caplog):
+    plan = _plan()
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    monkeypatch.setattr(cpu_pool, "check_initial_controls", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "apply", lambda plan, **kwargs: None)
+    monkeypatch.setattr(cpu_pool, "_run", lambda command, **kwargs: "")
+    monkeypatch.setattr(cpu_pool, "verify", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "_verify_quota_groups", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "_verify_lxd_option", lambda cpus: None)
+    monkeypatch.setattr(cpu_pool, "_collect_applied_topology", lambda plan: _plan().topology)
+    warning = "IRQ 42 effective affinity falls outside requested affinity"
+    state = cpu_pool.IRQPolicyState((), (warning,))
+    monkeypatch.setattr(cpu_pool, "apply_irq_policy", lambda plan: state)
+    monkeypatch.setattr(cpu_pool, "verify_irq_policy", lambda plan, state: state)
+    check = [cpu_pool.IRQPolicyCheck((), (warning,))]
+    monkeypatch.setattr(cpu_pool, "check_irq_policy", lambda plan, irq_masks=None: check[0])
+
+    cpu_pool.apply_initial_setup(plan)
+    assert cpu_pool.verify_recorded_setup(frozenset({"lxd", "microceph", "microovn"}), (), ())
+    assert warning in caplog.text
+    assert json.loads(cpu_pool._PLAN_PATH.read_text())["irq_limitations"] == [warning]
+
+    check[0] = cpu_pool.IRQPolicyCheck(("IRQ 42 requested affinity differs",), ())
+    with pytest.raises(cpu_pool.CPUPoolError, match="requested affinity differs"):
+        cpu_pool.verify_recorded_setup(frozenset({"lxd", "microceph", "microovn"}), (), ())
+
+
+def test_initial_setup_rolls_back_on_irq_error(tmp_path, monkeypatch):
+    plan = _plan()
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    monkeypatch.setattr(cpu_pool, "check_initial_controls", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "apply", lambda plan, **kwargs: None)
+    monkeypatch.setattr(cpu_pool, "_run", lambda command, **kwargs: "")
+    monkeypatch.setattr(cpu_pool, "_lxd_option", lambda: "")
+    monkeypatch.setattr(cpu_pool, "_lxd_server", lambda: {"environment": {"cpu_pool": ""}})
+    monkeypatch.setattr(cpu_pool, "verify", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "_verify_quota_groups", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "_verify_lxd_option", lambda cpus: None)
+    state = cpu_pool.IRQPolicyState((), ())
+    restored = []
+    monkeypatch.setattr(cpu_pool, "apply_irq_policy", lambda plan: state)
+    monkeypatch.setattr(cpu_pool, "verify_irq_policy", lambda plan, state: state)
+    monkeypatch.setattr(cpu_pool, "restore_irq_policy", lambda state: restored.append(state))
+    monkeypatch.setattr(
+        cpu_pool,
+        "check_irq_policy",
+        lambda plan, irq_masks=None: cpu_pool.IRQPolicyCheck(
+            ("Cannot verify effective affinity",), ()
+        ),
+    )
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="Cannot verify effective affinity"):
+        cpu_pool.apply_initial_setup(plan)
+
+    assert restored == [state]
+    assert not cpu_pool._PLAN_PATH.exists()
+
+
+@pytest.mark.parametrize("during_apply", [False, True])
+def test_initial_setup_reports_irq_restore_failure(tmp_path, monkeypatch, during_apply):
+    plan = _plan()
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    monkeypatch.setattr(cpu_pool, "check_initial_controls", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "apply", lambda plan, **kwargs: None)
+    monkeypatch.setattr(cpu_pool, "_run", lambda command, **kwargs: "")
+    monkeypatch.setattr(cpu_pool, "_lxd_option", lambda: "")
+    monkeypatch.setattr(cpu_pool, "_lxd_server", lambda: {"environment": {"cpu_pool": ""}})
+    monkeypatch.setattr(cpu_pool, "verify", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "_verify_quota_groups", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "_verify_lxd_option", lambda cpus: None)
+    monkeypatch.setattr(cpu_pool, "_irq_assignments", lambda plan: ({42: "1"}, ()))
+    irq_dir = tmp_path / "irq" / "42"
+    irq_dir.mkdir(parents=True)
+    affinity = irq_dir / "smp_affinity_list"
+    affinity.write_text("0\n")
+    monkeypatch.setattr(cpu_pool, "_IRQ_ROOT", irq_dir.parent)
+    state = cpu_pool.IRQPolicyState((cpu_pool.IRQMask(42, "0", "1", True),), ())
+
+    def apply_irqs(plan):
+        affinity.write_text("1\n")
+        if during_apply:
+            raise cpu_pool.CPUPoolError("injected IRQ apply failure")
+        return state
+
+    monkeypatch.setattr(cpu_pool, "apply_irq_policy", apply_irqs)
+    monkeypatch.setattr(cpu_pool, "verify_irq_policy", lambda plan, state: state)
+    monkeypatch.setattr(cpu_pool, "restore_irq_policy", lambda state: None)
+    monkeypatch.setattr(
+        cpu_pool,
+        "check_irq_policy",
+        lambda plan, irq_masks=None: cpu_pool.IRQPolicyCheck(("injected IRQ failure",), ()),
+    )
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="recovery incomplete.*IRQ 42.*not restored"):
+        cpu_pool.apply_initial_setup(plan)
+
+    assert not cpu_pool._PLAN_PATH.exists()
+
+
+def test_initial_setup_waits_for_lxd_after_removing_created_quota(tmp_path, monkeypatch):
+    plan = _plan()
+    plan = replace(plan, pools=tuple(pool for pool in plan.pools if pool.name != "microceph"))
+    plan = replace(plan, pools=tuple(pool for pool in plan.pools if pool.name != "microovn"))
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path)
+    monkeypatch.setattr(cpu_pool, "check_initial_controls", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "_lxd_option", lambda: "")
+    monkeypatch.setattr(cpu_pool, "_lxd_server", lambda: {"environment": {"cpu_pool": ""}})
+    monkeypatch.setattr(cpu_pool, "_check_lxd_safe_for_setup", lambda: None)
+    monkeypatch.setattr(cpu_pool.snap, "quota_changes_pending", lambda: False)
+    groups = set()
+    monkeypatch.setattr(cpu_pool.snap, "quota_groups", lambda: frozenset(groups))
+    monkeypatch.setattr(cpu_pool.snap, "quota_group_matches", lambda *args: True)
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        if command[:2] == ["snap", "remove-quota"]:
+            groups.remove(command[2])
+        return "not-found" if "--property=LoadState" in command else ""
+
+    def create(group, name, cpus):
+        groups.add(group)
+        raise cpu_pool.snap.QuotaCreationError("watch failed", created=True)
+
+    monkeypatch.setattr(cpu_pool, "_run", run)
+    monkeypatch.setattr(cpu_pool.snap, "create_cpu_set_quota", create)
+    with pytest.raises(cpu_pool.CPUPoolError, match="watch failed") as error:
+        cpu_pool.apply_initial_setup(plan)
+    assert "recovery incomplete" not in str(error.value)
+    assert ["systemctl", "start", "snap.lxd.daemon.service"] in commands
+    assert ["lxd", "waitready", "--timeout=120"] in commands
 
 
 def _prepare_verification(

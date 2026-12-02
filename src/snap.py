@@ -15,6 +15,7 @@ import re
 import socket
 import subprocess
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import lxd_cluster
@@ -61,8 +62,15 @@ class SnapError(Exception):
     """Raised when a snap operation fails."""
 
 
-def set_cpu_set_quota(group: str, snap_name: str, cpu_set: str) -> None:
-    """Add ``snap_name`` to a quota group with the requested CPU set."""
+class QuotaCreationError(SnapError):
+    """A quota creation failed, with its ownership determined when possible."""
+
+    def __init__(self, message: str, *, created: bool = False):
+        super().__init__(message)
+        self.created = created
+
+
+def _cpu_set_quota_command(group: str, snap_name: str, cpu_set: str) -> list[str]:
     if not re.fullmatch(r"[a-z][a-z0-9-]*", group) or not re.fullmatch(
         r"[a-z][a-z0-9-]*", snap_name
     ):
@@ -80,7 +88,59 @@ def set_cpu_set_quota(group: str, snap_name: str, cpu_set: str) -> None:
     if not cpu_ids:
         raise SnapError("CPU set cannot be empty")
 
-    _run(["snap", "set-quota", f"--cpu-set={cpu_set}", group, snap_name])
+    return ["snap", "set-quota", f"--cpu-set={cpu_set}", group, snap_name]
+
+
+def set_cpu_set_quota(group: str, snap_name: str, cpu_set: str) -> None:
+    """Add ``snap_name`` to a quota group with the requested CPU set."""
+    _run(_cpu_set_quota_command(group, snap_name, cpu_set))
+
+
+def create_cpu_set_quota(group: str, snap_name: str, cpu_set: str) -> None:
+    """Create a quota, preserving proof of a completed change if watching fails."""
+    command = _cpu_set_quota_command(group, snap_name, cpu_set)
+    command.insert(2, "--no-wait")
+    try:
+        change_id = _run(command)
+    except (SnapError, OSError) as exc:
+        raise QuotaCreationError(f"Cannot submit quota creation: {exc}") from exc
+    if not re.fullmatch(r"[0-9]+", change_id):
+        raise QuotaCreationError(f"Invalid quota change ID: {change_id!r}")
+
+    watch_error = None
+    try:
+        _run(["snap", "watch", change_id])
+    except (SnapError, OSError) as exc:
+        watch_error = exc
+    try:
+        body = _get_json(_SNAPD_SOCKET, f"/v2/changes/{change_id}")
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise QuotaCreationError(f"Cannot inspect quota change {change_id}: {exc}") from exc
+    change = body.get("result") if isinstance(body, dict) else None
+    if not isinstance(change, dict):
+        raise QuotaCreationError(f"Invalid quota change {change_id} response")
+    tasks = change.get("tasks")
+    created = (
+        change.get("id") == change_id
+        and change.get("kind") == "quota-control"
+        and change.get("summary") == "Create quota group"
+        and change.get("ready") is True
+        and change.get("status") == "Done"
+        and isinstance(tasks, list)
+        and any(
+            isinstance(task, dict)
+            and task.get("kind") == "quota-control"
+            and task.get("summary") == f'Create quota group "{group}"'
+            and task.get("status") == "Done"
+            for task in tasks
+        )
+    )
+    if not created:
+        raise QuotaCreationError(f"Quota change {change_id} did not prove creation of {group}")
+    if watch_error is not None:
+        raise QuotaCreationError(
+            f"Cannot watch completed quota change {change_id}: {watch_error}", created=True
+        ) from watch_error
 
 
 def quota_groups() -> frozenset[str]:
@@ -100,6 +160,54 @@ def quota_groups() -> frozenset[str]:
             raise SnapError("Cannot read snap quota groups: invalid group in response")
         names.add(name)
     return frozenset(names)
+
+
+def quota_changes_pending() -> bool:
+    """Return whether snapd still has a quota change in progress."""
+    try:
+        body = _get_json(_SNAPD_SOCKET, "/v2/changes?select=in-progress")
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise SnapError(f"Cannot inspect pending snapd changes: {exc}") from exc
+    changes = body.get("result") if isinstance(body, dict) else None
+    if not isinstance(changes, list):
+        raise SnapError("Cannot inspect pending snapd changes: invalid response")
+    for change in changes:
+        if not isinstance(change, dict) or not isinstance(change.get("kind"), str):
+            raise SnapError("Cannot inspect pending snapd changes: invalid change")
+        if change["kind"] == "quota-control":
+            return True
+    return False
+
+
+def quota_group_matches(group: str, snap_name: str, cpu_set: str) -> bool:
+    """Check that a quota group still has exactly the settings we created."""
+    try:
+        body = _get_json(_SNAPD_SOCKET, "/v2/quotas")
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise SnapError(f"Cannot read snap quota groups: {exc}") from exc
+    groups = body.get("result") if isinstance(body, dict) else None
+    if not isinstance(groups, list):
+        raise SnapError("Cannot read snap quota groups: unexpected response from snapd")
+    matches = [
+        item for item in groups if isinstance(item, dict) and item.get("group-name") == group
+    ]
+    if len(matches) != 1:
+        return False
+    info = matches[0]
+    constraints = info.get("constraints")
+    if not isinstance(constraints, dict):
+        return False
+    cpu = constraints.get("cpu", {})
+    cpus = constraints.get("cpu-set")
+    return (
+        info.get("snaps") == [snap_name]
+        and not info.get("services")
+        and not info.get("subgroups")
+        and not info.get("parent")
+        and set(constraints) <= {"cpu", "cpu-set"}
+        and cpu == {}
+        and cpus == {"cpus": [int(item) for item in cpu_set.split(",")]}
+    )
 
 
 def _run(cmd: list[str]) -> str:
@@ -162,6 +270,78 @@ def _get_json(socket_path: str, path: str) -> object:
         return json.loads(connection.getresponse().read() or b"{}")
     finally:
         connection.close()
+
+
+def component_install_identity(name: str) -> dict[str, Any] | None:
+    """Return snapd's identity and configuration for an installed component."""
+    if name not in ("microceph", "microovn"):
+        raise SnapError(f"Invalid component: {name}")
+    try:
+        body = _get_json(_SNAPD_SOCKET, f"/v2/snaps/{name}")
+        if (
+            isinstance(body, dict)
+            and body.get("status-code") == 404
+            and isinstance(body.get("result"), dict)
+            and body["result"].get("kind") == "snap-not-found"
+        ):
+            return None
+        info = body.get("result") if isinstance(body, dict) else None
+        if (
+            not isinstance(body, dict)
+            or body.get("status-code") != 200
+            or not isinstance(info, dict)
+            or info.get("name") != name
+            or info.get("status") != "active"
+            or not all(
+                isinstance(info.get(key), str) and info[key]
+                for key in ("revision", "install-date", "tracking-channel")
+            )
+        ):
+            raise SnapError(f"Cannot establish installed {name} identity")
+        config = _get_json(_SNAPD_SOCKET, f"/v2/snaps/{name}/conf")
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise SnapError(f"Cannot inspect {name} installation: {exc}") from exc
+    settings = config.get("result") if isinstance(config, dict) else None
+    if (
+        not isinstance(config, dict)
+        or config.get("status-code") != 200
+        or not isinstance(settings, dict)
+    ):
+        raise SnapError(f"Cannot inspect {name} configuration")
+    return {
+        "revision": info["revision"],
+        "install-date": info["install-date"],
+        "tracking-channel": info["tracking-channel"],
+        "config": settings,
+    }
+
+
+def check_component_uninitialized(name: str) -> None:
+    """Refuse to modify a component with persistent or active cluster identity."""
+    if name not in ("microceph", "microovn"):
+        raise SnapError(f"Invalid component: {name}")
+    state = Path(_CONTROL_SOCKETS[name]).parent
+    try:
+        if not state.is_dir() or any(
+            (state / path).exists()
+            for path in ("daemon.yaml", "database/db.bin", "cluster.crt", "cluster.key")
+        ):
+            raise SnapError(f"Cannot establish that {name} is uninitialized")
+        truststore = state / "truststore"
+        if not truststore.is_dir() or any(truststore.iterdir()):
+            raise SnapError(f"Cannot establish that {name} is uninitialized")
+        body = _get_json(_CONTROL_SOCKETS[name], "/core/1.0")
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise SnapError(f"Cannot inspect {name} cluster state: {exc}") from exc
+    metadata = body.get("metadata") if isinstance(body, dict) else None
+    if (
+        not isinstance(body, dict)
+        or body.get("status_code") != 200
+        or not isinstance(metadata, dict)
+        or metadata.get("ready") is not False
+        or metadata.get("address") != ""
+    ):
+        raise SnapError(f"Cannot establish that {name} is uninitialized")
 
 
 def tracked_channels() -> dict[str, str]:

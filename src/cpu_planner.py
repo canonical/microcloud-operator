@@ -104,6 +104,7 @@ class CPUProfile:
     threads_per_core: int
     numa_nodes: int
     groups: tuple[CPURequirement, ...]
+    validated_components: tuple[frozenset[str], ...] = ()
 
 
 # Temporary profile from the spec's illustrative example, not yet hardware-validated.
@@ -1130,3 +1131,14 @@ def plan_cpu_pools(topology: HostTopology, *, components: frozenset[str]) -> CPU
     return allocate_cpu_pools(
         topology, _select_profile(topology, components), components=components
     )
+
+
+def validated_cpu_plan(topology: HostTopology, *, components: frozenset[str]) -> CPUPlan:
+    """Plan for deployment only when the matching hardware profile is validated."""
+    profile = _select_profile(topology, components)
+    if components not in profile.validated_components:
+        raise CPUPlannerError(
+            f"Host CPU profile {profile.name} version {profile.version} is not validated "
+            f"for components {sorted(components)}"
+        )
+    return allocate_cpu_pools(topology, profile, components=components)
