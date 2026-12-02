@@ -3595,7 +3595,8 @@ class TestMemberReconcile:
         assert "record the cluster mode" in stub.unit.status.message
         stub._sessions.join_member.assert_not_called()
 
-    def test_clustered_member_of_another_microcloud_blocks(self):
+    def test_a_clustered_member_with_another_certificate_waits(self):
+        """LXD reports itself clustered while a join is still writing its certificate."""
         from charm import MicroCloudCharm
         from cluster_relation import OrchestratorFacts
 
@@ -3606,7 +3607,11 @@ class TestMemberReconcile:
         ):
             problem = MicroCloudCharm._reconcile_member_clustered(stub)
 
-        assert problem == "already a member of another MicroCloud"
+        assert isinstance(problem, Transient)
+        assert problem == (
+            "LXD does not have this MicroCloud's certificate: "
+            "still joining, or a member of another MicroCloud"
+        )
 
     def test_status_notes_a_removed_orchestrator_relation(self):
         from charm import MicroCloudCharm

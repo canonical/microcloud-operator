@@ -855,8 +855,15 @@ class MicroCloudCharm(ops.CharmBase):
                 logger.warning("Cannot read the cluster certificate: %s", exc)
             if fingerprint:
                 self._relations.publish_member({}, fingerprint=fingerprint)
+                # LXD reports itself clustered before it writes the cluster
+                # certificate, so a unit still joining differs for a moment.
+                # A member of another MicroCloud differs for good, and blocks
+                # once the transient problem outlasts a join.
                 if facts.fingerprint and fingerprint != facts.fingerprint:
-                    return "already a member of another MicroCloud"
+                    return Transient(
+                        "LXD does not have this MicroCloud's certificate: "
+                        "still joining, or a member of another MicroCloud"
+                    )
 
         # The orchestrator leader validates the whole cluster. This
         # application's leader only checks that its own clustered units are
