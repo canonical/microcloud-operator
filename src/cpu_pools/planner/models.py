@@ -106,6 +106,7 @@ class CPUProfile:
     numa_nodes: int
     groups: tuple[CPURequirement, ...]
     cpu_identity: tuple[tuple[str, str], ...] = ()
+    validated_components: tuple[frozenset[str], ...] = ()
 
 
 @dataclass(frozen=True)

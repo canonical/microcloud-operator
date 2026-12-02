@@ -27,6 +27,7 @@ from cpu_pools.planner import (
     PhysicalCore,
     collect_host_topology,
     plan_cpu_pools,
+    validated_cpu_plan,
 )
 from cpu_pools.planner.allocation import _allocate_cpu_pools, _largest_remainder
 from cpu_pools.planner.cache import _CacheAllocator
@@ -858,6 +859,25 @@ def test_arm64_profile_matches_native_implementer_and_part(monkeypatch):
     ):
         with pytest.raises(CPUPlannerError, match="Unsupported host"):
             plan_cpu_pools(replace(topology, cpu_models=fields), components=frozenset({"lxd"}))
+
+
+def test_deployment_requires_a_validated_host_profile(monkeypatch):
+    topology = _planner_topology()
+    profile = _planner_profile(topology)
+    monkeypatch.setattr(profiles, "_CPU_PROFILES", (profile,))
+
+    with pytest.raises(CPUPlannerError, match="profile test version 1 is not validated"):
+        validated_cpu_plan(topology, components=frozenset({"lxd"}))
+
+    monkeypatch.setattr(
+        profiles,
+        "_CPU_PROFILES",
+        (replace(profile, validated_components=(frozenset({"lxd"}),)),),
+    )
+    plan = validated_cpu_plan(topology, components=frozenset({"lxd"}))
+    assert plan.profile_name == "test"
+    with pytest.raises(CPUPlannerError, match="is not validated"):
+        validated_cpu_plan(topology, components=frozenset({"lxd", "microceph"}))
 
 
 @pytest.mark.parametrize(

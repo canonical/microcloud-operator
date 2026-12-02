@@ -205,7 +205,7 @@ def monitor_plan_from_data(data: object) -> MonitorPlan:
     )
 
 
-def write_json_atomic(path: Path, data: object) -> None:
+def write_json_atomic(path: Path, data: object, *, overwrite: bool = True) -> None:
     """Atomically write JSON data to a local status or plan file."""
     temporary_path = None
     try:
@@ -218,7 +218,11 @@ def write_json_atomic(path: Path, data: object) -> None:
             temporary.write("\n")
             temporary.flush()
             os.fsync(temporary.fileno())
-        os.replace(temporary_path, path)
+        if overwrite:
+            os.replace(temporary_path, path)
+        else:
+            os.link(temporary_path, path)
+            temporary_path.unlink()
     except OSError as exc:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)

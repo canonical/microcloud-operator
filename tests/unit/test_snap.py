@@ -57,6 +57,81 @@ def test_set_cpu_set_quota_rejects_invalid_values(group, snap_name, cpu_set):
         snap.set_cpu_set_quota(group, snap_name, cpu_set)
 
 
+def _quota_change(status="Done", *, summary="Create quota group", ready=True):
+    return {
+        "result": {
+            "id": "42",
+            "kind": "quota-control",
+            "summary": summary,
+            "ready": ready,
+            "status": status,
+            "tasks": [
+                {
+                    "kind": "quota-control",
+                    "summary": 'Create quota group "lxdcpu"',
+                    "status": status,
+                }
+            ],
+        }
+    }
+
+
+def test_quota_creation_tracks_completed_change_if_watch_fails():
+    with (
+        patch.object(snap, "_run", side_effect=["42", snap.SnapError("watch failed")]),
+        patch.object(snap, "_get_json", return_value=_quota_change()),
+        pytest.raises(snap.QuotaCreationError, match="watch failed") as error,
+    ):
+        snap.create_cpu_set_quota("lxdcpu", "lxd", "2,3")
+    assert error.value.created
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        _quota_change("Error"),
+        _quota_change("Doing", ready=False),
+        _quota_change(summary="Update quota group"),
+    ],
+)
+def test_quota_creation_does_not_claim_ambiguous_change(change):
+    with (
+        patch.object(snap, "_run", side_effect=["42", snap.SnapError("watch failed")]),
+        patch.object(snap, "_get_json", return_value=change),
+        pytest.raises(snap.QuotaCreationError) as error,
+    ):
+        snap.create_cpu_set_quota("lxdcpu", "lxd", "2,3")
+    assert not error.value.created
+
+
+def test_uninitialized_component_rejects_persistent_cluster_identity(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "truststore").mkdir()
+    monkeypatch.setitem(snap._CONTROL_SOCKETS, "microceph", str(state / "control.socket"))
+    monkeypatch.setattr(
+        snap,
+        "_get_json",
+        lambda *args: {"status_code": 200, "metadata": {"ready": False, "address": ""}},
+    )
+    snap.check_component_uninitialized("microceph")
+    (state / "daemon.yaml").write_text("name: external\n")
+    with pytest.raises(snap.SnapError, match="uninitialized"):
+        snap.check_component_uninitialized("microceph")
+
+
+def test_component_identity_requires_a_definitive_snapd_response(monkeypatch):
+    monkeypatch.setattr(
+        snap,
+        "_get_json",
+        lambda *args: {"status-code": 404, "result": {"kind": "snap-not-found"}},
+    )
+    assert snap.component_install_identity("microceph") is None
+    monkeypatch.setattr(snap, "_get_json", lambda *args: {"status-code": 500, "result": {}})
+    with pytest.raises(snap.SnapError, match="identity"):
+        snap.component_install_identity("microceph")
+
+
 def test_quota_groups_reads_group_names_from_snapd():
     response = {
         "result": [{"group-name": "cephcpu"}, {"group-name": "lxdcpu"}],
@@ -114,3 +189,20 @@ def test_quota_group_rejects_malformed_cpu_set(cpus):
     with patch.object(snap, "_get_json", return_value=response):
         with pytest.raises(snap.SnapError, match="invalid CPU set"):
             snap.quota_group_matches("lxdcpu", "lxd", "2,3")
+
+
+@pytest.mark.parametrize(
+    ("changes", "pending"),
+    [([], False), ([{"kind": "install-snap"}], False), ([{"kind": "quota-control"}], True)],
+)
+def test_quota_changes_pending(changes, pending):
+    with patch.object(snap, "_get_json", return_value={"result": changes}):
+        assert snap.quota_changes_pending() is pending
+
+
+def test_quota_changes_pending_requires_definitive_response():
+    with (
+        patch.object(snap, "_get_json", return_value={"result": {}}),
+        pytest.raises(snap.SnapError, match="invalid response"),
+    ):
+        snap.quota_changes_pending()

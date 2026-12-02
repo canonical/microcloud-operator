@@ -354,6 +354,12 @@ class ClusterCoordinator:
         relation = self.relation
         return relation is not None and relation.data[self._charm.unit].get(_KEY_READY) == "true"
 
+    def withdraw_ready(self) -> None:
+        """Withdraw a previously published readiness marker."""
+        relation = self.relation
+        if relation is not None:
+            relation.data[self._charm.unit].pop(_KEY_READY, None)
+
     def all_ready(self, pending: list[PeerSystem] | None = None) -> bool:
         """Return True once every unit that is to be listed has published ready.
 

@@ -47,9 +47,11 @@ def _parse_ids(value: str, source: str) -> frozenset[int]:
     return frozenset(ids)
 
 
-def _run(command: list[str]) -> str:
+def _run(command: list[str], *, timeout: int = 30) -> str:
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=30)
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=True, timeout=timeout
+        )
         return result.stdout.strip()
     except FileNotFoundError as exc:
         raise CPUPoolError(f"Command not found: {command[0]}") from exc

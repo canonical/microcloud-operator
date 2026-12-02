@@ -1138,6 +1138,7 @@ class TestHeldStatus:
         stub._storage_ceph_paths.return_value = ([], None)
         stub._cos_related.return_value = False
         stub._coordinator = MagicMock()
+        stub._relations = MagicMock()
         stub._sessions = MagicMock()
 
         def deploy(*args):
@@ -1164,6 +1165,7 @@ class TestHeldStatus:
             "ceph-public-network: '10.0.0.0/24' is not an IPv6 /64 or /56"
         )
         stub._coordinator = MagicMock()
+        stub._relations = MagicMock()
 
         MicroCloudCharm._reconcile(stub)
 
@@ -1182,6 +1184,7 @@ class TestHeldStatus:
         stub._network.ovn_uplink_interface.return_value = ("", None)
         stub._network.network_options_problem.return_value = None
         stub._coordinator = MagicMock()
+        stub._relations = MagicMock()
 
         with patch("charm.loopback.ensure", return_value="Cannot put addresses on lo: boom"):
             MicroCloudCharm._reconcile(stub)
@@ -1204,6 +1207,7 @@ class TestHeldStatus:
         stub._storage_ceph_paths.return_value = ([], None)
         stub._cos_related.return_value = False
         stub._coordinator = MagicMock()
+        stub._relations = MagicMock()
         stub._sessions = MagicMock()
         stub._reconcile_deploy.return_value = None
         with (
@@ -1578,6 +1582,184 @@ peers:
             harness.cleanup()
 
 
+def test_cpu_setup_does_not_apply_a_plan_after_topology_changes():
+    from charm import MicroCloudCharm
+    from cpu_pools import enforcement as cpu_pool
+
+    stub = MagicMock(spec=MicroCloudCharm)
+    stub.unit.name = "microcloud/0"
+    stub._network = MagicMock(spec=UnitNetwork)
+    stub._network.configured_network.return_value = None
+    stub._network.binding_network.return_value = None
+    stub._bgp_uplinks.return_value = []
+    initial, changed, plan = object(), object(), object()
+    install = MagicMock()
+    with (
+        patch("charm.cpu_pool.ensure_monitor"),
+        patch("charm.cpu_pool.verify_recorded_setup", return_value=False),
+        patch("charm.cpu_planner.collect_host_topology", side_effect=[initial, changed]),
+        patch("charm.cpu_planner.validated_cpu_plan", return_value=plan),
+        patch("charm.snap.is_installed", return_value=False),
+        patch("charm.cpu_pool.apply_initial_setup") as apply,
+        pytest.raises(cpu_pool.CPUPoolError, match="changed during snap install"),
+    ):
+        MicroCloudCharm._ensure_host_cpu_setup(
+            stub,
+            {"lxd": "6/stable"},
+            {"ovn_uplink_interface": "", "storage_ceph_paths": []},
+            install,
+        )
+    install.assert_called_once()
+    apply.assert_not_called()
+
+
+def test_cpu_setup_missing_verified_plan_blocks_later_hook(monkeypatch):
+    import ops
+    import ops.testing
+
+    from charm import MicroCloudCharm
+    from cpu_pools import enforcement as cpu_pool
+
+    topology = object()
+
+    def reconcile(charm):
+        try:
+            charm._ensure_host_cpu_setup(
+                {"lxd": "6/stable"},
+                {"ovn_uplink_interface": "", "storage_ceph_paths": []},
+                lambda channels: None,
+            )
+        except cpu_pool.CPUPoolError as exc:
+            charm.unit.status = ops.BlockedStatus(str(exc))
+        else:
+            charm.unit.status = ops.ActiveStatus()
+
+    monkeypatch.setattr(MicroCloudCharm, "_reconcile", reconcile)
+    monkeypatch.setattr(MicroCloudCharm, "_bgp_uplinks", lambda self: [])
+    monkeypatch.setattr(UnitNetwork, "binding_network", lambda self, binding: None)
+    monkeypatch.setattr(UnitNetwork, "configured_network", lambda self, binding: None)
+    monkeypatch.setattr(cpu_pool, "ensure_monitor", lambda *args: None)
+    monkeypatch.setattr(cpu_pool, "recover_initial_setup", lambda: None)
+    monkeypatch.setattr(cpu_pool, "verify_recorded_setup", lambda *args: False)
+    apply = MagicMock()
+    monkeypatch.setattr(cpu_pool, "apply_initial_setup", apply)
+    monkeypatch.setattr("charm.cpu_planner.collect_host_topology", lambda **kwargs: topology)
+    monkeypatch.setattr("charm.cpu_planner.validated_cpu_plan", lambda *args, **kwargs: object())
+    monkeypatch.setattr("snap.is_installed", lambda name: False)
+
+    ctx = ops.testing.Context(MicroCloudCharm)
+    first = ctx.run(ctx.on.config_changed(), ops.testing.State())
+    assert isinstance(first.unit_status, ops.testing.ActiveStatus)
+    second = ctx.run(ctx.on.config_changed(), first)
+    assert isinstance(second.unit_status, ops.testing.BlockedStatus)
+    assert "verified CPU pool plan is missing" in second.unit_status.message
+    apply.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["install", "install_after", "apply"])
+def test_cpu_setup_retries_charm_owned_components_across_hooks(monkeypatch, failure):
+    import ops
+    import ops.testing
+
+    import snap
+    from charm import MicroCloudCharm
+    from cpu_pools import enforcement as cpu_pool
+
+    channels = {"lxd": "6/stable", "microceph": "tentacle/stable", "microovn": "26.03/stable"}
+    installed = {}
+    attempts = []
+    initial = object()
+
+    def install(one):
+        name = next(iter(one))
+        attempts.append(name)
+        if failure == "install" and name == "microovn" and attempts.count(name) == 1:
+            raise snap.SnapError("injected install failure")
+        if name in ("microceph", "microovn"):
+            installed[name] = {"revision": "1", "install-date": name, "config": {}}
+        if failure == "install_after" and name == "microovn" and attempts.count(name) == 1:
+            raise snap.SnapError("injected failure after installation")
+
+    applies = []
+
+    def apply(plan):
+        applies.append(plan)
+        if failure == "apply" and len(applies) == 1:
+            raise cpu_pool.CPUPoolError("injected apply failure")
+
+    def reconcile(charm):
+        try:
+            charm._ensure_host_cpu_setup(
+                channels, {"ovn_uplink_interface": "", "storage_ceph_paths": []}, install
+            )
+        except (cpu_pool.CPUPoolError, snap.SnapError) as exc:
+            charm.unit.status = ops.BlockedStatus(str(exc))
+        else:
+            charm.unit.status = ops.ActiveStatus()
+
+    monkeypatch.setattr(MicroCloudCharm, "_reconcile", reconcile)
+    monkeypatch.setattr(MicroCloudCharm, "_bgp_uplinks", lambda self: [])
+    monkeypatch.setattr(UnitNetwork, "binding_network", lambda self, binding: None)
+    monkeypatch.setattr(UnitNetwork, "configured_network", lambda self, binding: None)
+    monkeypatch.setattr(cpu_pool, "ensure_monitor", lambda *args: None)
+    monkeypatch.setattr(cpu_pool, "verify_recorded_setup", lambda *args: False)
+    monkeypatch.setattr(cpu_pool, "apply_initial_setup", apply)
+    monkeypatch.setattr("charm.cpu_planner.collect_host_topology", lambda **kwargs: initial)
+    monkeypatch.setattr("charm.cpu_planner.validated_cpu_plan", lambda *args, **kwargs: object())
+    monkeypatch.setattr(snap, "is_installed", lambda name: False)
+    monkeypatch.setattr(snap, "component_install_identity", lambda name: installed.get(name))
+    monkeypatch.setattr(snap, "check_component_uninitialized", lambda name: None)
+    monkeypatch.setattr(snap, "install", lambda name, channel: install({name: channel}))
+    monkeypatch.setattr(snap, "hold", lambda name: None)
+
+    ctx = ops.testing.Context(MicroCloudCharm)
+    first = ctx.run(ctx.on.config_changed(), ops.testing.State())
+    assert isinstance(first.unit_status, ops.testing.BlockedStatus)
+    second = ctx.run(ctx.on.config_changed(), first)
+    assert isinstance(second.unit_status, ops.testing.ActiveStatus)
+    assert attempts.count("microceph") == 2
+
+
+@pytest.mark.parametrize("change", ["preexisting", "replaced", "removed"])
+def test_cpu_setup_refuses_preexisting_or_changed_component(monkeypatch, change):
+    import snap
+    from charm import MicroCloudCharm
+    from cpu_pools import enforcement as cpu_pool
+
+    stub = MagicMock(spec=MicroCloudCharm)
+    stub.unit.name = "microcloud/0"
+    stub._stored = SimpleNamespace(
+        cpu_setup_owned_snaps={"microceph": {"revision": "old"}}
+        if change != "preexisting"
+        else {},
+        cpu_setup_complete=False,
+    )
+    stub._network = MagicMock(spec=UnitNetwork)
+    stub._network.configured_network.return_value = None
+    stub._network.binding_network.return_value = None
+    stub._bgp_uplinks.return_value = []
+    monkeypatch.setattr(cpu_pool, "ensure_monitor", lambda *args: None)
+    monkeypatch.setattr(cpu_pool, "verify_recorded_setup", lambda *args: False)
+    monkeypatch.setattr("charm.cpu_planner.collect_host_topology", lambda **kwargs: object())
+    monkeypatch.setattr("charm.cpu_planner.validated_cpu_plan", lambda *args, **kwargs: object())
+    monkeypatch.setattr(snap, "is_installed", lambda name: False)
+    monkeypatch.setattr(
+        snap,
+        "component_install_identity",
+        lambda name: None if change == "removed" else {"revision": "new"},
+    )
+    install = MagicMock()
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="cannot be safely adopted|disappeared"):
+        MicroCloudCharm._ensure_host_cpu_setup(
+            stub,
+            {"lxd": "6/stable", "microceph": "tentacle/stable"},
+            {"ovn_uplink_interface": "", "storage_ceph_paths": []},
+            install,
+        )
+    install.assert_not_called()
+
+
 class TestGrowCharm:
     """Forming and growing the cluster through join sessions."""
 
@@ -1596,7 +1778,8 @@ class TestGrowCharm:
         stub.charm_dir = Path("/charm")
         stub.config = {"session-timeout": 300}
         stub._status_held = False
-        stub._stored = SimpleNamespace(session_failures=0)
+        stub._stored = SimpleNamespace(session_failures=0, cpu_setup_complete=False)
+        stub._relations = MagicMock()
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.bind_address.return_value = "10.0.0.1"
         stub._network.ovn_uplink_interface.return_value = ("", None)
@@ -1635,6 +1818,9 @@ class TestGrowCharm:
         stub._sessions.join.return_value = None
         stub._network.ovn_uplink_interface.return_value = ("enp9s0", None)
         stub._network.missing_uplink_interface.return_value = uplink_problem
+        stub._ensure_host_cpu_setup.side_effect = lambda channels, system, install: install(
+            channels
+        )
 
         with (
             patch("charm.snap.ensure_snaps") as ensure_snaps,
@@ -1791,6 +1977,19 @@ class TestGrowCharm:
         stub._sessions.join.assert_called_once_with("secret")
         stub._sessions.lead.assert_not_called()
 
+    def test_cpu_setup_failure_blocks_orchestrator_readiness(self):
+        from charm import MicroCloudCharm
+        from cpu_pools import enforcement as cpu_pool
+
+        stub = self._stub(leader=True)
+        stub._network.ovn_uplink_interface.return_value = ("", None)
+        stub._ensure_host_cpu_setup.side_effect = cpu_pool.CPUPoolError("unvalidated profile")
+        problem = MicroCloudCharm._reconcile_deploy(stub, False, [])
+
+        assert problem == "Host CPU setup: unvalidated profile"
+        stub._coordinator.publish_ready.assert_not_called()
+        stub._sessions.lead.assert_not_called()
+
     # ---- _reconcile ----
 
     def _reconcile(self, stub, *, initialized, members):
@@ -1836,6 +2035,19 @@ class TestGrowCharm:
         stub._coordinator = MagicMock(spec=ClusterCoordinator)
         stub._coordinator.pending_systems.side_effect = pending_systems
         stub._coordinator.session.return_value = current
+
+    def test_missing_previously_verified_cpu_plan_withdraws_readiness(self):
+        import ops
+
+        stub = self._stub(leader=True)
+        stub._stored.cpu_setup_complete = True
+        with patch("charm.cpu_pool.verify_existing_setup", return_value=False):
+            self._reconcile(stub, initialized=True, members=["node0"])
+
+        assert isinstance(stub.unit.status, ops.BlockedStatus)
+        assert "verified CPU pool plan is missing" in stub.unit.status.message
+        stub._coordinator.withdraw_ready.assert_called_once()
+        stub._reconcile_observe_only.assert_not_called()
 
     def test_clustered_leader_observes_once_every_unit_is_a_member(self):
         """Lagging flags right after a bootstrap must not start a new session."""
@@ -2820,6 +3032,7 @@ class TestFailureDomains:
         stub._storage_ceph_paths.return_value = ([], None)
         stub._coordinator = MagicMock()
         stub._coordinator.session.return_value = session
+        stub._relations = MagicMock()
         if session is None:
             stub._open_session.return_value = None
         stub._reconcile_deploy.return_value = None
@@ -3148,6 +3361,8 @@ class TestClusterMode:
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.ovn_uplink_interface.return_value = ("", "no uplink for node0")
         stub._check_cluster_mode.return_value = None
+        stub._coordinator = MagicMock()
+        stub._relations = MagicMock()
 
         with patch("charm.microcloud.is_initialized", return_value=False):
             MicroCloudCharm._reconcile(stub)
@@ -3243,6 +3458,9 @@ class TestMemberReconcile:
         stub._coordinator.cluster_mode.return_value = mode
         stub._network = MagicMock(spec=UnitNetwork)
         stub._relations = MagicMock(spec=ClusterRelation)
+        stub._ensure_host_cpu_setup.side_effect = lambda channels, system, install: install(
+            channels
+        )
         stub._relations.orchestrator_relation.return_value = (
             _relation("main") if relation else None
         )
@@ -3306,6 +3524,17 @@ class TestMemberReconcile:
         install.assert_not_called()
         stub._relations.publish_member.assert_any_call({}, ready=True)
         stub._sessions.join_member.assert_called_once()
+
+    def test_cpu_setup_failure_withdraws_member_readiness(self):
+        from cpu_pools import enforcement as cpu_pool
+
+        stub = self._stub()
+        stub._ensure_host_cpu_setup.side_effect = cpu_pool.CPUPoolError("unvalidated profile")
+        problem, _, _ = self._reconcile(stub)
+
+        assert problem == "Host CPU setup: unvalidated profile"
+        stub._relations.publish_member.assert_any_call({}, ready=False)
+        stub._sessions.join_member.assert_not_called()
 
     def test_only_a_worker_of_the_published_session_is_kept(self):
         """Also when a prerequisite keeps this unit from reaching that session."""

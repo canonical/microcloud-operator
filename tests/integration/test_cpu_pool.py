@@ -155,6 +155,10 @@ def _test_plan(
     return _allocate_cpu_pools(topology, profile, _requirements(profile, components))
 
 
+def _lxd_cpu_set(plan: cpu_planner.CPUPlan) -> str:
+    return next(spec.cpu_set for spec in cpu_pool._pool_specs(plan) if spec.name == "lxd")
+
+
 def _unit_active(unit: str) -> bool:
     result = subprocess.run(
         ["systemctl", "is-active", unit],
@@ -333,12 +337,241 @@ def test_apply_and_verify_live_cpu_pool() -> None:
 
     try:
         cpu_pool.apply(plan)
+        try:
+            _run("/snap/bin/lxd", "waitready", "--timeout=120", timeout=150)
+        except subprocess.CalledProcessError as exc:
+            raise AssertionError(f"LXD did not become ready: {exc.stderr.strip()}") from exc
         _run("snap", "set", "lxd", f"cpus={cpu_set}")
         _run("systemctl", "restart", "snap.lxd.daemon.service")
         _run("/snap/bin/lxd", "waitready", "--timeout=120", timeout=150)
         cpu_pool.verify(plan)
     finally:
         _cleanup_lxd_cpu_test(expected_dropin, cpu_set)
+
+
+def test_initial_cpu_setup_live(tmp_path, monkeypatch) -> None:
+    _live_enabled("CPU_POOL_APPLY_LIVE")
+    _preflight_lxd_cpu_test()
+    topology = cpu_planner.collect_host_topology(
+        osd_devices=(), ovn_devices=(), reserved_cpus=frozenset()
+    )
+    plan = _test_plan(topology, frozenset({"lxd"}))
+    pool = next(pool for pool in plan.pools if pool.name == "lxd")
+    expected_dropin = cpu_pool._dropin_contents(",".join(map(str, pool.memory_nodes)))
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+
+    try:
+        cpu_pool.apply_initial_setup(plan)
+        assert cpu_pool.verify_recorded_setup(frozenset({"lxd"}), (), ())
+    finally:
+        _cleanup_lxd_cpu_test(expected_dropin, _lxd_cpu_set(plan))
+
+
+def test_initial_cpu_setup_rollback_live(tmp_path, monkeypatch) -> None:
+    _live_enabled("CPU_POOL_APPLY_LIVE")
+    _preflight_lxd_cpu_test()
+    topology = cpu_planner.collect_host_topology(
+        osd_devices=(), ovn_devices=(), reserved_cpus=frozenset()
+    )
+    plan = _test_plan(topology, frozenset({"lxd"}))
+    pool = next(pool for pool in plan.pools if pool.name == "lxd")
+    expected_dropin = cpu_pool._dropin_contents(",".join(map(str, pool.memory_nodes)))
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+
+    def fail_verification(plan):
+        raise cpu_pool.CPUPoolError("injected verification failure")
+
+    monkeypatch.setattr(cpu_pool, "verify", fail_verification)
+    try:
+        with pytest.raises(cpu_pool.CPUPoolError, match="injected verification failure") as error:
+            cpu_pool.apply_initial_setup(plan)
+        assert "recovery incomplete" not in str(error.value)
+        assert not _configured_lxd_cpu_pool()
+        assert not _lxd_cpu_pool()
+        assert "lxdcpu" not in snap.quota_groups()
+        assert not cpu_pool._dropin_path("lxdcpu").exists()
+    finally:
+        _cleanup_lxd_cpu_test(expected_dropin, _lxd_cpu_set(plan))
+
+
+def test_initial_cpu_setup_retries_unresolved_quota_rollback_live(tmp_path, monkeypatch) -> None:
+    _live_enabled("CPU_POOL_APPLY_LIVE")
+    _preflight_lxd_cpu_test()
+    topology = cpu_planner.collect_host_topology(
+        osd_devices=(), ovn_devices=(), reserved_cpus=frozenset()
+    )
+    plan = _test_plan(topology, frozenset({"lxd"}))
+    pool = next(pool for pool in plan.pools if pool.name == "lxd")
+    expected_dropin = cpu_pool._dropin_contents(",".join(map(str, pool.memory_nodes)))
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    create_quota = snap.create_cpu_set_quota
+    pending_changes = snap.quota_changes_pending
+
+    def fail_after_creation(*args):
+        create_quota(*args)
+        raise snap.QuotaCreationError("injected unresolved quota outcome")
+
+    monkeypatch.setattr(snap, "create_cpu_set_quota", fail_after_creation)
+    monkeypatch.setattr(snap, "quota_changes_pending", lambda: True)
+    try:
+        with pytest.raises(cpu_pool.CPUPoolError, match="recovery incomplete"):
+            cpu_pool.apply_initial_setup(plan)
+        assert "lxdcpu" in snap.quota_groups()
+        assert cpu_pool._recovery_path().exists()
+        monkeypatch.setattr(snap, "quota_changes_pending", pending_changes)
+        cpu_pool.recover_initial_setup()
+        assert "lxdcpu" not in snap.quota_groups()
+        assert not cpu_pool._recovery_path().exists()
+        assert not cpu_pool._dropin_path("lxdcpu").exists()
+    finally:
+        _cleanup_lxd_cpu_test(expected_dropin, _lxd_cpu_set(plan))
+
+
+@pytest.mark.parametrize("case", ["success", "unsteerable", "rollback"])
+def test_initial_cpu_setup_checks_live_irq_affinity(tmp_path, monkeypatch, case) -> None:
+    _live_enabled("CPU_POOL_APPLY_LIVE")
+    _live_enabled("CPU_POOL_IRQ_LIVE")
+    _preflight_lxd_cpu_test()
+    device = os.environ.get("CPU_POOL_IRQ_DEVICE", "").strip()
+    assert device, "Set CPU_POOL_IRQ_DEVICE to an IRQ-capable network interface"
+    topology = cpu_planner.collect_host_topology(
+        osd_devices=(), ovn_devices=(), reserved_cpus=frozenset()
+    )
+    nodes = topology.constraints.online_nodes
+    assert len(nodes) == 1, "This test requires a single NUMA node"
+    topology = replace(topology, ovn_devices=(cpu_planner.Device(device, next(iter(nodes))),))
+    plan = _test_plan(topology, frozenset({"lxd"}))
+    assignments = {
+        assignment.irq: assignment.requested
+        for assignment in cpu_pool_irq._irq_inventory(plan).assignments
+    }
+    if not assignments:
+        pytest.skip("No IRQs were found for the configured device")
+    if case == "unsteerable":
+        rejected_irq = next(
+            (
+                irq
+                for irq, requested in assignments.items()
+                if cpu_pool_irq._read_irq_ids(
+                    cpu_pool_irq._irq_affinity_path(irq, "smp_affinity_list"),
+                    f"IRQ {irq} affinity",
+                )
+                != cpu_pool._parse_ids(requested, f"IRQ {irq} planned affinity")
+            ),
+            None,
+        )
+        if rejected_irq is None:
+            pytest.skip("No IRQ requires an affinity change")
+        write_affinity = cpu_pool_irq._write_irq_affinity
+
+        def reject_one_affinity(irq, affinity):
+            if irq == rejected_irq:
+                raise cpu_pool.CPUPoolError("Injected unsteerable IRQ") from OSError(
+                    errno.EINVAL, "injected rejection"
+                )
+            write_affinity(irq, affinity)
+
+        monkeypatch.setattr(cpu_pool_irq, "_write_irq_affinity", reject_one_affinity)
+    pool = next(pool for pool in plan.pools if pool.name == "lxd")
+    expected_dropin = cpu_pool._dropin_contents(",".join(map(str, pool.memory_nodes)))
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    apply_irq_policy = cpu_pool.apply_irq_policy
+    states = []
+
+    def apply_irqs(plan):
+        state = apply_irq_policy(plan)
+        states.append(state)
+        return state
+
+    def collect_applied(plan):
+        collected = cpu_planner.collect_host_topology(
+            osd_devices=(),
+            ovn_devices=(),
+            reserved_cpus=frozenset(),
+            owned_cgroups=cpu_pool._owned_cgroups(plan),
+        )
+        return replace(
+            collected,
+            ovn_devices=topology.ovn_devices,
+            architecture="changed" if case == "rollback" else collected.architecture,
+        )
+
+    monkeypatch.setattr(cpu_pool, "_collect_applied_topology", collect_applied)
+    monkeypatch.setattr(cpu_pool, "apply_irq_policy", apply_irqs)
+    try:
+        if case == "rollback":
+            with pytest.raises(
+                cpu_pool.CPUPoolError, match="topology or constraints changed"
+            ) as e:
+                cpu_pool.apply_initial_setup(plan)
+            assert "recovery incomplete" not in str(e.value)
+            for mask in states[0].masks:
+                path = cpu_pool_irq._irq_affinity_path(mask.irq, "smp_affinity_list")
+                assert cpu_pool_irq._read_irq_ids(path, str(path)) == cpu_pool._parse_ids(
+                    mask.previous, f"IRQ {mask.irq} previous affinity"
+                )
+        else:
+            cpu_pool.apply_initial_setup(plan)
+            assert cpu_pool.verify_recorded_setup(frozenset({"lxd"}), (), (device,))
+            if case == "unsteerable":
+                assert any(
+                    mask.irq == rejected_irq and not mask.applied for mask in states[0].masks
+                )
+                record = cpu_pool_monitor.check_once(cpu_pool._PLAN_PATH)
+                assert record["state"] == "ok", record
+                assert any(
+                    f"IRQ {rejected_irq} cannot be steered" in warning
+                    for warning in record["warnings"]
+                )
+    finally:
+        try:
+            if states:
+                cpu_pool_irq.restore_irq_policy(plan, states[0])
+        finally:
+            _cleanup_lxd_cpu_test(expected_dropin, _lxd_cpu_set(plan))
+
+
+@pytest.mark.parametrize("failure", ["quota-watch", "topology"])
+def test_initial_cpu_setup_changed_state_rollback_live(tmp_path, monkeypatch, failure) -> None:
+    _live_enabled("CPU_POOL_APPLY_LIVE")
+    _preflight_lxd_cpu_test()
+    topology = cpu_planner.collect_host_topology(
+        osd_devices=(), ovn_devices=(), reserved_cpus=frozenset()
+    )
+    plan = _test_plan(topology, frozenset({"lxd"}))
+    pool = next(pool for pool in plan.pools if pool.name == "lxd")
+    expected_dropin = cpu_pool._dropin_contents(",".join(map(str, pool.memory_nodes)))
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    if failure == "quota-watch":
+        real_run = snap._run
+
+        def fail_watch(command):
+            if command[:2] == ["snap", "watch"]:
+                real_run(command)
+                raise snap.SnapError("injected watch failure")
+            return real_run(command)
+
+        monkeypatch.setattr(snap, "_run", fail_watch)
+        expected = "injected watch failure"
+    else:
+        real_collect = cpu_pool._collect_applied_topology
+        monkeypatch.setattr(
+            cpu_pool,
+            "_collect_applied_topology",
+            lambda plan: replace(real_collect(plan), architecture="changed"),
+        )
+        expected = "topology or constraints changed"
+    try:
+        with pytest.raises(cpu_pool.CPUPoolError, match=expected) as error:
+            cpu_pool.apply_initial_setup(plan)
+        assert "recovery incomplete" not in str(error.value)
+        assert not cpu_pool._PLAN_PATH.exists()
+        assert not _configured_lxd_cpu_pool()
+        assert not _lxd_cpu_pool()
+        assert "lxdcpu" not in snap.quota_groups()
+        assert not cpu_pool._dropin_path("lxdcpu").exists()
+    finally:
+        _cleanup_lxd_cpu_test(expected_dropin, _lxd_cpu_set(plan))
 
 
 @pytest.mark.parametrize("with_microovn", [False, True])

@@ -71,6 +71,7 @@ import json
 import logging
 import platform
 import time
+from collections.abc import Callable
 from typing import Any
 
 import ops
@@ -96,6 +97,8 @@ from cluster import (
 )
 from cluster_relation import ClusterRelation, OrchestratorFacts
 from control_plane import ControlPlane
+from cpu_pools import enforcement as cpu_pool
+from cpu_pools import planner as cpu_planner
 from failure_domains import FailureDomains
 from network import UnitNetwork
 from observability import ALERT_RULES_DIR, DASHBOARD_DIRS, Observability
@@ -136,7 +139,12 @@ class MicroCloudCharm(ops.CharmBase):
     def __init__(self, *args: Any) -> None:
         super().__init__(*args)
         self._stored.set_default(
-            session_failures=0, worker_pid=0, worker_session="", lxd_join_since=0.0
+            session_failures=0,
+            worker_pid=0,
+            worker_session="",
+            lxd_join_since=0.0,
+            cpu_setup_owned_snaps={},
+            cpu_setup_complete=False,
         )
 
         self._coordinator = ClusterCoordinator(self)
@@ -320,6 +328,9 @@ class MicroCloudCharm(ops.CharmBase):
     def _reconcile(self) -> None:
         """Drive deployment or observe-only mode, then set status."""
         initialized = microcloud.is_initialized()
+        if not initialized:
+            self._coordinator.withdraw_ready()
+            self._relations.publish_member({}, ready=False)
 
         # Before anything that can block this unit: the mode belongs to the
         # application, and its other units wait for the leader to record it.
@@ -371,6 +382,20 @@ class MicroCloudCharm(ops.CharmBase):
             "initialized": initialized,
         }
         self._coordinator.publish_identity(**system)
+
+        if initialized:
+            try:
+                verified = cpu_pool.verify_existing_setup()
+                if not verified and self._stored.cpu_setup_complete is True:
+                    raise cpu_pool.CPUPoolError("The verified CPU pool plan is missing")
+                if verified:
+                    self._stored.cpu_setup_complete = True
+                    cpu_pool.ensure_monitor(self.unit.name, self.charm_dir)
+            except (cpu_pool.CPUPoolError, cpu_planner.CPUPlannerError, snap.SnapError) as exc:
+                self._coordinator.withdraw_ready()
+                self._relations.publish_member({}, ready=False)
+                self.unit.status = ops.BlockedStatus(f"Host CPU setup: {exc}")
+                return
 
         if mode_problem:
             self.unit.status = ops.BlockedStatus(mode_problem)
@@ -711,9 +736,9 @@ class MicroCloudCharm(ops.CharmBase):
         # The channels the cluster runs, not this application's own: MicroCloud
         # only joins systems whose services report the same versions.
         try:
-            snap.ensure_installed(channels)
-        except snap.SnapError as exc:
-            return f"Snap install: {exc}", None
+            self._ensure_host_cpu_setup(channels, system, snap.ensure_installed)
+        except (cpu_pool.CPUPoolError, cpu_planner.CPUPlannerError, snap.SnapError) as exc:
+            return f"Host CPU setup: {exc}", None
 
         if not microcloud.waitready(timeout=60):
             self._hold_status(ops.WaitingStatus("Waiting for microcloud daemon"))
@@ -941,6 +966,92 @@ class MicroCloudCharm(ops.CharmBase):
 
     # ---- Deployment mode ----
 
+    def _ensure_host_cpu_setup(
+        self,
+        channels: dict[str, str],
+        system: dict[str, Any],
+        install: Callable[[dict[str, str]], None],
+    ) -> None:
+        """Plan and verify this unit's initial CPU boundaries before it can join."""
+        cpu_pool.ensure_monitor(self.unit.name, self.charm_dir)
+        cpu_pool.recover_initial_setup()
+        components = frozenset(
+            name for name in ("lxd", "microceph", "microovn") if channels.get(name)
+        )
+        osds = tuple(sorted(system["storage_ceph_paths"])) if "microceph" in components else ()
+        devices = set(self._bgp_uplinks())
+        if "microovn" in components and system["ovn_uplink_interface"]:
+            devices.add(system["ovn_uplink_interface"])
+        bindings = {"cluster"}
+        if "microceph" in components:
+            bindings.update(("ceph-public", "ceph-internal"))
+        if "microovn" in components:
+            bindings.add("ovn-underlay")
+        for binding in bindings:
+            if binding != "cluster" and self._network.configured_network(binding):
+                binding = "cluster"
+            network = self._network.binding_network(binding)
+            if network:
+                devices.update(interface.name for interface in network.interfaces)
+        nics = tuple(sorted(devices))
+        if cpu_pool.verify_recorded_setup(components, osds, nics):
+            self._stored.cpu_setup_complete = True
+            install(channels)
+            if not cpu_pool.verify_recorded_setup(components, osds, nics):
+                raise cpu_pool.CPUPoolError("The verified CPU pool plan is missing")
+            return
+        if self._stored.cpu_setup_complete is True:
+            raise cpu_pool.CPUPoolError("The verified CPU pool plan is missing")
+        topology = cpu_planner.collect_host_topology(
+            osd_devices=osds, ovn_devices=nics, reserved_cpus=frozenset()
+        )
+        plan = cpu_planner.validated_cpu_plan(topology, components=components)
+        if snap.is_installed("lxd"):
+            cpu_pool.check_initial_controls(plan)
+        owned = self._stored.cpu_setup_owned_snaps
+        existing_components = set()
+        for component in ("microceph", "microovn"):
+            if component not in components:
+                continue
+            identity = snap.component_install_identity(component)
+            pending = owned.get(component) == {"pending": True}
+            if identity is None and component in owned and not pending:
+                raise cpu_pool.CPUPoolError(
+                    f"Previously installed {component} disappeared during setup"
+                )
+            if identity is not None and not pending and identity != owned.get(component):
+                raise cpu_pool.CPUPoolError(
+                    f"Existing {component} installation cannot be safely adopted during setup"
+                )
+            if identity is not None:
+                existing_components.add(component)
+                snap.check_component_uninitialized(component)
+        for name, channel in channels.items():
+            is_component = name in ("microceph", "microovn") and name in components
+            if is_component and name not in existing_components:
+                owned[name] = {"pending": True}
+                snap.install(name, channel)
+            else:
+                install({name: channel})
+            if is_component:
+                identity = snap.component_install_identity(name)
+                if identity is None:
+                    raise cpu_pool.CPUPoolError(f"Installation of {name} did not complete")
+                owned[name] = identity
+                if name not in existing_components:
+                    snap.hold(name)
+                snap.check_component_uninitialized(name)
+        current = cpu_planner.collect_host_topology(
+            osd_devices=osds, ovn_devices=nics, reserved_cpus=frozenset()
+        )
+        if current != topology:
+            raise cpu_pool.CPUPoolError(
+                "Host CPU topology or constraints changed during snap install"
+            )
+        cpu_pool.apply_initial_setup(plan)
+        self._stored.cpu_setup_owned_snaps = {}
+        self._stored.cpu_setup_complete = True
+
     def _reconcile_deploy(self, initialized: bool, pending: list[PeerSystem]) -> str | None:
         """Install snaps, then form or grow the cluster through a join session.
 
@@ -965,9 +1076,19 @@ class MicroCloudCharm(ops.CharmBase):
                 self._hold_status(ops.WaitingStatus("Waiting for the cluster's snap channels"))
                 return None
             try:
-                snap.ensure_snaps(channels)
-            except snap.SnapError as exc:
-                return f"Snap install: {exc}"
+                interface, problem = self._network.ovn_uplink_interface()
+                if problem:
+                    return problem
+                osds, problem = self._storage_ceph_paths()
+                if problem:
+                    return problem
+                self._ensure_host_cpu_setup(
+                    channels,
+                    {"ovn_uplink_interface": interface, "storage_ceph_paths": osds},
+                    snap.ensure_snaps,
+                )
+            except (cpu_pool.CPUPoolError, cpu_planner.CPUPlannerError, snap.SnapError) as exc:
+                return f"Host CPU setup: {exc}"
 
             # Before MicroCloud can see a running MicroOVN daemon.
             problem = self._ensure_bgp()
