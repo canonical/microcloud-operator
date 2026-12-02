@@ -7,6 +7,8 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Thread
+from urllib.request import urlopen
 
 import pytest
 
@@ -154,6 +156,78 @@ def test_monitor_module_runs_from_charm_src(tmp_path):
     )
     assert result.returncode == 1, result.stderr
     assert json.loads(status_path.read_text())["state"] == "error"
+
+
+def test_plan_valid_requires_a_recent_successful_status(tmp_path):
+    status_path = tmp_path / "status.json"
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    assert cpu_pool_monitor.plan_valid(status_path, now) == 0
+
+    status_path.write_text(
+        json.dumps({"state": "ok", "checked_at": (now - timedelta(seconds=30)).isoformat()})
+    )
+    assert cpu_pool_monitor.plan_valid(status_path, now) == 1
+
+    status_path.write_text(
+        json.dumps({"state": "ok", "checked_at": (now - timedelta(seconds=31)).isoformat()})
+    )
+    assert cpu_pool_monitor.plan_valid(status_path, now) == 0
+
+    status_path.write_text(
+        json.dumps({"state": "error", "checked_at": now.isoformat(), "reason": "not exposed"})
+    )
+    assert cpu_pool_monitor.plan_valid(status_path, now) == 0
+
+
+def test_plan_valid_rejects_malformed_and_future_timestamps(tmp_path):
+    status_path = tmp_path / "status.json"
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    for checked_at in ("invalid", (now + timedelta(seconds=1)).isoformat(), "2026-01-01T00:00:00"):
+        status_path.write_text(json.dumps({"state": "ok", "checked_at": checked_at}))
+        assert cpu_pool_monitor.plan_valid(status_path, now) == 0
+
+
+def test_metrics_endpoint_reports_only_the_health_gauge(tmp_path):
+    status_path = tmp_path / "status.json"
+    now = datetime.now(timezone.utc)
+    status_path.write_text(json.dumps({"state": "ok", "checked_at": now.isoformat()}))
+    server = cpu_pool_monitor.create_metrics_server(status_path, ("127.0.0.1", 0))
+    thread = Thread(target=server.serve_forever)
+    thread.start()
+
+    try:
+        with urlopen(f"http://127.0.0.1:{server.server_port}/metrics", timeout=5) as response:
+            body = response.read().decode()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert "microcloud_host_cpu_plan_valid 1" in body
+    assert "reason" not in body
+    assert "{" not in body
+
+
+def test_metrics_server_is_gated_by_the_cos_enable_flag(tmp_path, monkeypatch):
+    enabled_path = tmp_path / "metrics-enabled"
+    monkeypatch.setattr(cpu_pool_monitor, "METRICS_ENABLED_PATH", enabled_path)
+    create_server = cpu_pool_monitor.create_metrics_server
+    monkeypatch.setattr(
+        cpu_pool_monitor,
+        "create_metrics_server",
+        lambda status_path: create_server(status_path, ("127.0.0.1", 0)),
+    )
+
+    assert cpu_pool_monitor._sync_metrics_server(None, tmp_path / "status.json") is None
+
+    cpu_pool_monitor.enable_metrics()
+    server = cpu_pool_monitor._sync_metrics_server(None, tmp_path / "status.json")
+    assert server is not None
+
+    cpu_pool_monitor.disable_metrics()
+    assert cpu_pool_monitor._sync_metrics_server(server, tmp_path / "status.json") is None
 
 
 def _monitor_irq_state(settle_until):
@@ -323,4 +397,5 @@ def test_once_command_reports_irq_warning_without_failing(tmp_path, monkeypatch,
     assert json.loads(status_path.read_text())["warnings"] == [
         "IRQ policy limitation: IRQ 42 effective affinity differs"
     ]
+    assert cpu_pool_monitor.plan_valid(status_path) == 1
     assert "IRQ 42 effective affinity differs" in caplog.text

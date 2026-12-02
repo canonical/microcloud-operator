@@ -204,6 +204,7 @@ class TestScrapeConfigs:
 
         job_names = [c["job_name"] for c in configs]
         assert "microcloud-lxd" in job_names
+        assert "microcloud-host-cpu-pool" not in job_names
         assert "microcloud-microceph" in job_names
         assert "microcloud-microovn" in job_names
 
