@@ -65,6 +65,169 @@ def _no_member_relations():
     return relations
 
 
+def test_cpu_monitor_upgrade_and_removal_events(monkeypatch):
+    import ops.testing
+
+    from charm import MicroCloudCharm
+
+    restart = MagicMock()
+    remove = MagicMock()
+    monkeypatch.setattr("charm.cpu_pool.restart_monitor", restart)
+    monkeypatch.setattr("charm.cpu_pool.remove_monitor", remove)
+    monkeypatch.setattr(MicroCloudCharm, "_reconcile", lambda self: None)
+    monkeypatch.setattr(Observability, "teardown", lambda self, **kwargs: None)
+    ctx = ops.testing.Context(MicroCloudCharm)
+    state = ctx.run(ctx.on.upgrade_charm(), ops.testing.State())
+    restart.assert_called_once()
+    assert restart.call_args.args[0] == "microcloud/0"
+    ctx.run(ctx.on.remove(), state)
+    remove.assert_called_once()
+    assert remove.call_args.args[0] == "microcloud/0"
+
+
+def test_cpu_metrics_enabled_before_failed_planning(monkeypatch):
+    import ops
+    import ops.testing
+
+    from charm import MicroCloudCharm
+    from cpu_pools import enforcement as cpu_pool
+    from cpu_pools import monitor as cpu_pool_monitor
+
+    def reconcile(charm):
+        try:
+            charm._ensure_host_cpu_setup({}, {}, lambda channels: None)
+        except cpu_pool.CPUPoolError as exc:
+            charm.unit.status = ops.BlockedStatus(str(exc))
+
+    monkeypatch.setattr(MicroCloudCharm, "_reconcile", reconcile)
+    monkeypatch.setattr(cpu_pool, "ensure_monitor", MagicMock())
+    monkeypatch.setattr(cpu_pool, "recover_initial_setup", MagicMock())
+    monkeypatch.setattr(
+        MicroCloudCharm, "_host_cpu_inputs", lambda *args: (frozenset(), (), (), ())
+    )
+    monkeypatch.setattr(cpu_pool, "verify_recorded_setup", lambda *args: False)
+    monkeypatch.setattr(
+        "charm.cpu_planner.collect_host_topology",
+        MagicMock(side_effect=cpu_pool.CPUPoolError("planning failed")),
+    )
+    refreshed = MagicMock()
+    monkeypatch.setattr(MicroCloudCharm, "_cos_agent_refresh", refreshed)
+    relation = ops.testing.Relation("cos-agent")
+    ctx = ops.testing.Context(MicroCloudCharm)
+    state = ctx.run(ctx.on.config_changed(), ops.testing.State(relations={relation}))
+    assert state.unit_status.message == "planning failed"
+    assert cpu_pool_monitor.METRICS_ENABLED_PATH.exists()
+    refreshed.assert_called_once()
+
+    def check_jobs(charm):
+        jobs = charm._scrape_configs()
+        charm.unit.status = ops.ActiveStatus(
+            "cpu" if any(job["job_name"] == "microcloud-host-cpu-pool" for job in jobs) else "none"
+        )
+
+    monkeypatch.setattr(MicroCloudCharm, "_reconcile", check_jobs)
+    monkeypatch.setattr("observability.snap.is_installed", lambda name: False)
+    state = ctx.run(ctx.on.config_changed(), state)
+    assert state.unit_status.message == "cpu"
+
+
+def test_cpu_metrics_relation_removal_does_not_restart_endpoint(monkeypatch):
+    import ops.testing
+
+    from charm import MicroCloudCharm
+    from cpu_pools import monitor as cpu_pool_monitor
+
+    def attempted(charm):
+        charm._stored.cpu_monitor_attempted = True
+
+    relation = ops.testing.Relation("cos-agent")
+    ctx = ops.testing.Context(MicroCloudCharm)
+    original_reconcile = MicroCloudCharm._reconcile
+    monkeypatch.setattr(MicroCloudCharm, "_reconcile", attempted)
+    state = ctx.run(ctx.on.config_changed(), ops.testing.State(relations={relation}))
+    cpu_pool_monitor.enable_metrics()
+    monkeypatch.setattr(MicroCloudCharm, "_reconcile", original_reconcile)
+    monkeypatch.setattr("charm.microcloud.is_initialized", lambda: True)
+    monkeypatch.setattr(MicroCloudCharm, "_check_cluster_mode", lambda *args: None)
+    monkeypatch.setattr(UnitNetwork, "ovn_uplink_interface", lambda self: ("", "test stop"))
+    monkeypatch.setattr(
+        Observability, "teardown", lambda self, **kwargs: cpu_pool_monitor.disable_metrics()
+    )
+    ctx.run(ctx.on.relation_broken(relation), state)
+    assert not cpu_pool_monitor.METRICS_ENABLED_PATH.exists()
+
+
+def test_cpu_metrics_stay_enabled_when_another_cos_relation_remains(monkeypatch):
+    import ops.testing
+
+    from charm import MicroCloudCharm
+    from cpu_pools import monitor as cpu_pool_monitor
+
+    def reconcile(charm):
+        if charm._cos_related():
+            cpu_pool_monitor.enable_metrics()
+
+    monkeypatch.setattr(MicroCloudCharm, "_reconcile", reconcile)
+    teardown = MagicMock()
+    monkeypatch.setattr(Observability, "teardown", teardown)
+    first = ops.testing.Relation("cos-agent")
+    second = ops.testing.Relation("cos-agent")
+    ctx = ops.testing.Context(MicroCloudCharm)
+    ctx.run(ctx.on.relation_broken(first), ops.testing.State(relations={first, second}))
+    assert cpu_pool_monitor.METRICS_ENABLED_PATH.exists()
+    teardown.assert_not_called()
+
+
+def test_cpu_metrics_flag_failure_blocks_reconcile(monkeypatch):
+    import ops.testing
+
+    from charm import MicroCloudCharm
+
+    def attempted(charm):
+        charm._stored.cpu_monitor_attempted = True
+
+    relation = ops.testing.Relation("cos-agent")
+    peer = ops.testing.PeerRelation("cluster", local_unit_data={"microcloud-ready": "true"})
+    orchestrator = ops.testing.Relation(
+        "orchestrator", local_unit_data={"microcloud-ready": "true"}
+    )
+    ctx = ops.testing.Context(MicroCloudCharm)
+    original_reconcile = MicroCloudCharm._reconcile
+    monkeypatch.setattr(MicroCloudCharm, "_reconcile", attempted)
+    state = ctx.run(
+        ctx.on.config_changed(), ops.testing.State(relations={relation, peer, orchestrator})
+    )
+    monkeypatch.setattr(MicroCloudCharm, "_reconcile", original_reconcile)
+    monkeypatch.setattr(
+        "charm.cpu_pool_monitor.enable_metrics",
+        MagicMock(side_effect=OSError("read-only filesystem")),
+    )
+    state = ctx.run(ctx.on.config_changed(), state)
+    assert state.unit_status.message == "Host CPU pool metrics: read-only filesystem"
+    assert "microcloud-ready" not in state.get_relation(peer.id).local_unit_data
+    assert "microcloud-ready" not in state.get_relation(orchestrator.id).local_unit_data
+
+
+def test_unmanaged_host_does_not_advertise_cpu_monitor(monkeypatch):
+    import ops
+    import ops.testing
+
+    from charm import MicroCloudCharm
+
+    def check_jobs(charm):
+        jobs = charm._scrape_configs()
+        charm.unit.status = ops.ActiveStatus(
+            "cpu" if any(job["job_name"] == "microcloud-host-cpu-pool" for job in jobs) else "none"
+        )
+
+    monkeypatch.setattr(MicroCloudCharm, "_reconcile", check_jobs)
+    monkeypatch.setattr("observability.snap.is_installed", lambda name: False)
+    relation = ops.testing.Relation("cos-agent")
+    ctx = ops.testing.Context(MicroCloudCharm)
+    state = ctx.run(ctx.on.config_changed(), ops.testing.State(relations={relation}))
+    assert state.unit_status.message == "none"
+
+
 # ---------------------------------------------------------------------------
 # logging (Loki) relation handlers
 # ---------------------------------------------------------------------------

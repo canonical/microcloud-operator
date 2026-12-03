@@ -4,6 +4,7 @@
 """Apply and verify the host CPU pools planned for snap services."""
 
 import fcntl
+import hashlib
 import http.client
 import json
 import logging
@@ -106,29 +107,90 @@ def _check_dropin_ownership(path: Path) -> bool:
     return True
 
 
-def ensure_monitor(unit_name: str, charm_dir: Path) -> None:
-    """Install and start the per-unit systemd monitor before planning."""
+def _monitor_service(unit_name: str) -> str:
     if not re.fullmatch(r"[a-z][a-z0-9-]*/[0-9]+", unit_name):
         raise CPUPoolError(f"Invalid Juju unit name for CPU monitor: {unit_name!r}")
+    return f"microcloud-cpu-pool-monitor@{unit_name.replace('/', '-')}.service"
+
+
+def _monitor_template_owned() -> bool:
+    destination = _SYSTEMD_UNIT_DIR / _MONITOR_UNIT
+    record = _SYSTEMD_UNIT_DIR / ".microcloud-cpu-pool-monitor-template.json"
+    try:
+        if destination.is_symlink() or record.is_symlink():
+            raise CPUPoolError(f"Unowned CPU monitor service: {destination}")
+        known = set()
+        if record.exists():
+            saved = json.loads(record.read_text())
+            if (
+                not isinstance(saved, dict)
+                or not isinstance(saved.get("digests"), list)
+                or not saved["digests"]
+                or ("pending" in saved and type(saved["pending"]) is not bool)
+                or any(
+                    not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                    for digest in saved["digests"]
+                )
+            ):
+                raise CPUPoolError(f"Invalid CPU monitor ownership record: {record}")
+            known.update(saved["digests"])
+        if not destination.exists():
+            return False
+        actual = hashlib.sha256(destination.read_bytes()).hexdigest()
+        if actual not in known:
+            raise CPUPoolError(f"Unowned CPU monitor service: {destination}")
+        return True
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CPUPoolError(f"Cannot inspect CPU monitor service: {exc}") from exc
+
+
+def _install_monitor_template(charm_dir: Path) -> None:
     source = charm_dir / "src" / "cpu_pools" / "monitor.service"
     destination = _SYSTEMD_UNIT_DIR / _MONITOR_UNIT
+    record = _SYSTEMD_UNIT_DIR / ".microcloud-cpu-pool-monitor-template.json"
+    owned = _monitor_template_owned()
+    if record.is_symlink():
+        raise CPUPoolError(f"Unowned CPU monitor ownership record: {record}")
     try:
         contents = source.read_text()
-        if destination.is_symlink():
-            raise CPUPoolError(f"Unowned CPU monitor service: {destination}")
-        if destination.exists():
-            if destination.read_text() != contents:
-                raise CPUPoolError(f"Unowned CPU monitor service: {destination}")
-        else:
-            destination.write_text(contents)
-            _run(["systemctl", "daemon-reload"])
-    except OSError as exc:
-        raise CPUPoolError(f"Cannot install CPU monitor service: {exc}") from exc
-    instance = unit_name.replace("/", "-")
-    service = f"microcloud-cpu-pool-monitor@{instance}.service"
+        target = hashlib.sha256(contents.encode()).hexdigest()
+        previous = hashlib.sha256(destination.read_bytes()).hexdigest() if owned else None
+        pending = record.exists() and json.loads(record.read_text()).get("pending") is True
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CPUPoolError(f"Cannot read CPU monitor service: {exc}") from exc
+    if previous != target:
+        write_json_atomic(
+            record,
+            {"digests": [digest for digest in (previous, target) if digest], "pending": True},
+        )
+        _atomic_write_text(destination, contents)
+    if previous != target or pending:
+        _run(["systemctl", "daemon-reload"])
+    write_json_atomic(record, {"digests": [target]})
+
+
+def ensure_monitor(unit_name: str, charm_dir: Path) -> None:
+    """Install and start the per-unit systemd monitor before planning."""
+    service = _monitor_service(unit_name)
+    _install_monitor_template(charm_dir)
     _run(["systemctl", "enable", "--now", service])
     if _run(["systemctl", "is-active", service]) != "active":
         raise CPUPoolError(f"CPU monitor service is not active: {service}")
+
+
+def restart_monitor(unit_name: str, charm_dir: Path) -> None:
+    """Restart an already running monitor after a charm upgrade."""
+    service = _monitor_service(unit_name)
+    if _monitor_template_owned():
+        _install_monitor_template(charm_dir)
+        _run(["systemctl", "try-restart", service])
+
+
+def remove_monitor(unit_name: str) -> None:
+    """Stop and disable this unit's monitor, leaving the shared template intact."""
+    service = _monitor_service(unit_name)
+    if _monitor_template_owned():
+        _run(["systemctl", "disable", "--now", service])
 
 
 def apply(

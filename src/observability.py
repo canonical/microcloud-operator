@@ -17,6 +17,7 @@ from typing import Any
 import microcloud
 import snap
 from ceph_mgr import CephMgrError, CephMgrPrometheus
+from cpu_pools import monitor as cpu_pool_monitor
 from ovn_exporter import OVNExporter, OVNExporterError
 
 logger = logging.getLogger(__name__)
@@ -97,6 +98,11 @@ class Observability:
 
     def teardown(self, *, full_cleanup: bool) -> None:
         try:
+            cpu_pool_monitor.disable_metrics()
+        except OSError as exc:
+            logger.warning("Cannot disable host CPU pool metrics during teardown: %s", exc)
+
+        try:
             _lxc_config_set("core.metrics_address", "")
             _lxc_config_set("core.metrics_authentication", "true")
         except LXDConfigError as exc:
@@ -168,7 +174,7 @@ class Observability:
     # Scrape config builder (called by COSAgentProvider)
     # ------------------------------------------------------------------
 
-    def scrape_configs(self) -> list[dict]:
+    def scrape_configs(self, *, host_cpu: bool = False) -> list[dict]:
         configs: list[dict] = []
         cluster = self._cluster_label()
         member = self._member_label()
@@ -196,6 +202,27 @@ class Observability:
                 ],
             }
         )
+
+        if host_cpu:
+            configs.append(
+                {
+                    "job_name": "microcloud-host-cpu-pool",
+                    "scrape_interval": interval,
+                    "metrics_path": "/metrics",
+                    "static_configs": [
+                        {
+                            "targets": [
+                                f"{cpu_pool_monitor.METRICS_HOST}:{cpu_pool_monitor.METRICS_PORT}"
+                            ],
+                            "labels": {
+                                "microcloud_service": "host-cpu-pool",
+                                "microcloud_member": member,
+                                "microcloud_cluster": cluster,
+                            },
+                        }
+                    ],
+                }
+            )
 
         # ---- MicroCeph ----
         if snap.is_installed("microceph") and self._ceph.is_mgr_active():

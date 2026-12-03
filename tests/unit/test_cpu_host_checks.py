@@ -135,3 +135,116 @@ def test_applied_topology_does_not_ignore_history_rejection(monkeypatch):
     with pytest.raises(planner.CPUPlannerError, match="different boot"):
         enforcement._collect_applied_topology(plan)
     assert len(calls) == 2
+
+
+def test_monitor_upgrade_replaces_owned_template_but_refuses_edits(tmp_path, monkeypatch):
+    source = tmp_path / "charm" / "src" / "cpu_pools" / "monitor.service"
+    source.parent.mkdir(parents=True)
+    source.write_text("original template")
+    systemd = tmp_path / "systemd"
+    systemd.mkdir()
+    monkeypatch.setattr(enforcement, "_SYSTEMD_UNIT_DIR", systemd)
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        return "active"
+
+    monkeypatch.setattr(enforcement, "_run", run)
+    charm = tmp_path / "charm"
+    enforcement.ensure_monitor("microcloud/0", charm)
+    installed = systemd / enforcement._MONITOR_UNIT
+    assert installed.read_text() == "original template"
+    source.write_text("updated template")
+    enforcement.restart_monitor("microcloud/0", charm)
+    assert installed.read_text() == "updated template"
+    assert commands[-2:] == [
+        ["systemctl", "daemon-reload"],
+        ["systemctl", "try-restart", "microcloud-cpu-pool-monitor@microcloud-0.service"],
+    ]
+
+    installed.write_text("administrator change")
+    with pytest.raises(enforcement.CPUPoolError, match="Unowned CPU monitor service"):
+        enforcement.restart_monitor("microcloud/0", charm)
+    assert installed.read_text() == "administrator change"
+
+
+def test_monitor_upgrade_recovers_when_reload_fails(tmp_path, monkeypatch):
+    source = tmp_path / "charm" / "src" / "cpu_pools" / "monitor.service"
+    source.parent.mkdir(parents=True)
+    source.write_text("original")
+    systemd = tmp_path / "systemd"
+    systemd.mkdir()
+    monkeypatch.setattr(enforcement, "_SYSTEMD_UNIT_DIR", systemd)
+    monkeypatch.setattr(enforcement, "_run", lambda *args, **kwargs: "active")
+    charm = tmp_path / "charm"
+    enforcement.ensure_monitor("microcloud/0", charm)
+    source.write_text("updated")
+
+    def fail_reload(command, **kwargs):
+        raise enforcement.CPUPoolError("reload failed")
+
+    monkeypatch.setattr(enforcement, "_run", fail_reload)
+    with pytest.raises(enforcement.CPUPoolError, match="reload failed"):
+        enforcement.restart_monitor("microcloud/0", charm)
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        return "active"
+
+    monkeypatch.setattr(enforcement, "_run", run)
+    enforcement.restart_monitor("microcloud/0", charm)
+    assert (systemd / enforcement._MONITOR_UNIT).read_text() == "updated"
+    assert commands[0] == ["systemctl", "daemon-reload"]
+
+
+def test_monitor_upgrade_refuses_unrecorded_template(tmp_path, monkeypatch):
+    source = tmp_path / "charm" / "src" / "cpu_pools" / "monitor.service"
+    source.parent.mkdir(parents=True)
+    source.write_text("updated")
+    systemd = tmp_path / "systemd"
+    systemd.mkdir()
+    installed = systemd / enforcement._MONITOR_UNIT
+    installed.write_text(
+        "[Unit]\n"
+        "Description=MicroCloud host CPU pool monitor for Juju unit %i\n"
+        "After=local-fs.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        "WorkingDirectory=/var/lib/juju/agents/unit-%i/charm/src\n"
+        "ExecStart=/usr/bin/python3 -m cpu_pools.monitor\n"
+        "Restart=on-failure\n"
+        "RestartSec=5s\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+    monkeypatch.setattr(enforcement, "_SYSTEMD_UNIT_DIR", systemd)
+    monkeypatch.setattr(enforcement, "_run", lambda *args, **kwargs: "active")
+
+    with pytest.raises(enforcement.CPUPoolError, match="Unowned CPU monitor service"):
+        enforcement.restart_monitor("microcloud/0", tmp_path / "charm")
+    assert installed.read_text() != "updated"
+
+
+@pytest.mark.parametrize("record_kind", ["invalid", "symlink"])
+def test_monitor_upgrade_rejects_untrusted_ownership_record(tmp_path, monkeypatch, record_kind):
+    source = tmp_path / "charm" / "src" / "cpu_pools" / "monitor.service"
+    source.parent.mkdir(parents=True)
+    source.write_text("template")
+    systemd = tmp_path / "systemd"
+    systemd.mkdir()
+    installed = systemd / enforcement._MONITOR_UNIT
+    installed.write_text("template")
+    record = systemd / ".microcloud-cpu-pool-monitor-template.json"
+    if record_kind == "symlink":
+        record.symlink_to(installed)
+    else:
+        record.write_text('{"digests": ["invalid"]}')
+    monkeypatch.setattr(enforcement, "_SYSTEMD_UNIT_DIR", systemd)
+
+    with pytest.raises(enforcement.CPUPoolError):
+        enforcement.restart_monitor("microcloud/0", tmp_path / "charm")
+    assert installed.read_text() == "template"
