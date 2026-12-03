@@ -204,11 +204,14 @@ def _partition_cpus(
         if path == root or "cpuset.cpus.partition" not in files:
             continue
         partition = _read(path / "cpuset.cpus.partition")
-        if partition not in ("member", "root", "isolated"):
+        invalid_owned = path.relative_to(root) in owned_cgroups and (
+            partition.startswith("root invalid (") or partition.startswith("isolated invalid (")
+        )
+        if partition not in ("member", "root", "isolated") and not invalid_owned:
             raise CPUPlannerError(f"Invalid cgroup partition at {path}: {partition!r}")
         exclusive = path / "cpuset.cpus.exclusive.effective"
         if exclusive.exists():
-            cpus = _read_ids(exclusive, empty=partition == "member")
+            cpus = _read_ids(exclusive, empty=partition == "member" or invalid_owned)
         elif partition != "member":
             cpus = _read_ids(path / "cpuset.cpus.effective")
         else:
@@ -486,6 +489,51 @@ def _osd_device(name: str, sysfs_root: Path) -> Device:
         raise CPUPlannerError(f"OSD device {name} is not a block device")
     link = sysfs_root / "dev/block" / f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}"
     return _device_ancestor_node(link, sysfs_root, name)
+
+
+def physical_network_devices(
+    names: tuple[str, ...], *, sysfs_root: Path = Path("/sys")
+) -> tuple[str, ...]:
+    """Resolve configured interfaces to every physical lower interface."""
+    devices: set[str] = set()
+    visited: set[str] = set()
+    visiting: set[str] = set()
+    net_root = sysfs_root / "class/net"
+
+    def visit(name: str) -> None:
+        if not name or Path(name).name != name or name in (".", ".."):
+            raise CPUPlannerError(f"Invalid network device name: {name!r}")
+        if name in visiting:
+            raise CPUPlannerError(f"Cycle in network device topology at {name}")
+        if name in visited:
+            return
+        path = net_root / name
+        try:
+            resolved = path.resolve(strict=True)
+            lower = sorted(entry for entry in path.iterdir() if entry.name.startswith("lower_"))
+            for entry in lower:
+                lower_name = entry.name.removeprefix("lower_")
+                if entry.resolve(strict=True) != (net_root / lower_name).resolve(strict=True):
+                    raise CPUPlannerError(f"Invalid lower device link for {name}: {entry.name}")
+            has_device = (path / "device").resolve(strict=True) if not lower else None
+        except OSError as exc:
+            raise CPUPlannerError(f"Cannot resolve network device {name}: {exc}") from exc
+        if not resolved.is_relative_to((sysfs_root / "devices").resolve()):
+            raise CPUPlannerError(f"Invalid sysfs topology for network device {name}")
+        visiting.add(name)
+        if lower:
+            for entry in lower:
+                visit(entry.name.removeprefix("lower_"))
+        elif has_device is not None:
+            if not has_device.is_relative_to((sysfs_root / "devices").resolve()):
+                raise CPUPlannerError(f"Invalid sysfs device for network interface {name}")
+            devices.add(name)
+        visiting.remove(name)
+        visited.add(name)
+
+    for name in names:
+        visit(name)
+    return tuple(sorted(devices))
 
 
 def _ovn_device(name: str, sysfs_root: Path) -> Device:

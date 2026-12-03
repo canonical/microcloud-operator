@@ -80,6 +80,67 @@ def _collect(host, **kwargs):
     return collect_host_topology(**inputs)
 
 
+def test_resolves_stacked_networks_to_all_physical_interfaces(host, monkeypatch):
+    import cpu_pool
+
+    sysfs, _, _ = host
+    root = sysfs / "devices"
+    net = sysfs / "class/net"
+    net.mkdir(parents=True)
+    for name in ("eth0", "eth1", "bond0", "vlan10", "br0"):
+        interface = root / "net" / name
+        interface.mkdir(parents=True)
+        (net / name).symlink_to(interface)
+    for name in ("eth0", "eth1"):
+        pci = root / "pci" / name
+        pci.mkdir(parents=True)
+        _write(pci / "numa_node", "0" if name == "eth0" else "1")
+        (pci / "msi_irqs").mkdir()
+        (pci / "msi_irqs" / ("40" if name == "eth0" else "41")).touch()
+        (net / name / "device").symlink_to(pci)
+    for upper, lower in (
+        ("bond0", "eth0"),
+        ("bond0", "eth1"),
+        ("vlan10", "bond0"),
+        ("br0", "vlan10"),
+        ("br0", "eth0"),
+    ):
+        (net / upper / f"lower_{lower}").symlink_to(net / lower)
+
+    devices = cpu_planner.physical_network_devices(("br0", "eth1"), sysfs_root=sysfs)
+    assert devices == ("eth0", "eth1")
+    topology = _collect(host, ovn_devices=devices)
+    assert [(device.name, device.numa_node) for device in topology.ovn_devices] == [
+        ("eth0", 0),
+        ("eth1", 1),
+    ]
+    monkeypatch.setattr(cpu_pool, "_SYSFS_ROOT", sysfs)
+    plan = cpu_pool.MonitorPlan(
+        "test",
+        1,
+        cpu_pool.MonitorTopology((), topology.ovn_devices),
+        (cpu_planner.CPUPool("housekeeping", (), ((0, (0,)), (1, (2,))), ()),),
+    )
+    assert cpu_pool._irq_assignments(plan) == ({40: "0", 41: "2"}, ())
+
+
+def test_rejects_unresolved_or_cyclic_virtual_networks(host):
+    sysfs, _, _ = host
+    net = sysfs / "class/net"
+    net.mkdir(parents=True)
+    root = sysfs / "devices/net"
+    for name in ("br0", "vlan0"):
+        (root / name).mkdir(parents=True)
+        (net / name).symlink_to(root / name)
+
+    with pytest.raises(CPUPlannerError, match="Cannot resolve network device"):
+        cpu_planner.physical_network_devices(("br0",), sysfs_root=sysfs)
+    (net / "br0/lower_vlan0").symlink_to(net / "vlan0")
+    (net / "vlan0/lower_br0").symlink_to(net / "br0")
+    with pytest.raises(CPUPlannerError, match="Cycle in network device topology"):
+        cpu_planner.physical_network_devices(("br0",), sysfs_root=sysfs)
+
+
 def test_collects_whole_cores_numa_cache_and_host_facts(host):
     topology = _collect(host)
 
@@ -118,6 +179,18 @@ def test_excludes_whole_cores_for_cpu_and_memory_constraints(host):
         "memory node not allowed",
     )
     assert topology.constraints.reserved_cpus == frozenset({0, 2})
+
+
+def test_replans_around_an_invalid_owned_partition(host):
+    _, _, cgroup = host
+    _write(cgroup / "owned/cpuset.cpus.partition", "root invalid (no CPUs)")
+    _write(cgroup / "owned/cpuset.cpus.exclusive.effective", "")
+
+    topology = _collect(host, owned_cgroups=frozenset({Path("owned")}))
+    assert topology.constraints.allowed_cpus == frozenset({0, 1, 2, 3})
+
+    with pytest.raises(CPUPlannerError, match="Invalid cgroup partition"):
+        _collect(host)
 
 
 def test_collects_configured_device_locality(host):

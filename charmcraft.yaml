@@ -414,6 +414,17 @@ config:
         Port on which the ovn-exporter snap listens on loopback.
 
 actions:
+  apply-cpu-plan:
+    description: >
+      Reconcile charm-owned CPU pool controls for this unit during host
+      maintenance. Keep workloads evacuated and all LXD instances and
+      MicroCeph/MicroOVN services stopped. The action verifies LXD's
+      all-project instance inventory, stops the LXD daemon, and applies the
+      current plan without restarting services. Restart the required services
+      while workloads remain evacuated, then wait for the unit to verify the
+      plan before returning the host to service. Rerun after an interrupted
+      apply; unowned controls are never overwritten.
+
   status:
     description: >
       Print the detected charm mode and the cluster members as seen by this
@@ -421,7 +432,9 @@ actions:
       architectures, LXD's control-plane mode, the MicroCloud membership,
       and whether this application is the orchestrator or a member. On the
       orchestrator leader, also the joined member units, marking those whose
-      application is no longer related as detached.
+      application is no longer related as detached. For a charm-managed CPU
+      plan, show the latest CPU pool monitor status, errors and warnings,
+      and any proposed replan.
 
   dump-metrics-config:
     description: >

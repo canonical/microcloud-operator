@@ -2,6 +2,7 @@
 # See LICENSE file for licensing details.
 
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from threading import Thread
 from urllib.request import urlopen
@@ -11,6 +12,11 @@ import pytest
 import cpu_planner
 import cpu_pool
 import cpu_pool_monitor
+
+
+@pytest.fixture(autouse=True)
+def recorded_topology(monkeypatch):
+    monkeypatch.setattr(cpu_pool, "_collect_applied_topology", lambda plan: _plan().topology)
 
 
 def _plan():
@@ -41,6 +47,52 @@ def _plan():
         cpu_planner.CPUPool("microceph", (), ((0, (4, 5)),), (0,)),
     )
     return cpu_planner.CPUPlan("test-profile", 1, topology, pools, (), 0, 0)
+
+
+def test_monitor_reports_topology_and_constraint_changes(tmp_path, monkeypatch):
+    path = tmp_path / "plan.json"
+    cpu_pool.write_monitor_plan(_plan(), path)
+    monkeypatch.setattr(cpu_pool, "verify", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "check_irq_policy", lambda plan: cpu_pool.IRQPolicyCheck((), ()))
+    topology = _plan().topology
+    constraints = replace(topology.constraints, isolated_cpus=frozenset({0}))
+    monkeypatch.setattr(
+        cpu_pool,
+        "_collect_applied_topology",
+        lambda plan: replace(topology, constraints=constraints),
+    )
+
+    record = cpu_pool_monitor.check_once(path)
+
+    assert record["state"] == "error"
+    assert "topology or constraints changed" in record["reason"]
+
+
+@pytest.mark.parametrize(
+    "error", [cpu_planner.CPUPlannerError("sysfs failure"), OSError("denied")]
+)
+def test_monitor_reports_topology_collection_failure(tmp_path, monkeypatch, error):
+    path = tmp_path / "plan.json"
+    cpu_pool.write_monitor_plan(_plan(), path)
+    monkeypatch.setattr(cpu_pool, "verify", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "check_irq_policy", lambda plan: cpu_pool.IRQPolicyCheck((), ()))
+
+    def fail(plan):
+        raise error
+
+    monkeypatch.setattr(cpu_pool, "_collect_applied_topology", fail)
+    record = cpu_pool_monitor.check_once(path)
+    assert record["state"] == "error"
+    assert str(error) in record["reason"]
+
+
+def test_monitor_rejects_missing_topology_snapshot(tmp_path, monkeypatch):
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(cpu_pool.monitor_plan_data(_plan())))
+    monkeypatch.setattr(cpu_pool, "verify", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "check_irq_policy", lambda plan: cpu_pool.IRQPolicyCheck((), ()))
+
+    assert "no recorded topology snapshot" in cpu_pool_monitor.check_once(path)["reason"]
 
 
 def test_monitor_plan_round_trip(tmp_path):
@@ -94,6 +146,20 @@ def test_check_once_reports_missing_plan(tmp_path):
     assert "Cannot read monitored CPU plan" in record["reason"]
 
 
+def test_check_once_timestamps_before_reading_plan(tmp_path, monkeypatch):
+    observed = []
+    monkeypatch.setattr(cpu_pool_monitor, "_checked_at", lambda: observed.append("time") or "now")
+
+    def missing(path):
+        observed.append("read")
+        raise cpu_pool.CPUPoolError("missing plan")
+
+    monkeypatch.setattr(cpu_pool, "read_monitor_data", missing)
+    record = cpu_pool_monitor.check_once(tmp_path / "plan.json")
+    assert observed == ["time", "read"]
+    assert record["checked_at"] == "now"
+
+
 def test_plan_valid_requires_a_recent_successful_status(tmp_path):
     status_path = tmp_path / "status.json"
     now = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -123,6 +189,124 @@ def test_plan_valid_rejects_malformed_and_future_timestamps(tmp_path):
     for checked_at in ("invalid", (now + timedelta(seconds=1)).isoformat(), "2026-01-01T00:00:00"):
         status_path.write_text(json.dumps({"state": "ok", "checked_at": checked_at}))
         assert cpu_pool_monitor.plan_valid(status_path, now) == 0
+
+
+def test_read_status_requires_a_fresh_result_for_the_recorded_profile(tmp_path):
+    plan_path = tmp_path / "plan.json"
+    status_path = tmp_path / "status.json"
+    cpu_pool.write_monitor_plan(_plan(), plan_path)
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    record = {
+        "state": "ok",
+        "checked_at": now.isoformat(),
+        "profile_name": "test-profile",
+        "profile_version": 1,
+        "warnings": ["IRQ cannot be steered"],
+    }
+    status_path.write_text(json.dumps(record))
+    result = cpu_pool_monitor.read_status(plan_path, status_path, now)
+    assert result.state == "ok"
+    assert result.warnings == ("IRQ cannot be steered",)
+
+    record["profile_version"] = 2
+    status_path.write_text(json.dumps(record))
+    with pytest.raises(cpu_pool.CPUPoolError, match="has not checked"):
+        cpu_pool_monitor.read_status(plan_path, status_path, now)
+
+    record["profile_version"] = 1
+    record["checked_at"] = (now - timedelta(seconds=31)).isoformat()
+    status_path.write_text(json.dumps(record))
+    with pytest.raises(cpu_pool.CPUPoolError, match="stale"):
+        cpu_pool_monitor.read_status(plan_path, status_path, now)
+
+
+def test_verify_status_reports_monitor_errors(tmp_path):
+    plan_path = tmp_path / "plan.json"
+    status_path = tmp_path / "status.json"
+    cpu_pool.write_monitor_plan(_plan(), plan_path)
+    status_path.write_text(
+        json.dumps(
+            {
+                "state": "error",
+                "checked_at": datetime.now(timezone.utc).isoformat(),
+                "profile_name": "test-profile",
+                "profile_version": 1,
+                "errors": ["LXD partition is invalid"],
+            }
+        )
+    )
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="LXD partition is invalid"):
+        cpu_pool_monitor.verify_status(plan_path, status_path)
+
+
+@pytest.mark.parametrize("old_state", ["missing", "pre-plan", "ok", "error", "equal"])
+def test_verify_status_waits_for_check_started_after_setup(tmp_path, monkeypatch, old_state):
+    plan_path = tmp_path / "plan.json"
+    status_path = tmp_path / "status.json"
+    cpu_pool.write_monitor_plan(_plan(), plan_path)
+    now = datetime.now(timezone.utc)
+    not_before = now - timedelta(seconds=1)
+    fresh = {
+        "state": "ok",
+        "checked_at": now.isoformat(),
+        "profile_name": "test-profile",
+        "profile_version": 1,
+    }
+    if old_state != "missing":
+        old = dict(fresh, checked_at=(now - timedelta(seconds=2)).isoformat())
+        if old_state == "equal":
+            old["checked_at"] = not_before.isoformat()
+        if old_state in ("pre-plan", "error"):
+            old.update(state="error", errors=["old error"])
+        if old_state == "pre-plan":
+            del old["profile_name"]
+            del old["profile_version"]
+        status_path.write_text(json.dumps(old))
+
+    sleeps = []
+
+    def publish_fresh(delay):
+        sleeps.append(delay)
+        status_path.write_text(json.dumps(fresh))
+
+    monkeypatch.setattr(cpu_pool_monitor.time, "sleep", publish_fresh)
+    cpu_pool_monitor.verify_status(plan_path, status_path, not_before)
+    assert len(sleeps) == 1
+
+
+def test_verify_status_reports_fresh_monitor_error_without_waiting(tmp_path, monkeypatch):
+    plan_path = tmp_path / "plan.json"
+    status_path = tmp_path / "status.json"
+    cpu_pool.write_monitor_plan(_plan(), plan_path)
+    now = datetime.now(timezone.utc)
+    status_path.write_text(
+        json.dumps(
+            {
+                "state": "error",
+                "checked_at": now.isoformat(),
+                "profile_name": "test-profile",
+                "profile_version": 1,
+                "errors": ["LXD partition is invalid"],
+            }
+        )
+    )
+    sleep = pytest.fail
+    monkeypatch.setattr(cpu_pool_monitor.time, "sleep", sleep)
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="LXD partition is invalid"):
+        cpu_pool_monitor.verify_status(plan_path, status_path, now - timedelta(seconds=1))
+
+
+def test_verify_status_times_out_with_monitor_failure(tmp_path, monkeypatch):
+    plan_path = tmp_path / "plan.json"
+    cpu_pool.write_monitor_plan(_plan(), plan_path)
+    monkeypatch.setattr(cpu_pool_monitor, "CHECK_INTERVAL_SECONDS", 0)
+
+    with pytest.raises(
+        cpu_pool.CPUPoolError, match="Timed out waiting.*Cannot read CPU pool monitor status"
+    ):
+        cpu_pool_monitor.verify_status(plan_path, tmp_path / "missing", datetime.now(timezone.utc))
 
 
 def test_metrics_endpoint_reports_only_the_health_gauge(tmp_path):

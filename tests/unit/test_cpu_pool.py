@@ -5,7 +5,7 @@ import errno
 import json
 import os
 import stat
-from dataclasses import replace
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 from unittest.mock import call, patch
 
@@ -14,6 +14,7 @@ import pytest
 import cpu_planner
 import cpu_pool
 import cpu_pool_monitor
+import snap
 
 
 def _irq_plan():
@@ -125,6 +126,68 @@ def _plan():
         0,
         0,
     )
+
+
+def test_replan_uses_recorded_siblings_if_current_topology_is_incomplete(tmp_path, monkeypatch):
+    plan = _plan()
+    cache = cpu_planner.CacheDomain(3, (0, 1))
+    core = cpu_planner.PhysicalCore(0, 0, 0, 0, (0, 1), cache, ())
+    constraints = replace(
+        plan.topology.constraints,
+        present_cpus=frozenset({0, 1}),
+        online_cpus=frozenset({0, 1}),
+        allowed_cpus=frozenset({0, 1}),
+    )
+    topology = replace(
+        plan.topology,
+        cpu_models=(("model name", "Test CPU"),),
+        boot_id="32b5eeb0-4b89-400e-8e38-0ddc91b65a59",
+        cores=(core,),
+        cache_domains=(cache,),
+        constraints=constraints,
+        ovn_devices=(cpu_planner.Device("eth0", 0),),
+    )
+    plan = replace(plan, topology=topology)
+    path = tmp_path / "plan.json"
+    data = cpu_pool.monitor_plan_data(plan, cpu_pool.IRQPolicyState((), ()))
+    data.update(setup_state="verified", full_plan=cpu_pool._json_data(asdict(plan)))
+    cpu_pool.write_json_atomic(path, data)
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", path)
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path / "systemd")
+    for _, group, _, _, nodes in cpu_pool._pool_specs(plan):
+        dropin = cpu_pool._dropin_path(group)
+        dropin.parent.mkdir(parents=True)
+        dropin.write_text(cpu_pool._dropin_contents(nodes))
+    monkeypatch.setattr(snap, "quota_groups", lambda: frozenset({"lxdcpu", "cephcpu", "ovncpu"}))
+    monkeypatch.setattr(snap, "quota_group_matches", lambda *args: True)
+    monkeypatch.setattr(cpu_pool, "_run", lambda command: "")
+    calls = []
+
+    def collect(**kwargs):
+        calls.append(kwargs)
+        if "previous" not in kwargs:
+            raise cpu_planner.CPUPlannerError("offline siblings are missing")
+        return plan.topology
+
+    monkeypatch.setattr(cpu_planner, "collect_host_topology", collect)
+    monkeypatch.setattr(cpu_planner, "validated_cpu_plan", lambda topology, **kwargs: plan)
+
+    assert cpu_pool.replan(frozenset({"lxd", "microceph", "microovn"}), (), ()) == plan
+    assert calls[1]["previous"] == plan.topology
+
+
+def test_replan_refuses_changed_owned_controls(tmp_path, monkeypatch):
+    plan = _plan()
+    path = tmp_path / "plan.json"
+    data = cpu_pool.monitor_plan_data(plan, cpu_pool.IRQPolicyState((), ()))
+    data.update(setup_state="verified", full_plan=cpu_pool._json_data(asdict(plan)))
+    cpu_pool.write_json_atomic(path, data)
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", path)
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path / "systemd")
+    monkeypatch.setattr(snap, "quota_groups", lambda: frozenset({"lxdcpu", "cephcpu", "ovncpu"}))
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="Cannot inspect CPU controls"):
+        cpu_pool.replan(frozenset({"lxd", "microceph", "microovn"}), (), ())
 
 
 def test_initial_setup_persists_only_after_verification(tmp_path, monkeypatch):
@@ -699,6 +762,375 @@ def test_interrupted_setup_does_not_change_initialized_host(tmp_path, monkeypatc
     assert cpu_pool._journal_path().exists()
 
 
+def test_maintenance_pending_accepts_missing_plan_and_reads_maintenance_state(
+    tmp_path, monkeypatch
+):
+    plan_path = tmp_path / "plan.json"
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", plan_path)
+
+    assert not cpu_pool.maintenance_pending()
+
+    plan_path.write_text(json.dumps({"setup_state": "maintenance"}))
+    assert cpu_pool.maintenance_pending()
+
+
+def test_maintenance_resume_accepts_a_target_quota_created_before_interruption(
+    tmp_path, monkeypatch
+):
+    plan = _plan()
+    old_plan = replace(plan, pools=plan.pools[:2])
+    old = cpu_pool.monitor_plan_from_data(cpu_pool.monitor_plan_data(old_plan))
+    target = cpu_pool.monitor_plan_from_data(cpu_pool.monitor_plan_data(plan))
+    old_specs = {spec[1]: spec for spec in cpu_pool._pool_specs(old)}
+    target_specs = {spec[1]: spec for spec in cpu_pool._pool_specs(target)}
+    groups = frozenset({"lxdcpu", "cephcpu"})
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path)
+    monkeypatch.setattr(cpu_pool.snap, "quota_groups", lambda: groups)
+
+    def quota_matches(group, snap_name, cpus):
+        return any(
+            group in specs and specs[group][2:4] == (snap_name, cpus)
+            for specs in (old_specs, target_specs)
+        )
+
+    monkeypatch.setattr(cpu_pool.snap, "quota_group_matches", quota_matches)
+    monkeypatch.setattr(cpu_pool, "_run", lambda _: "")
+    for group, spec in (old_specs | target_specs).items():
+        if group in groups:
+            path = cpu_pool._dropin_path(group)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            contents = cpu_pool._dropin_contents((target_specs.get(group) or spec)[4])
+            path.write_text(contents)
+
+    validated_old, validated_target = cpu_pool._validate_owned_maintenance_controls(
+        old, target, interrupted=True
+    )
+
+    assert set(validated_old) == {"lxdcpu"}
+    assert set(validated_target) == {"lxdcpu", "cephcpu", "ovncpu"}
+
+
+def test_maintenance_does_not_adopt_a_target_quota_without_transaction(tmp_path, monkeypatch):
+    plan = _plan()
+    old_plan = replace(plan, pools=plan.pools[:2])
+    old = cpu_pool.monitor_plan_from_data(cpu_pool.monitor_plan_data(old_plan))
+    target = cpu_pool.monitor_plan_from_data(cpu_pool.monitor_plan_data(plan))
+    target_specs = {spec[1]: spec for spec in cpu_pool._pool_specs(target)}
+    groups = frozenset({"lxdcpu", "cephcpu"})
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path)
+    monkeypatch.setattr(cpu_pool.snap, "quota_groups", lambda: groups)
+    monkeypatch.setattr(
+        cpu_pool.snap,
+        "quota_group_matches",
+        lambda group, snap_name, cpus: (
+            group in groups and target_specs[group][2:4] == (snap_name, cpus)
+        ),
+    )
+    monkeypatch.setattr(cpu_pool, "_run", lambda _: "")
+    for group in groups:
+        path = cpu_pool._dropin_path(group)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(cpu_pool._dropin_contents(target_specs[group][4]))
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="Unowned CPU pool control"):
+        cpu_pool._validate_owned_maintenance_controls(old, target)
+
+
+def test_require_snap_services_stopped_accepts_exited_unit_without_processes(
+    tmp_path, monkeypatch
+):
+    cgroup = tmp_path / "service"
+    cgroup.mkdir()
+    (cgroup / "cgroup.procs").write_text("")
+    monkeypatch.setattr(cpu_pool.snap, "is_installed", lambda _: True)
+    monkeypatch.setattr(
+        cpu_pool, "_systemd_units_for_snap", lambda _: ("snap.lxd.workaround.service",)
+    )
+    monkeypatch.setattr(cpu_pool, "_cgroup_path", lambda _, __: cgroup)
+
+    def run(command):
+        property_name = command[2]
+        return {
+            "--property=ActiveState": "active",
+            "--property=SubState": "exited",
+            "--property=MainPID": "0",
+            "--property=ControlGroup": "/system.slice/snap.lxd.workaround.service",
+        }[property_name]
+
+    monkeypatch.setattr(cpu_pool, "_run", run)
+
+    cpu_pool._require_snap_services_stopped(("lxd",))
+
+
+def test_require_snap_services_stopped_accepts_exited_unit_without_cgroup(monkeypatch):
+    monkeypatch.setattr(cpu_pool.snap, "is_installed", lambda _: True)
+    monkeypatch.setattr(
+        cpu_pool, "_systemd_units_for_snap", lambda _: ("snap.lxd.workaround.service",)
+    )
+    monkeypatch.setattr(
+        cpu_pool,
+        "_run",
+        lambda command: {
+            "--property=ActiveState": "active",
+            "--property=SubState": "exited",
+            "--property=MainPID": "0",
+            "--property=ControlGroup": "",
+        }[command[2]],
+    )
+
+    cpu_pool._require_snap_services_stopped(("lxd",))
+
+
+def test_require_snap_services_stopped_rejects_process_in_exited_unit_cgroup(
+    tmp_path, monkeypatch
+):
+    cgroup = tmp_path / "service"
+    cgroup.mkdir()
+    (cgroup / "cgroup.procs").write_text("123\n")
+    monkeypatch.setattr(cpu_pool.snap, "is_installed", lambda _: True)
+    monkeypatch.setattr(
+        cpu_pool, "_systemd_units_for_snap", lambda _: ("snap.lxd.workaround.service",)
+    )
+    monkeypatch.setattr(cpu_pool, "_cgroup_path", lambda _, __: cgroup)
+    monkeypatch.setattr(
+        cpu_pool,
+        "_run",
+        lambda command: {
+            "--property=ActiveState": "active",
+            "--property=SubState": "exited",
+            "--property=MainPID": "0",
+            "--property=ControlGroup": "/system.slice/snap.lxd.workaround.service",
+        }[command[2]],
+    )
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="Processes remain"):
+        cpu_pool._require_snap_services_stopped(("lxd",))
+
+
+def test_lxd_scope_path_accepts_an_unloaded_empty_scope(tmp_path, monkeypatch):
+    root = tmp_path / "cgroup"
+    parent = root / "system.slice/snap.lxdcpu.slice"
+    parent.mkdir(parents=True)
+    monkeypatch.setattr(cpu_pool, "_CGROUP_ROOT", root)
+    monkeypatch.setattr(
+        cpu_pool,
+        "_run",
+        lambda command: {
+            ("--property=LoadState", "snap.lxd.cpu-pool.scope"): "not-found",
+            ("--property=LoadState", "snap.lxdcpu.slice"): "loaded",
+            ("--property=ControlGroup", "snap.lxdcpu.slice"): "/system.slice/snap.lxdcpu.slice",
+        }[(command[2], command[-1])],
+    )
+
+    assert cpu_pool._lxd_scope_path() is None
+
+
+def test_lxd_scope_path_finds_residual_scope_cgroup(tmp_path, monkeypatch):
+    root = tmp_path / "cgroup"
+    scope = root / "system.slice/snap.lxdcpu.slice/snap.lxd.cpu-pool.scope"
+    scope.mkdir(parents=True)
+    monkeypatch.setattr(cpu_pool, "_CGROUP_ROOT", root)
+    monkeypatch.setattr(
+        cpu_pool,
+        "_run",
+        lambda command: {
+            ("--property=LoadState", "snap.lxd.cpu-pool.scope"): "not-found",
+            ("--property=LoadState", "snap.lxdcpu.slice"): "loaded",
+            ("--property=ControlGroup", "snap.lxdcpu.slice"): "/system.slice/snap.lxdcpu.slice",
+        }[(command[2], command[-1])],
+    )
+
+    assert cpu_pool._lxd_scope_path() == scope
+
+
+def test_check_lxd_instances_stopped_rejects_running_instance(monkeypatch):
+    plan = _plan()
+    monkeypatch.setattr(
+        cpu_pool,
+        "_lxd_server",
+        lambda: {
+            "environment": {"server_name": "host", "server_clustered": True, "cpu_pool": "2,3"}
+        },
+    )
+    monkeypatch.setattr(cpu_pool, "_lxd_option", lambda: "2,3")
+    monkeypatch.setattr(
+        cpu_pool,
+        "_read_json_command",
+        lambda _: [
+            {
+                "location": "host",
+                "project": "default",
+                "name": "vm",
+                "status_code": 103,
+                "state": {"status_code": 103, "pid": 123},
+            }
+        ],
+    )
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="not confirmed stopped"):
+        cpu_pool._check_lxd_instances_stopped(
+            cpu_pool.monitor_plan_from_data(cpu_pool.monitor_plan_data(plan))
+        )
+
+
+@pytest.mark.parametrize("instance_type,status", [("container", 103), ("virtual-machine", 110)])
+def test_verify_lxd_instance_runtime_membership(tmp_path, monkeypatch, instance_type, status):
+    scope = "/system.slice/snap.lxdcpu.slice/snap.lxd.cpu-pool.scope"
+    monkeypatch.setattr(cpu_pool, "_PROC_ROOT", tmp_path)
+    namespace = tmp_path / "123" / "ns"
+    namespace.mkdir(parents=True)
+    (namespace / "pid").touch()
+    thread = tmp_path / "123" / "task" / "123"
+    thread.mkdir(parents=True)
+    cgroup = thread / "cgroup"
+    cgroup.write_text(f"0::{scope}/lxd/instance\n")
+    instance = {
+        "location": "none",
+        "project": "default",
+        "name": "workload",
+        "type": instance_type,
+        "status_code": status,
+        "state": {"status_code": status, "pid": 123},
+    }
+    monkeypatch.setattr(
+        cpu_pool,
+        "_lxd_server",
+        lambda: {"environment": {"server_name": "host", "server_clustered": False}},
+    )
+    monkeypatch.setattr(cpu_pool, "_read_json_command", lambda _: [instance])
+    monkeypatch.setattr(
+        cpu_pool, "_container_processes", lambda containers: {"default/workload": {123}}
+    )
+
+    cpu_pool._verify_lxd_instances(cpu_pool.PurePosixPath(scope))
+
+    cgroup.write_text("0::/system.slice/other.scope\n")
+    with pytest.raises(cpu_pool.CPUPoolError, match="outside its CPU pool scope"):
+        cpu_pool._verify_lxd_instances(cpu_pool.PurePosixPath(scope))
+
+    cgroup.unlink()
+    with pytest.raises(cpu_pool.CPUPoolError, match="Cannot inspect process"):
+        cpu_pool._verify_lxd_instances(cpu_pool.PurePosixPath(scope))
+
+
+def test_verify_rejects_container_process_outside_scope(tmp_path, monkeypatch):
+    scope = cpu_pool.PurePosixPath("/pool")
+    monkeypatch.setattr(cpu_pool, "_PROC_ROOT", tmp_path)
+    namespace = tmp_path / "123" / "ns"
+    namespace.mkdir(parents=True)
+    (namespace / "pid").touch()
+    for pid, cgroup in ((123, "/pool/container"), (456, "/other")):
+        thread = tmp_path / str(pid) / "task" / str(pid)
+        thread.mkdir(parents=True)
+        (thread / "cgroup").write_text(f"0::{cgroup}\n")
+    monkeypatch.setattr(
+        cpu_pool,
+        "_lxd_server",
+        lambda: {"environment": {"server_name": "host", "server_clustered": False}},
+    )
+    monkeypatch.setattr(
+        cpu_pool,
+        "_read_json_command",
+        lambda _: [
+            {
+                "location": "none",
+                "project": "default",
+                "name": "workload",
+                "type": "container",
+                "status_code": 103,
+                "state": {"status_code": 103, "pid": 123},
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        cpu_pool, "_container_processes", lambda containers: {"default/workload": {123, 456}}
+    )
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="PID 456 is outside"):
+        cpu_pool._verify_lxd_instances(scope)
+
+
+def test_container_process_discovery_includes_nested_pid_namespaces(tmp_path, monkeypatch):
+    monkeypatch.setattr(cpu_pool, "_PROC_ROOT", tmp_path)
+    for pid in (1, 123, 456, 789):
+        ns = tmp_path / str(pid) / "ns"
+        ns.mkdir(parents=True)
+        (ns / "pid").touch()
+    host = tmp_path / "1/ns/pid"
+    container = tmp_path / "123/ns/pid"
+    nested = tmp_path / "456/ns/pid"
+    other = tmp_path / "789/ns/pid"
+    parents = {
+        nested.stat().st_ino: container,
+        other.stat().st_ino: host,
+    }
+
+    def parent_namespace(fd, request):
+        assert request == 0xB702
+        return os.open(parents[os.fstat(fd).st_ino], os.O_RDONLY)
+
+    monkeypatch.setattr(cpu_pool.fcntl, "ioctl", parent_namespace)
+    found = cpu_pool._container_processes({cpu_pool._namespace_key(container): "default/test"})
+
+    assert found == {"default/test": {123, 456}}
+
+
+def test_verify_lxd_instances_rejects_unknown_pid_and_skips_remote(monkeypatch):
+    scope = cpu_pool.PurePosixPath("/pool")
+    monkeypatch.setattr(
+        cpu_pool,
+        "_lxd_server",
+        lambda: {"environment": {"server_name": "host", "server_clustered": True}},
+    )
+    instance = {
+        "location": "remote",
+        "project": "default",
+        "name": "workload",
+        "status_code": 103,
+        "state": {"status_code": 103, "pid": 0},
+    }
+    monkeypatch.setattr(cpu_pool, "_read_json_command", lambda _: [instance])
+    cpu_pool._verify_lxd_instances(scope)
+
+    instance["location"] = "host"
+    with pytest.raises(cpu_pool.CPUPoolError, match="Cannot establish running state"):
+        cpu_pool._verify_lxd_instances(scope)
+
+
+def test_check_lxd_instances_stopped_includes_standalone_workloads(monkeypatch):
+    monkeypatch.setattr(
+        cpu_pool,
+        "_lxd_server",
+        lambda: {
+            "environment": {"server_name": "host", "server_clustered": False, "cpu_pool": "2,3"}
+        },
+    )
+    monkeypatch.setattr(cpu_pool, "_lxd_option", lambda: "2,3")
+    monkeypatch.setattr(
+        cpu_pool,
+        "_read_json_command",
+        lambda _: [
+            {
+                "location": "none",
+                "project": "default",
+                "name": "workload",
+                "status_code": 103,
+                "state": {"status_code": 103, "pid": 123},
+            }
+        ],
+    )
+    with pytest.raises(cpu_pool.CPUPoolError, match="not confirmed stopped"):
+        cpu_pool._check_lxd_instances_stopped(
+            cpu_pool.monitor_plan_from_data(cpu_pool.monitor_plan_data(_plan()))
+        )
+
+
+def test_lxd_option_normalizes_single_numeric_cpu_id(monkeypatch):
+    monkeypatch.setattr(cpu_pool, "_read_json_command", lambda _: {"cpus": 3})
+
+    assert cpu_pool._lxd_option() == "3"
+
+
 def test_interrupted_setup_does_not_accept_different_recorded_irq_state(tmp_path, monkeypatch):
     plan = _plan()
     monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
@@ -809,6 +1241,7 @@ def _prepare_verification(
     systemd_dir = tmp_path / "systemd"
     monkeypatch.setattr(cpu_pool, "_CGROUP_ROOT", cgroup_root)
     monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", systemd_dir)
+    monkeypatch.setattr(cpu_pool, "_verify_lxd_instances", lambda scope: None)
     group_values = {
         "cephcpu": ("0-1", "0"),
         "ovncpu": ("4-5", "1"),
@@ -961,8 +1394,10 @@ def test_apply_refuses_to_mutate_an_existing_unowned_snap_quota_group(tmp_path, 
 
 def test_verify_checks_partition_effective_sets_and_service_membership(tmp_path, monkeypatch):
     _prepare_verification(tmp_path, monkeypatch)
-
+    calls = []
+    monkeypatch.setattr(cpu_pool, "_verify_lxd_instances", calls.append)
     cpu_pool.verify(_plan())
+    assert len(calls) == 1
 
 
 def test_verify_rejects_a_slice_that_is_not_a_root_partition(tmp_path, monkeypatch):
@@ -1244,6 +1679,7 @@ def test_monitor_reports_unsteerable_irq_without_hiding_drift(tmp_path, monkeypa
     plan_path = tmp_path / "plan.json"
     cpu_pool.write_monitor_plan(_irq_plan(), plan_path, state)
     monkeypatch.setattr(cpu_pool, "verify", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "_collect_applied_topology", lambda plan: _irq_plan().topology)
     result = cpu_pool_monitor.check_once(plan_path)
     assert result["state"] == "ok"
     assert any("IRQ 42 cannot be steered" in item for item in result["warnings"])

@@ -81,6 +81,7 @@ from charms.loki_k8s.v1.loki_push_api import LokiPushApiConsumer
 import bgp
 import cpu_planner
 import cpu_pool
+import cpu_pool_monitor
 import loopback
 import lxd_cluster
 import microcloud
@@ -145,6 +146,8 @@ class MicroCloudCharm(ops.CharmBase):
             lxd_join_since=0.0,
             cpu_setup_owned_snaps={},
             cpu_setup_complete=False,
+            cpu_proposed_plan="",
+            cpu_clustered=False,
         )
 
         self._coordinator = ClusterCoordinator(self)
@@ -231,6 +234,7 @@ class MicroCloudCharm(ops.CharmBase):
 
         # Actions
         self.framework.observe(self.on.status_action, self._on_status_action)
+        self.framework.observe(self.on["apply-cpu-plan"].action, self._on_apply_cpu_plan)
         self.framework.observe(self.on.dump_metrics_config_action, self._on_dump_metrics_config)
         self.framework.observe(self.on.add_control_plane_role_action, self._on_add_control_plane)
         self.framework.observe(
@@ -331,6 +335,14 @@ class MicroCloudCharm(ops.CharmBase):
         if not initialized:
             self._coordinator.withdraw_ready()
             self._relations.publish_member({}, ready=False)
+        elif self._stored.cpu_setup_complete is True:
+            self._stored.cpu_clustered = True
+
+        if not initialized and self._stored.cpu_clustered is True:
+            self.unit.status = ops.BlockedStatus(
+                "MicroCloud is unavailable on an existing CPU-managed member"
+            )
+            return
 
         # Before anything that can block this unit: the mode belongs to the
         # application, and its other units wait for the leader to record it.
@@ -386,18 +398,73 @@ class MicroCloudCharm(ops.CharmBase):
         if initialized:
             try:
                 cpu_pool.recover_interrupted_setup(allow_rollback=False)
-                verified = cpu_pool.verify_existing_setup()
-                if not verified and self._stored.cpu_setup_complete is True:
-                    raise cpu_pool.CPUPoolError("The verified CPU pool plan is missing")
-                if not verified and cpu_pool.pending_component_installs():
-                    raise cpu_pool.CPUPoolError(
-                        "Interrupted CPU setup on an initialized host requires maintenance"
-                    )
-                if verified:
-                    cpu_pool.clear_component_installs()
+                if cpu_pool.maintenance_pending():
+                    if self._stored.cpu_setup_complete is not True:
+                        raise cpu_pool.CPUPoolError(
+                            "CPU plan maintenance requires an initialized setup"
+                        )
+                    channels = self._cluster_channels(True)
+                    if channels is None:
+                        raise cpu_pool.CPUPoolError("Cannot establish current component channels")
+                    components, osds, nics = self._host_cpu_inputs(channels, system)
+                    if not cpu_pool.complete_maintenance(components, osds, nics):
+                        raise cpu_pool.CPUPoolError("CPU plan maintenance is not ready to verify")
                     self._stored.cpu_setup_complete = True
+                    self._stored.cpu_clustered = True
+                    self._stored.cpu_proposed_plan = ""
                     cpu_pool.ensure_monitor(self.unit.name, self.charm_dir)
+                    cpu_pool_monitor.verify_status(
+                        cpu_pool_monitor.DEFAULT_PLAN_PATH, cpu_pool_monitor.DEFAULT_STATUS_PATH
+                    )
+                else:
+                    verified = cpu_pool.verify_existing_setup()
+                    if not verified and self._stored.cpu_setup_complete is True:
+                        raise cpu_pool.CPUPoolError("The verified CPU pool plan is missing")
+                    if not verified and cpu_pool.pending_component_installs():
+                        raise cpu_pool.CPUPoolError(
+                            "Interrupted CPU setup on an initialized host requires maintenance"
+                        )
+                    if verified:
+                        channels = self._cluster_channels(True)
+                        if channels is None:
+                            raise cpu_pool.CPUPoolError(
+                                "Cannot establish current component channels"
+                            )
+                        components, osds, nics = self._host_cpu_inputs(channels, system)
+                        if not cpu_pool.verify_recorded_setup(components, osds, nics):
+                            raise cpu_pool.CPUPoolError("The verified CPU pool plan is missing")
+                        cpu_pool.clear_component_installs()
+                        self._stored.cpu_setup_complete = True
+                        self._stored.cpu_clustered = True
+                        cpu_pool.ensure_monitor(self.unit.name, self.charm_dir)
+                        cpu_pool_monitor.verify_status(
+                            cpu_pool_monitor.DEFAULT_PLAN_PATH,
+                            cpu_pool_monitor.DEFAULT_STATUS_PATH,
+                        )
+                        self._stored.cpu_proposed_plan = ""
             except (cpu_pool.CPUPoolError, cpu_planner.CPUPlannerError, snap.SnapError) as exc:
+                self._stored.cpu_proposed_plan = ""
+                if self._stored.cpu_setup_complete is True:
+                    try:
+                        channels = self._cluster_channels(True)
+                        if channels is None:
+                            raise cpu_pool.CPUPoolError(
+                                "Cannot establish current component channels"
+                            )
+                        components, osds, nics = self._host_cpu_inputs(channels, system)
+                        proposal = cpu_pool.replan(components, osds, nics)
+                        self._stored.cpu_proposed_plan = json.dumps(
+                            cpu_pool.monitor_plan_data(proposal), sort_keys=True
+                        )
+                        logger.warning(
+                            "Proposed host CPU plan: %s", self._stored.cpu_proposed_plan
+                        )
+                    except (
+                        cpu_pool.CPUPoolError,
+                        cpu_planner.CPUPlannerError,
+                        snap.SnapError,
+                    ) as replan_exc:
+                        logger.warning("Cannot replan host CPU pools: %s", replan_exc)
                 self._coordinator.withdraw_ready()
                 self._relations.publish_member({}, ready=False)
                 self.unit.status = ops.BlockedStatus(f"Host CPU setup: {exc}")
@@ -972,15 +1039,10 @@ class MicroCloudCharm(ops.CharmBase):
 
     # ---- Deployment mode ----
 
-    def _ensure_host_cpu_setup(
-        self,
-        channels: dict[str, str],
-        system: dict[str, Any],
-        install: Callable[[dict[str, str]], None],
-    ) -> None:
-        """Plan and verify this unit's initial CPU boundaries before it can join."""
-        cpu_pool.ensure_monitor(self.unit.name, self.charm_dir)
-        cpu_pool.recover_initial_setup()
+    def _host_cpu_inputs(
+        self, channels: dict[str, str], system: dict[str, Any]
+    ) -> tuple[frozenset[str], tuple[str, ...], tuple[str, ...]]:
+        """Gather the component and device inputs for CPU planning."""
         components = frozenset(
             name for name in ("lxd", "microceph", "microovn") if channels.get(name)
         )
@@ -999,14 +1061,31 @@ class MicroCloudCharm(ops.CharmBase):
             network = self._network.binding_network(binding)
             if network:
                 devices.update(interface.name for interface in network.interfaces)
-        nics = tuple(sorted(devices))
+        return components, osds, cpu_planner.physical_network_devices(tuple(sorted(devices)))
+
+    def _ensure_host_cpu_setup(
+        self,
+        channels: dict[str, str],
+        system: dict[str, Any],
+        install: Callable[[dict[str, str]], None],
+    ) -> None:
+        """Plan and verify this unit's initial CPU boundaries before it can join."""
+        cpu_pool.ensure_monitor(self.unit.name, self.charm_dir)
+        cpu_pool.recover_initial_setup()
+        components, osds, nics = self._host_cpu_inputs(channels, system)
         if cpu_pool.verify_recorded_setup(components, osds, nics):
             cpu_pool.clear_component_installs()
             self._stored.cpu_setup_owned_snaps = {}
             self._stored.cpu_setup_complete = True
+            cpu_pool_monitor.verify_status(
+                cpu_pool_monitor.DEFAULT_PLAN_PATH, cpu_pool_monitor.DEFAULT_STATUS_PATH
+            )
             install(channels)
             if not cpu_pool.verify_recorded_setup(components, osds, nics):
                 raise cpu_pool.CPUPoolError("The verified CPU pool plan is missing")
+            cpu_pool_monitor.verify_status(
+                cpu_pool_monitor.DEFAULT_PLAN_PATH, cpu_pool_monitor.DEFAULT_STATUS_PATH
+            )
             return
         if self._stored.cpu_setup_complete is True:
             raise cpu_pool.CPUPoolError("The verified CPU pool plan is missing")
@@ -1067,6 +1146,9 @@ class MicroCloudCharm(ops.CharmBase):
         cpu_pool.clear_component_installs()
         self._stored.cpu_setup_owned_snaps = {}
         self._stored.cpu_setup_complete = True
+        cpu_pool_monitor.verify_status(
+            cpu_pool_monitor.DEFAULT_PLAN_PATH, cpu_pool_monitor.DEFAULT_STATUS_PATH
+        )
 
     def _reconcile_deploy(self, initialized: bool, pending: list[PeerSystem]) -> str | None:
         """Install snaps, then form or grow the cluster through a join session.
@@ -1355,6 +1437,23 @@ class MicroCloudCharm(ops.CharmBase):
             "initialized": initialized,
             "cluster-mode": MODE_ORCHESTRATOR if self._is_orchestrator() else MODE_MEMBER,
         }
+        if self._stored.cpu_setup_complete:
+            if self._stored.cpu_proposed_plan:
+                result["cpu-pool-proposed-plan"] = self._stored.cpu_proposed_plan
+            try:
+                status = cpu_pool_monitor.read_status(
+                    cpu_pool_monitor.DEFAULT_PLAN_PATH, cpu_pool_monitor.DEFAULT_STATUS_PATH
+                )
+            except cpu_pool.CPUPoolError as exc:
+                result["cpu-pool-monitor-state"] = "unverified"
+                result["cpu-pool-monitor-error"] = str(exc)
+            else:
+                result["cpu-pool-monitor-state"] = status.state
+                result["cpu-pool-monitor-checked-at"] = status.checked_at
+                if status.errors:
+                    result["cpu-pool-monitor-errors"] = json.dumps(status.errors)
+                if status.warnings:
+                    result["cpu-pool-monitor-warnings"] = json.dumps(status.warnings)
         if self._is_orchestrator() and self.unit.is_leader():
             related = {
                 relation.app.name
@@ -1386,6 +1485,46 @@ class MicroCloudCharm(ops.CharmBase):
             except microcloud.MicroCloudError as exc:
                 result["microcloud-members-error"] = str(exc)
         event.set_results(result)
+
+    def _on_apply_cpu_plan(self, event: ops.ActionEvent) -> None:
+        if self._stored.cpu_setup_complete is not True:
+            event.fail("No charm-managed CPU plan is available on this unit")
+            return
+        if not microcloud.is_initialized():
+            event.fail("MicroCloud must be initialized before applying CPU pool maintenance")
+            return
+
+        self._coordinator.withdraw_ready()
+        self._relations.publish_member({}, ready=False)
+        self.unit.status = ops.BlockedStatus("CPU pool maintenance is awaiting verification")
+        try:
+            channels = self._cluster_channels(True)
+            if channels is None:
+                raise cpu_pool.CPUPoolError("Cannot establish current component channels")
+            interface, problem = self._network.ovn_uplink_interface()
+            if problem:
+                raise cpu_pool.CPUPoolError(problem)
+            osds, problem = self._storage_ceph_paths()
+            if problem:
+                raise cpu_pool.CPUPoolError(problem)
+            system = {"ovn_uplink_interface": interface, "storage_ceph_paths": osds}
+            components, device_paths, nics = self._host_cpu_inputs(channels, system)
+            event.log("Checking host services, LXD instances and owned CPU controls")
+            plan = cpu_pool.apply_maintenance(components, device_paths, nics)
+        except (cpu_pool.CPUPoolError, cpu_planner.CPUPlannerError, snap.SnapError) as exc:
+            logger.error("Cannot apply host CPU pool maintenance: %s", exc)
+            event.fail(str(exc))
+            return
+
+        plan_data = cpu_pool.monitor_plan_data(plan)
+        self._stored.cpu_proposed_plan = json.dumps(plan_data, sort_keys=True)
+        event.set_results(
+            {
+                "state": "applied-awaiting-service-restart",
+                "profile": plan.profile_name,
+                "plan": self._stored.cpu_proposed_plan,
+            }
+        )
 
     def _on_dump_metrics_config(self, event: ops.ActionEvent) -> None:
         configs = self._observability.scrape_configs()

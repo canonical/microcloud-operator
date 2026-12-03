@@ -12,6 +12,10 @@ and must only be run on a disposable host.
         .tox/integration/bin/pytest tests/integration/test_cpu_pool.py -k cpu
     sudo -A env CPU_POOL_IRQ_LIVE=1 CPU_POOL_IRQ_DEVICE=enp5s0 PYTHONPATH=src \
         .tox/integration/bin/pytest tests/integration/test_cpu_pool.py -k irq
+    sudo -A env CPU_POOL_APPLY_LIVE=1 CPU_POOL_HOTPLUG_LIVE=1 PYTHONPATH=src \
+        .tox/integration/bin/pytest tests/integration/test_cpu_pool.py -k replan_after_cpu_hotplug
+    sudo -A env CPU_POOL_APPLY_LIVE=1 CPU_POOL_MAINTENANCE_LIVE=1 PYTHONPATH=src \
+        .tox/integration/bin/pytest tests/integration/test_cpu_pool.py -k maintenance
 
 The CPU test requires the LXD snap with implemented host-cpu-pools spec, an empty ``cpus`` snap option, no
 LXD instances, and no existing ``lxdcpu`` quota group or managed drop-in.
@@ -265,6 +269,113 @@ def test_initial_cpu_setup_live(tmp_path, monkeypatch) -> None:
     try:
         cpu_pool.apply_initial_setup(plan)
         assert cpu_pool.verify_recorded_setup(frozenset({"lxd"}), (), ())
+        profile = replace(
+            _test_profile(topology),
+            architecture={"x86_64": "amd64", "aarch64": "arm64"}.get(
+                topology.architecture, topology.architecture
+            ),
+            validated_components=(frozenset({"lxd"}),),
+        )
+        monkeypatch.setattr(cpu_planner, "_CPU_PROFILES", (profile,))
+        proposed = cpu_pool.replan(frozenset({"lxd"}), (), ())
+        assert cpu_pool._pool_specs(proposed) == cpu_pool._pool_specs(plan)
+        status_path = tmp_path / "status.json"
+        cpu_pool.write_json_atomic(status_path, cpu_pool_monitor.check_once(cpu_pool._PLAN_PATH))
+        status = cpu_pool_monitor.read_status(cpu_pool._PLAN_PATH, status_path)
+        assert status.state == "ok", status.errors
+        cpu_pool_monitor.verify_status(cpu_pool._PLAN_PATH, status_path)
+    finally:
+        _cleanup_lxd_cpu_test(expected_dropin)
+
+
+def test_replan_after_cpu_hotplug_live(tmp_path, monkeypatch) -> None:
+    _live_enabled("CPU_POOL_APPLY_LIVE")
+    _live_enabled("CPU_POOL_HOTPLUG_LIVE")
+    _preflight_lxd_cpu_test()
+    topology = cpu_planner.collect_host_topology(
+        osd_devices=(), ovn_devices=(), reserved_cpus=frozenset()
+    )
+    plan = cpu_planner.allocate_cpu_pools(
+        topology, _test_profile(topology), components=frozenset({"lxd"})
+    )
+    pool = next(pool for pool in plan.pools if pool.name == "lxd")
+    cpu_id = next((cpu for _, cpus in pool.cpu_ids_by_numa for cpu in cpus if cpu != 0), None)
+    if cpu_id is None:
+        pytest.skip("The test LXD pool has no CPU that can be offlined")
+    online = Path(f"/sys/devices/system/cpu/cpu{cpu_id}/online")
+    expected_dropin = cpu_pool._dropin_contents(",".join(map(str, pool.memory_nodes)))
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    profile = replace(
+        _test_profile(topology),
+        architecture={"x86_64": "amd64", "aarch64": "arm64"}.get(
+            topology.architecture, topology.architecture
+        ),
+        validated_components=(frozenset({"lxd"}),),
+    )
+    monkeypatch.setattr(cpu_planner, "_CPU_PROFILES", (profile,))
+
+    try:
+        cpu_pool.apply_initial_setup(plan)
+        try:
+            online.write_text("0")
+            proposed = cpu_pool.replan(frozenset({"lxd"}), (), ())
+            assert any(
+                cpu_id in core.cpu_ids and "offline" in core.exclusions
+                for core in proposed.excluded_cores
+            )
+            assert cpu_pool._pool_specs(proposed) != cpu_pool._pool_specs(plan)
+            assert _configured_lxd_cpu_pool() == cpu_pool._pool_specs(plan)[0][3]
+        finally:
+            online.write_text("1")
+    finally:
+        _cleanup_lxd_cpu_test(expected_dropin)
+
+
+def test_apply_and_complete_maintenance_live(tmp_path, monkeypatch) -> None:
+    _live_enabled("CPU_POOL_APPLY_LIVE")
+    _live_enabled("CPU_POOL_MAINTENANCE_LIVE")
+    _preflight_lxd_cpu_test()
+    topology = cpu_planner.collect_host_topology(
+        osd_devices=(), ovn_devices=(), reserved_cpus=frozenset()
+    )
+    profile = replace(
+        _test_profile(topology),
+        architecture={"x86_64": "amd64", "aarch64": "arm64"}.get(
+            topology.architecture, topology.architecture
+        ),
+        validated_components=(frozenset({"lxd"}),),
+    )
+    monkeypatch.setattr(cpu_planner, "_CPU_PROFILES", (profile,))
+    plan = cpu_planner.allocate_cpu_pools(topology, profile, components=frozenset({"lxd"}))
+    pool = next(pool for pool in plan.pools if pool.name == "lxd")
+    expected_dropin = cpu_pool._dropin_contents(",".join(map(str, pool.memory_nodes)))
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+
+    try:
+        cpu_pool.apply_initial_setup(plan)
+        changed_profile = replace(
+            profile,
+            groups=tuple(
+                replace(requirement, percent=25) if requirement.name == "lxd" else requirement
+                for requirement in profile.groups
+            ),
+        )
+        monkeypatch.setattr(cpu_planner, "_CPU_PROFILES", (changed_profile,))
+        proposed = cpu_pool.replan(frozenset({"lxd"}), (), ())
+        assert cpu_pool._pool_specs(proposed) != cpu_pool._pool_specs(plan)
+
+        pending = cpu_pool.apply_maintenance(frozenset({"lxd"}), (), ())
+        assert pending.profile_name == changed_profile.name
+        assert json.loads(cpu_pool._PLAN_PATH.read_text())["setup_state"] == "maintenance"
+        assert not _unit_active("snap.lxd.daemon.service")
+        with pytest.raises(cpu_pool.CPUPoolError, match="not recorded as verified"):
+            cpu_pool.verify_existing_setup()
+
+        _run("systemctl", "start", "snap.lxd.daemon.service")
+        _run("/snap/bin/lxd", "waitready", "--timeout=120", timeout=150)
+        assert cpu_pool.complete_maintenance(frozenset({"lxd"}), (), ())
+        assert json.loads(cpu_pool._PLAN_PATH.read_text())["setup_state"] == "verified"
+        assert not cpu_pool.maintenance_pending()
     finally:
         _cleanup_lxd_cpu_test(expected_dropin)
 
@@ -705,6 +816,7 @@ def test_apply_verify_and_restore_live_irq_policy(
         plan_path = tmp_path / "monitor-plan.json"
         cpu_pool.write_monitor_plan(plan, plan_path, state)
         monkeypatch.setattr(cpu_pool, "verify", lambda plan: None)
+        monkeypatch.setattr(cpu_pool, "_collect_applied_topology", lambda _: plan.topology)
         record = cpu_pool_monitor.check_once(plan_path)
         assert record["state"] == "ok", record
         if rejected_irq is not None:
