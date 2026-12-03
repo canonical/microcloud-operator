@@ -87,6 +87,44 @@ def test_monitor_lifecycle_ignores_absent_template(tmp_path, monkeypatch, operat
     run.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "suffix", ["", ".transaction", ".recovery", ".components", ".maintenance"]
+)
+def test_initial_setup_state_detects_interrupted_or_recorded_policy(tmp_path, monkeypatch, suffix):
+    path = tmp_path / "plan.json"
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", path)
+    assert not cpu_pool.has_initial_setup_state()
+    path.with_name(path.name + suffix).touch()
+    assert cpu_pool.has_initial_setup_state()
+
+
+def test_initial_setup_intent_preserves_existing_component_intents(tmp_path, monkeypatch):
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    cpu_pool.record_initial_setup_intent()
+    assert cpu_pool.has_initial_setup_state()
+    assert not cpu_pool.pending_component_installs()
+
+    cpu_pool.record_component_install("microceph")
+    cpu_pool.record_initial_setup_intent()
+    assert cpu_pool.pending_component_installs() == {"microceph"}
+
+
+@pytest.mark.parametrize("contents", ['{"schema_version": 1, "components": ["invalid"]}', "bad"])
+def test_initial_setup_intent_rejects_invalid_existing_state(tmp_path, monkeypatch, contents):
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    cpu_pool._component_installs_path().write_text(contents)
+    with pytest.raises(cpu_pool.CPUPoolError, match="CPU pool component state"):
+        cpu_pool.record_initial_setup_intent()
+
+
+def test_initial_setup_intent_rejects_symlink(tmp_path, monkeypatch):
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    cpu_pool._component_installs_path().symlink_to(tmp_path / "missing")
+
+    with pytest.raises(cpu_pool.CPUPoolError, match="component state is a symlink"):
+        cpu_pool.record_initial_setup_intent()
+
+
 def _irq_plan():
     plan = _plan()
     constraints = replace(

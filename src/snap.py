@@ -280,6 +280,25 @@ def _get_json(socket_path: str, path: str) -> object:
         connection.close()
 
 
+def is_installed_checked(name: str) -> bool:
+    """Determine snap installation state without treating snapd errors as absence."""
+    if name not in DEFAULT_CHANNELS:
+        raise SnapError(f"Invalid snap: {name}")
+    try:
+        body = _get_json(_SNAPD_SOCKET, f"/v2/snaps/{name}")
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise SnapError(f"Cannot inspect {name} installation: {exc}") from exc
+    if not isinstance(body, dict):
+        raise SnapError(f"Cannot establish installed {name} state")
+    result = body.get("result")
+    if isinstance(result, dict):
+        if body.get("status-code") == 404 and result.get("kind") == "snap-not-found":
+            return False
+        if body.get("status-code") == 200 and result.get("name") == name:
+            return True
+    raise SnapError(f"Cannot establish installed {name} state")
+
+
 def component_install_identity(name: str) -> dict[str, Any] | None:
     """Return snapd's identity and configuration for an installed component."""
     if name not in ("microceph", "microovn"):

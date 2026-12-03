@@ -72,6 +72,7 @@ import logging
 import platform
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Any
 
 import ops
@@ -146,6 +147,7 @@ class MicroCloudCharm(ops.CharmBase):
             lxd_join_since=0.0,
             cpu_setup_owned_snaps={},
             cpu_setup_complete=False,
+            cpu_setup_mode="",
             cpu_monitor_attempted=False,
             cpu_proposed_plan="",
             cpu_clustered=False,
@@ -343,6 +345,18 @@ class MicroCloudCharm(ops.CharmBase):
 
     def _reconcile(self) -> None:
         """Drive deployment or observe-only mode, then set status."""
+        if (
+            getattr(self._stored, "cpu_setup_mode", "") == "enabled"
+            and self._stored.cpu_setup_complete is not True
+            and not self.config.get("enable-host-cpu-pools", False)
+        ):
+            try:
+                self._cancel_cpu_setup()
+            except cpu_pool.CPUPoolError as exc:
+                self._coordinator.withdraw_ready()
+                self._relations.publish_member({}, ready=False)
+                self.unit.status = ops.BlockedStatus(f"Host CPU setup: {exc}")
+                return
         if self._cos_related() and self._cpu_monitor_expected():
             try:
                 cpu_pool_monitor.enable_metrics()
@@ -429,22 +443,29 @@ class MicroCloudCharm(ops.CharmBase):
                     components, osds, nics = self._host_cpu_inputs(channels, system)
                     if not cpu_pool.complete_maintenance(components, osds, nics):
                         raise cpu_pool.CPUPoolError("CPU plan maintenance is not ready to verify")
+                    verified_at = datetime.now(timezone.utc)
                     self._stored.cpu_setup_complete = True
                     self._stored.cpu_clustered = True
                     self._stored.cpu_proposed_plan = ""
                     cpu_pool.ensure_monitor(self.unit.name, self.charm_dir)
                     cpu_pool_monitor.verify_status(
-                        cpu_pool_monitor.DEFAULT_PLAN_PATH, cpu_pool_monitor.DEFAULT_STATUS_PATH
+                        cpu_pool_monitor.DEFAULT_PLAN_PATH,
+                        cpu_pool_monitor.DEFAULT_STATUS_PATH,
+                        verified_at,
                     )
                 else:
-                    verified = cpu_pool.verify_existing_setup()
-                    if not verified and self._stored.cpu_setup_complete is True:
+                    recorded = cpu_pool.has_recorded_setup()
+                    if not recorded and self._stored.cpu_setup_complete is True:
                         raise cpu_pool.CPUPoolError("The verified CPU pool plan is missing")
-                    if not verified and cpu_pool.pending_component_installs():
+                    if not recorded and cpu_pool.has_initial_setup_state():
                         raise cpu_pool.CPUPoolError(
                             "Interrupted CPU setup on an initialized host requires maintenance"
                         )
-                    if verified:
+                    if not recorded and self.config.get("enable-host-cpu-pools", False):
+                        raise cpu_pool.CPUPoolError(
+                            "Cannot enable host CPU pools on an existing unmanaged member"
+                        )
+                    if recorded:
                         channels = self._cluster_channels(True)
                         if channels is None:
                             raise cpu_pool.CPUPoolError(
@@ -830,7 +851,7 @@ class MicroCloudCharm(ops.CharmBase):
         # The channels the cluster runs, not this application's own: MicroCloud
         # only joins systems whose services report the same versions.
         try:
-            self._ensure_host_cpu_setup(channels, system, snap.ensure_installed)
+            self._prepare_host_cpu_setup(channels, system, snap.ensure_installed)
         except (cpu_pool.CPUPoolError, cpu_planner.CPUPlannerError, snap.SnapError) as exc:
             return f"Host CPU setup: {exc}", None
 
@@ -1084,6 +1105,62 @@ class MicroCloudCharm(ops.CharmBase):
                 devices.update(interface.name for interface in network.interfaces)
         return components, osds, cpu_planner.physical_network_devices(tuple(sorted(devices)))
 
+    def _prepare_host_cpu_setup(
+        self,
+        channels: dict[str, str],
+        system: dict[str, Any],
+        install: Callable[[dict[str, str]], None],
+    ) -> None:
+        """Select CPU management before installing components on a new unit."""
+        self._cancel_cpu_setup()
+        enabled = bool(self.config.get("enable-host-cpu-pools", False))
+        mode = self._stored.cpu_setup_mode
+        if mode == "disabled" and enabled:
+            raise cpu_pool.CPUPoolError(
+                "Cannot enable host CPU pools after deployment has started"
+            )
+        if mode == "enabled" or self._stored.cpu_setup_complete is True:
+            self._ensure_host_cpu_setup(channels, system, install)
+            return
+        if not enabled:
+            if cpu_pool.has_initial_setup_state():
+                raise cpu_pool.CPUPoolError(
+                    "Host CPU setup was started; enable host CPU pools to recover it"
+                )
+            self._stored.cpu_setup_mode = "disabled"
+            install(channels)
+            return
+        if (
+            not mode
+            and not cpu_pool.has_initial_setup_state()
+            and snap.is_installed_checked("microcloud")
+        ):
+            raise cpu_pool.CPUPoolError(
+                "Cannot enable host CPU pools after MicroCloud has been installed"
+            )
+        self._stored.cpu_setup_mode = "enabled"
+        self._ensure_host_cpu_setup(channels, system, install)
+
+    def _cancel_cpu_setup(self) -> None:
+        """Stop an opted-out setup only if it has no persistent host changes."""
+        if (
+            self._stored.cpu_setup_mode != "enabled"
+            or self.config.get("enable-host-cpu-pools", False)
+            or self._stored.cpu_setup_complete is True
+            or cpu_pool.has_initial_setup_state()
+            or self._stored.cpu_setup_owned_snaps
+        ):
+            return
+        cpu_pool.remove_monitor(self.unit.name, self.charm_dir)
+        try:
+            cpu_pool_monitor.disable_metrics()
+        except OSError as exc:
+            raise cpu_pool.CPUPoolError(f"Host CPU pool metrics: {exc}") from exc
+        self._stored.cpu_monitor_attempted = False
+        self._stored.cpu_setup_mode = "disabled"
+        if self._cos_related():
+            self._cos_agent_refresh()
+
     def _ensure_host_cpu_setup(
         self,
         channels: dict[str, str],
@@ -1141,6 +1218,7 @@ class MicroCloudCharm(ops.CharmBase):
             if identity is not None:
                 existing_components.add(component)
                 snap.check_component_uninitialized(component)
+        cpu_pool.record_initial_setup_intent()
         for name, channel in channels.items():
             is_component = name in ("microceph", "microovn") and name in components
             if is_component and name not in existing_components:
@@ -1165,11 +1243,14 @@ class MicroCloudCharm(ops.CharmBase):
                 "Host CPU topology or constraints changed during snap install"
             )
         cpu_pool.apply_initial_setup(plan)
+        verified_at = datetime.now(timezone.utc)
         cpu_pool.clear_component_installs()
         self._stored.cpu_setup_owned_snaps = {}
         self._stored.cpu_setup_complete = True
         cpu_pool_monitor.verify_status(
-            cpu_pool_monitor.DEFAULT_PLAN_PATH, cpu_pool_monitor.DEFAULT_STATUS_PATH
+            cpu_pool_monitor.DEFAULT_PLAN_PATH,
+            cpu_pool_monitor.DEFAULT_STATUS_PATH,
+            verified_at,
         )
 
     def _reconcile_deploy(self, initialized: bool, pending: list[PeerSystem]) -> str | None:
@@ -1202,7 +1283,7 @@ class MicroCloudCharm(ops.CharmBase):
                 osds, problem = self._storage_ceph_paths()
                 if problem:
                     return problem
-                self._ensure_host_cpu_setup(
+                self._prepare_host_cpu_setup(
                     channels,
                     {"ovn_uplink_interface": interface, "storage_ceph_paths": osds},
                     snap.ensure_snaps,

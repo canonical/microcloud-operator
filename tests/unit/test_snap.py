@@ -139,6 +139,20 @@ def test_component_identity_requires_a_definitive_snapd_response(monkeypatch):
         snap.component_install_identity("microceph")
 
 
+def test_checked_snap_installation_requires_a_definitive_snapd_response(monkeypatch):
+    monkeypatch.setattr(
+        snap, "_get_json", lambda *args: {"status-code": 404, "result": {"kind": "snap-not-found"}}
+    )
+    assert not snap.is_installed_checked("microcloud")
+    monkeypatch.setattr(
+        snap, "_get_json", lambda *args: {"status-code": 200, "result": {"name": "microcloud"}}
+    )
+    assert snap.is_installed_checked("microcloud")
+    monkeypatch.setattr(snap, "_get_json", lambda *args: {"status-code": 500, "result": {}})
+    with pytest.raises(snap.SnapError, match="Cannot establish"):
+        snap.is_installed_checked("microcloud")
+
+
 def test_quota_groups_reads_group_names_from_snapd():
     response = {
         "result": [{"group-name": "cephcpu"}, {"group-name": "lxdcpu"}],

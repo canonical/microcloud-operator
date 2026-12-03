@@ -1835,6 +1835,25 @@ def _component_installs_path() -> Path:
     return _PLAN_PATH.with_name(_PLAN_PATH.name + ".components")
 
 
+def has_initial_setup_state() -> bool:
+    """Detect persisted CPU setup state before an unmanaged installation."""
+    for path in (
+        _PLAN_PATH,
+        _journal_path(),
+        _recovery_path(),
+        _component_installs_path(),
+        _maintenance_path(),
+    ):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise CPUPoolError(f"Cannot inspect CPU pool state {path}: {exc}") from exc
+        return True
+    return False
+
+
 def _sync_state_directory() -> None:
     try:
         fd = os.open(_PLAN_PATH.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -1867,6 +1886,20 @@ def pending_component_installs() -> frozenset[str]:
     ):
         raise CPUPoolError("Invalid CPU pool component state")
     return frozenset(data["components"])
+
+
+def record_initial_setup_intent() -> None:
+    """Persist setup intent before the first snap installation."""
+    path = _component_installs_path()
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        write_json_atomic(path, {"schema_version": 1, "components": []}, overwrite=False)
+        _sync_state_directory()
+    except OSError as exc:
+        raise CPUPoolError(f"Cannot inspect CPU pool component state: {exc}") from exc
+    else:
+        pending_component_installs()
 
 
 def record_component_install(name: str) -> None:
