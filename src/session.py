@@ -61,6 +61,7 @@ from cluster_relation import (
 )
 from network import UnitNetwork
 from preseed import PreseedInputs, SystemEntry, render
+from problems import Transient
 
 logger = logging.getLogger(__name__)
 
@@ -331,7 +332,7 @@ class JoinSessions:
             try:
                 pending = self.pending(initialized)
             except microcloud.MicroCloudError as exc:
-                return f"Cannot read MicroCloud members: {exc}"
+                return Transient(f"Cannot read MicroCloud members: {exc}")
 
         # Units already in the cluster have nothing left to get ready for,
         # and in a cluster formed outside Juju they never report ready.
@@ -510,7 +511,7 @@ class JoinSessions:
         try:
             members = self.member_names()
         except microcloud.MicroCloudError as exc:
-            return False, f"Cannot read MicroCloud members: {exc}"
+            return False, Transient(f"Cannot read MicroCloud members: {exc}")
 
         for relation in relations:
             candidates, failures = self.member_candidates(relation, members)

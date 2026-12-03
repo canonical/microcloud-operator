@@ -9,6 +9,7 @@ import pytest
 
 import lxd_cluster
 from failure_domains import FailureDomains
+from problems import Transient
 
 
 def _member(name, domain="zone-1", roles=(), status="Online"):
@@ -96,9 +97,24 @@ class TestReconcile:
 
         assert problem == "Cannot set the failure domain of node1 to 'zone-1': denied"
 
-    def test_raises_when_the_cluster_cannot_be_read(self):
+    @pytest.mark.parametrize("failing", ["members", "set"])
+    def test_a_failed_read_is_transient(self, failing):
         """A join elsewhere in the cluster: the charm waits rather than blocks."""
-        error = lxd_cluster.LXDClusterError("Failed getting the address of the cluster leader")
+        error = lxd_cluster.LXDClusterUnavailableError(
+            "Failed getting the address of the cluster leader"
+        )
+        if failing == "members":
+            problem, _ = self._set([], members_effect=error)
+        else:
+            problem, _ = self._set([_member("node1", "default")], set_side_effect=error)
 
-        with pytest.raises(lxd_cluster.LXDClusterError):
-            self._set([], members_effect=error)
+        assert isinstance(problem, Transient)
+        assert problem.startswith("Cannot set the failure domain of node1 to 'zone-1': ")
+
+    def test_lxd_refusing_the_write_is_not_transient(self):
+        problem, _ = self._set(
+            [_member("node1", "default")],
+            set_side_effect=lxd_cluster.LXDClusterError("denied"),
+        )
+
+        assert not isinstance(problem, Transient)
