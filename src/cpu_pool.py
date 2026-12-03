@@ -181,29 +181,55 @@ def _run(command: list[str], *, timeout: int = 30) -> str:
         ) from exc
 
 
-def ensure_monitor(unit_name: str, charm_dir: Path) -> None:
-    """Install and start the per-unit systemd monitor before planning."""
+def _monitor_service(unit_name: str) -> str:
     if not re.fullmatch(r"[a-z][a-z0-9-]*/[0-9]+", unit_name):
         raise CPUPoolError(f"Invalid Juju unit name for CPU monitor: {unit_name!r}")
+    return f"microcloud-cpu-pool-monitor@{unit_name.replace('/', '-')}.service"
+
+
+def _monitor_template_owned(charm_dir: Path) -> bool:
     source = charm_dir / "src" / "cpu_pool_monitor.service"
     destination = _SYSTEMD_UNIT_DIR / _MONITOR_UNIT
     try:
-        contents = source.read_text()
         if destination.is_symlink():
             raise CPUPoolError(f"Unowned CPU monitor service: {destination}")
-        if destination.exists():
-            if destination.read_text() != contents:
-                raise CPUPoolError(f"Unowned CPU monitor service: {destination}")
-        else:
-            destination.write_text(contents)
-            _run(["systemctl", "daemon-reload"])
+        if not destination.exists():
+            return False
+        if destination.read_text() != source.read_text():
+            raise CPUPoolError(f"Unowned CPU monitor service: {destination}")
+        return True
     except OSError as exc:
-        raise CPUPoolError(f"Cannot install CPU monitor service: {exc}") from exc
-    instance = unit_name.replace("/", "-")
-    service = f"microcloud-cpu-pool-monitor@{instance}.service"
+        raise CPUPoolError(f"Cannot inspect CPU monitor service: {exc}") from exc
+
+
+def ensure_monitor(unit_name: str, charm_dir: Path) -> None:
+    """Install and start the per-unit systemd monitor before planning."""
+    service = _monitor_service(unit_name)
+    if not _monitor_template_owned(charm_dir):
+        source = charm_dir / "src" / "cpu_pool_monitor.service"
+        destination = _SYSTEMD_UNIT_DIR / _MONITOR_UNIT
+        try:
+            destination.write_text(source.read_text())
+            _run(["systemctl", "daemon-reload"])
+        except OSError as exc:
+            raise CPUPoolError(f"Cannot install CPU monitor service: {exc}") from exc
     _run(["systemctl", "enable", "--now", service])
     if _run(["systemctl", "is-active", service]) != "active":
         raise CPUPoolError(f"CPU monitor service is not active: {service}")
+
+
+def restart_monitor(unit_name: str, charm_dir: Path) -> None:
+    """Restart an already running monitor after a charm upgrade."""
+    service = _monitor_service(unit_name)
+    if _monitor_template_owned(charm_dir):
+        _run(["systemctl", "try-restart", service])
+
+
+def remove_monitor(unit_name: str, charm_dir: Path) -> None:
+    """Stop and disable this unit's monitor, leaving the shared template intact."""
+    service = _monitor_service(unit_name)
+    if _monitor_template_owned(charm_dir):
+        _run(["systemctl", "disable", "--now", service])
 
 
 def apply(

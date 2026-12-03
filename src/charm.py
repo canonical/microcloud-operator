@@ -146,6 +146,7 @@ class MicroCloudCharm(ops.CharmBase):
             lxd_join_since=0.0,
             cpu_setup_owned_snaps={},
             cpu_setup_complete=False,
+            cpu_monitor_attempted=False,
             cpu_proposed_plan="",
             cpu_clustered=False,
         )
@@ -171,10 +172,11 @@ class MicroCloudCharm(ops.CharmBase):
         # so the generic status at the end of reconciliation does not
         # overwrite it.
         self._status_held = False
+        self._broken_cos_relation_id: int | None = None
 
         self._cos_agent = COSAgentProvider(
             self,
-            scrape_configs=self._observability.scrape_configs,
+            scrape_configs=self._scrape_configs,
             dashboard_dirs=DASHBOARD_DIRS,
             metrics_rules_dir=ALERT_RULES_DIR,
             log_slots=self._observability.log_slots(),
@@ -187,7 +189,7 @@ class MicroCloudCharm(ops.CharmBase):
         self._loki_consumer = LokiPushApiConsumer(self, relation_name="logging")
 
         self.framework.observe(self.on.install, self._on_install)
-        self.framework.observe(self.on.upgrade_charm, self._on_install)
+        self.framework.observe(self.on.upgrade_charm, self._on_upgrade_charm)
         self.framework.observe(self.on.config_changed, self._on_config_changed)
         self.framework.observe(self.on.update_status, self._on_update_status)
         self.framework.observe(self.on.join_session_ended, self._on_join_session_ended)
@@ -246,7 +248,10 @@ class MicroCloudCharm(ops.CharmBase):
     # ------------------------------------------------------------------
 
     def _cos_related(self) -> bool:
-        return bool(self.model.relations.get("cos-agent"))
+        return any(
+            relation.id != self._broken_cos_relation_id
+            for relation in self.model.relations.get("cos-agent", [])
+        )
 
     def _orchestrator_option(self) -> bool:
         """Return the "orchestrator" option as set, which may not be in effect."""
@@ -269,7 +274,11 @@ class MicroCloudCharm(ops.CharmBase):
     # Core hook handlers
     # ------------------------------------------------------------------
 
-    def _on_install(self, event: ops.InstallEvent | ops.UpgradeCharmEvent) -> None:
+    def _on_install(self, event: ops.InstallEvent) -> None:
+        self._reconcile()
+
+    def _on_upgrade_charm(self, event: ops.UpgradeCharmEvent) -> None:
+        cpu_pool.restart_monitor(self.unit.name, self.charm_dir)
         self._reconcile()
 
     def _on_config_changed(self, event: ops.ConfigChangedEvent) -> None:
@@ -292,6 +301,7 @@ class MicroCloudCharm(ops.CharmBase):
         # Never destroy the MicroCloud cluster itself; only clean up
         # observability artifacts this charm created.
         self._observability.teardown(full_cleanup=True)
+        cpu_pool.remove_monitor(self.unit.name, self.charm_dir)
 
     # ------------------------------------------------------------------
     # cos-agent handlers
@@ -301,7 +311,9 @@ class MicroCloudCharm(ops.CharmBase):
         self._reconcile()
 
     def _on_cos_agent_relation_broken(self, event: ops.RelationBrokenEvent) -> None:
-        self._observability.teardown(full_cleanup=True)
+        self._broken_cos_relation_id = event.relation.id
+        if not self._cos_related():
+            self._observability.teardown(full_cleanup=True)
         self._reconcile()
 
     # ------------------------------------------------------------------
@@ -331,6 +343,14 @@ class MicroCloudCharm(ops.CharmBase):
 
     def _reconcile(self) -> None:
         """Drive deployment or observe-only mode, then set status."""
+        if self._cos_related() and self._cpu_monitor_expected():
+            try:
+                cpu_pool_monitor.enable_metrics()
+            except OSError as exc:
+                self._coordinator.withdraw_ready()
+                self._relations.publish_member({}, ready=False)
+                self.unit.status = ops.BlockedStatus(f"Host CPU pool metrics: {exc}")
+                return
         initialized = microcloud.is_initialized()
         if not initialized:
             self._coordinator.withdraw_ready()
@@ -434,6 +454,7 @@ class MicroCloudCharm(ops.CharmBase):
                         if not cpu_pool.verify_recorded_setup(components, osds, nics):
                             raise cpu_pool.CPUPoolError("The verified CPU pool plan is missing")
                         cpu_pool.clear_component_installs()
+                        self._expect_cpu_monitor()
                         self._stored.cpu_setup_complete = True
                         self._stored.cpu_clustered = True
                         cpu_pool.ensure_monitor(self.unit.name, self.charm_dir)
@@ -1070,6 +1091,7 @@ class MicroCloudCharm(ops.CharmBase):
         install: Callable[[dict[str, str]], None],
     ) -> None:
         """Plan and verify this unit's initial CPU boundaries before it can join."""
+        self._expect_cpu_monitor()
         cpu_pool.ensure_monitor(self.unit.name, self.charm_dir)
         cpu_pool.recover_initial_setup()
         components, osds, nics = self._host_cpu_inputs(channels, system)
@@ -1392,6 +1414,25 @@ class MicroCloudCharm(ops.CharmBase):
     # Observability
     # ------------------------------------------------------------------
 
+    def _cpu_monitor_expected(self) -> bool:
+        return (
+            self._stored.cpu_monitor_attempted is True or self._stored.cpu_setup_complete is True
+        )
+
+    def _expect_cpu_monitor(self) -> None:
+        first_attempt = not self._cpu_monitor_expected()
+        self._stored.cpu_monitor_attempted = True
+        if self._cos_related():
+            try:
+                cpu_pool_monitor.enable_metrics()
+            except OSError as exc:
+                raise cpu_pool.CPUPoolError(f"Host CPU pool metrics: {exc}") from exc
+            if first_attempt:
+                self._cos_agent_refresh()
+
+    def _scrape_configs(self) -> list[dict]:
+        return self._observability.scrape_configs(host_cpu=self._cpu_monitor_expected())
+
     def _cos_agent_refresh(self) -> None:
         self._cos_agent._on_refresh(None)
 
@@ -1527,7 +1568,7 @@ class MicroCloudCharm(ops.CharmBase):
         )
 
     def _on_dump_metrics_config(self, event: ops.ActionEvent) -> None:
-        configs = self._observability.scrape_configs()
+        configs = self._scrape_configs()
         event.set_results({"scrape-configs": json.dumps(configs, indent=2)})
 
     def _on_add_control_plane(self, event: ops.ActionEvent) -> None:

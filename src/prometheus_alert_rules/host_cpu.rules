@@ -1,0 +1,26 @@
+groups:
+  - name: "microcloud-host-cpu"
+    rules:
+      - alert: "MicroCloudHostCPUPlanInvalid"
+        expr: "microcloud_host_cpu_plan_valid == 0"
+        for: "1m"
+        labels:
+          severity: "critical"
+        annotations:
+          summary: "Host CPU plan is not verified on {{ $labels.microcloud_member }}"
+          description: >-
+            The host CPU plan or its enforcement has not passed verification on
+            {{ $labels.microcloud_member }}. Check the MicroCloud unit logs for the
+            detailed reason before relying on the host CPU boundaries.
+
+      - alert: "MicroCloudHostCPUMonitorDown"
+        expr: 'up{job=~".*_microcloud-host-cpu-pool_.*"} == 0'
+        for: "5m"
+        labels:
+          severity: "warning"
+        annotations:
+          summary: "Host CPU monitor is unavailable on {{ $labels.microcloud_member }}"
+          description: >-
+            Prometheus has been unable to scrape the host CPU monitor on
+            {{ $labels.microcloud_member }} for 5 minutes. The host CPU plan
+            health cannot be verified.

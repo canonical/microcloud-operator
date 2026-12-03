@@ -293,6 +293,18 @@ class TestScrapeConfigs:
         job_names = [c["job_name"] for c in configs]
         assert job_names == ["microcloud-lxd"]
 
+    def test_cpu_job_only_when_monitor_expected(self):
+        observability = self._observability(_CONFIG)
+        with (
+            patch("observability.snap.is_installed", return_value=False),
+            patch("observability.subprocess.run", return_value=MagicMock(returncode=1, stdout="")),
+        ):
+            configs = observability.scrape_configs(host_cpu=True)
+
+        cpu = next(c for c in configs if c["job_name"] == "microcloud-host-cpu-pool")
+        assert cpu["static_configs"][0]["targets"] == ["127.0.0.1:9494"]
+        assert cpu["static_configs"][0]["labels"]["microcloud_service"] == "host-cpu-pool"
+
     def test_cluster_label_falls_back_to_app_name(self):
         assert self._observability(_CONFIG)._cluster_label() == "microcloud"
 
@@ -327,6 +339,7 @@ def _all_rules() -> list[dict]:
 class TestAlertRules:
     def test_rule_files(self):
         assert sorted(p.name for p in _RULES_DIR.iterdir()) == [
+            "host_cpu.rules",
             "lxd.rules",
             "microceph.rules",
             "microovn.rules",
@@ -372,7 +385,10 @@ class TestAlertRules:
             patch("observability.subprocess.run", return_value=MagicMock(returncode=1, stdout="")),
             patch.object(CephMgrPrometheus, "is_mgr_active", return_value=True),
         ):
-            jobs = [c["job_name"] for c in Observability(_CONFIG, "microcloud").scrape_configs()]
+            jobs = [
+                c["job_name"]
+                for c in Observability(_CONFIG, "microcloud").scrape_configs(host_cpu=True)
+            ]
         renamed = [f"microcloud_{job}_0123abcd" for job in jobs]
 
         patterns = [p for rule in _all_rules() for p in _JOB_MATCHER.findall(rule["expr"])]

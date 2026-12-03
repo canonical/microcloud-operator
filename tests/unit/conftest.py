@@ -7,6 +7,12 @@ import pytest
 
 import bgp
 import cluster_relation
+import cpu_pool_monitor
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cpu_metrics_flag(tmp_path, monkeypatch):
+    monkeypatch.setattr(cpu_pool_monitor, "METRICS_ENABLED_PATH", tmp_path / "metrics-enabled")
 
 
 @pytest.fixture(autouse=True)

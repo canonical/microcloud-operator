@@ -17,6 +17,76 @@ import cpu_pool_monitor
 import snap
 
 
+def test_ensure_monitor_installs_and_starts_template(tmp_path, monkeypatch):
+    charm_dir = tmp_path / "charm"
+    (charm_dir / "src").mkdir(parents=True)
+    (charm_dir / "src" / "cpu_pool_monitor.service").write_text("owned template")
+    systemd = tmp_path / "systemd"
+    systemd.mkdir()
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", systemd)
+    commands = []
+
+    def run(command):
+        commands.append(command)
+        return "active" if command[1] == "is-active" else ""
+
+    monkeypatch.setattr(cpu_pool, "_run", run)
+    cpu_pool.ensure_monitor("microcloud/2", charm_dir)
+    assert (systemd / cpu_pool._MONITOR_UNIT).read_text() == "owned template"
+    assert commands == [
+        ["systemctl", "daemon-reload"],
+        ["systemctl", "enable", "--now", "microcloud-cpu-pool-monitor@microcloud-2.service"],
+        ["systemctl", "is-active", "microcloud-cpu-pool-monitor@microcloud-2.service"],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("operation", "command"),
+    [
+        (cpu_pool.restart_monitor, ["systemctl", "try-restart"]),
+        (cpu_pool.remove_monitor, ["systemctl", "disable", "--now"]),
+    ],
+)
+def test_monitor_lifecycle_only_affects_this_unit(tmp_path, monkeypatch, operation, command):
+    charm_dir = tmp_path / "charm"
+    (charm_dir / "src").mkdir(parents=True)
+    source = charm_dir / "src" / "cpu_pool_monitor.service"
+    source.write_text("owned template")
+    systemd = tmp_path / "systemd"
+    systemd.mkdir()
+    template = systemd / cpu_pool._MONITOR_UNIT
+    template.write_text(source.read_text())
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", systemd)
+    commands = []
+    monkeypatch.setattr(cpu_pool, "_run", lambda cmd: commands.append(cmd))
+
+    operation("microcloud/2", charm_dir)
+
+    assert commands == [command + ["microcloud-cpu-pool-monitor@microcloud-2.service"]]
+    assert template.exists()
+
+
+@pytest.mark.parametrize("operation", [cpu_pool.restart_monitor, cpu_pool.remove_monitor])
+def test_monitor_lifecycle_refuses_unowned_template(tmp_path, monkeypatch, operation):
+    charm_dir = tmp_path / "charm"
+    (charm_dir / "src").mkdir(parents=True)
+    (charm_dir / "src" / "cpu_pool_monitor.service").write_text("owned")
+    (tmp_path / cpu_pool._MONITOR_UNIT).write_text("different")
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path)
+    with patch.object(cpu_pool, "_run") as run:
+        with pytest.raises(cpu_pool.CPUPoolError, match="Unowned CPU monitor service"):
+            operation("microcloud/0", charm_dir)
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", [cpu_pool.restart_monitor, cpu_pool.remove_monitor])
+def test_monitor_lifecycle_ignores_absent_template(tmp_path, monkeypatch, operation):
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path)
+    with patch.object(cpu_pool, "_run") as run:
+        operation("microcloud/0", tmp_path)
+    run.assert_not_called()
+
+
 def _irq_plan():
     plan = _plan()
     constraints = replace(
