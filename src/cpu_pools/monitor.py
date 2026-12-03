@@ -7,6 +7,7 @@ import argparse
 import json
 import logging
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,11 +15,13 @@ from threading import Thread
 
 from . import enforcement as cpu_pool
 from . import irq, state
+from . import planner as cpu_planner
 
 DEFAULT_PLAN_PATH = Path("/var/lib/microcloud/cpu-pool-plan.json")
 DEFAULT_STATUS_PATH = Path("/run/microcloud/cpu-pool-status.json")
 METRICS_ENABLED_PATH = Path("/run/microcloud/cpu-pool-metrics-enabled")
 CHECK_INTERVAL_SECONDS = 10
+TOPOLOGY_CHECK_INTERVAL_SECONDS = 2 * CHECK_INTERVAL_SECONDS
 METRICS_HOST = "127.0.0.1"
 METRICS_PORT = 9494
 METRICS_STALE_AFTER_SECONDS = 3 * CHECK_INTERVAL_SECONDS
@@ -27,38 +30,102 @@ METRIC_NAME = "microcloud_host_cpu_plan_valid"
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class MonitorStatus:
+    """A fresh monitor result for the recorded plan's profile."""
+
+    state: str
+    checked_at: str
+    errors: tuple[str, ...]
+    warnings: tuple[str, ...]
+
+
+@dataclass
+class _TopologyCheck:
+    plan_data: str | None = None
+    started: float = 0
+    checked_at: str = ""
+
+
 def _checked_at() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def check_once(plan_path: Path) -> dict[str, object]:
-    """Verify all current boundaries and return one local status record."""
+def _read_monitor_data(plan_path: Path) -> dict[str, object]:
+    try:
+        data = json.loads(plan_path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise cpu_pool.CPUPoolError(f"Cannot read monitored CPU plan {plan_path}: {exc}") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise cpu_pool.CPUPoolError(f"Invalid monitored CPU plan {plan_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise cpu_pool.CPUPoolError(f"Invalid monitored CPU plan {plan_path}")
+    return data
+
+
+def check_once(plan_path: Path, topology_check: _TopologyCheck | None = None) -> dict[str, object]:
+    """Verify boundaries and record when the check started."""
+    checked_at = _checked_at()
+    started = time.monotonic()
     plan = None
     details = []
     warnings = []
     try:
-        plan = state.read_monitor_plan(plan_path)
+        data = _read_monitor_data(plan_path)
+        plan = state.monitor_plan_from_data(data)
     except cpu_pool.CPUPoolError as exc:
+        if topology_check is not None:
+            topology_check.plan_data = None
         errors = [str(exc)]
     else:
+        setup_state = data.get("setup_state")
         errors = []
-        try:
-            cpu_pool.verify(plan)
-        except cpu_pool.CPUPoolError as exc:
-            errors.append(str(exc))
-            if exc.status:
-                details.append(exc.status)
-        try:
-            irq_check = irq.check_irq_policy(plan)
-        except cpu_pool.CPUPoolError as exc:
-            errors.append(str(exc))
+        if setup_state not in (None, "verified"):
+            if topology_check is not None:
+                topology_check.plan_data = None
+            errors.append("CPU pool maintenance is awaiting post-restart verification")
         else:
-            errors.extend(f"IRQ policy limitation: {item}" for item in irq_check.errors)
-            warnings.extend(f"IRQ policy limitation: {item}" for item in irq_check.warnings)
+            try:
+                cpu_pool.verify(plan)
+            except cpu_pool.CPUPoolError as exc:
+                errors.append(str(exc))
+                if exc.status:
+                    details.append(exc.status)
+            if setup_state == "verified" or "topology_snapshot" in data:
+                plan_data = json.dumps(data, sort_keys=True)
+                cached = (
+                    topology_check is not None
+                    and topology_check.plan_data == plan_data
+                    and 0 <= started - topology_check.started < TOPOLOGY_CHECK_INTERVAL_SECONDS
+                )
+                if cached:
+                    # The status must not claim a newer topology check than actually occurred.
+                    checked_at = topology_check.checked_at
+                else:
+                    if topology_check is not None:
+                        topology_check.plan_data = None
+                    try:
+                        cpu_pool.verify_recorded_topology(plan, data)
+                    except (cpu_pool.CPUPoolError, cpu_planner.CPUPlannerError, OSError) as exc:
+                        errors.append(str(exc))
+                    else:
+                        if topology_check is not None:
+                            topology_check.plan_data = plan_data
+                            topology_check.started = started
+                            topology_check.checked_at = checked_at
+            elif topology_check is not None:
+                topology_check.plan_data = None
+            try:
+                irq_check = irq.check_irq_policy(plan)
+            except cpu_pool.CPUPoolError as exc:
+                errors.append(str(exc))
+            else:
+                errors.extend(f"IRQ policy limitation: {item}" for item in irq_check.errors)
+                warnings.extend(f"IRQ policy limitation: {item}" for item in irq_check.warnings)
 
     record: dict[str, object] = {
         "state": "error" if errors else "ok",
-        "checked_at": _checked_at(),
+        "checked_at": checked_at,
     }
     if plan is not None:
         record["profile_name"] = plan.profile_name
@@ -71,6 +138,78 @@ def check_once(plan_path: Path) -> dict[str, object]:
         if details:
             record.update(details[0])
     return record
+
+
+def read_status(plan_path: Path, status_path: Path, now: datetime | None = None) -> MonitorStatus:
+    """Read a recent monitor result matching the recorded plan's profile."""
+    plan = state.read_monitor_plan(plan_path)
+    try:
+        status = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise cpu_pool.CPUPoolError(f"Cannot read CPU pool monitor status: {exc}") from exc
+
+    if not isinstance(status, dict) or status.get("state") not in ("ok", "error"):
+        raise cpu_pool.CPUPoolError("Invalid CPU pool monitor status")
+    if (
+        status.get("profile_name") != plan.profile_name
+        or status.get("profile_version") != plan.profile_version
+    ):
+        raise cpu_pool.CPUPoolError("CPU pool monitor has not checked the recorded profile")
+    for field in ("errors", "warnings"):
+        items = status.get(field, [])
+        if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+            raise cpu_pool.CPUPoolError(f"Invalid {field} in CPU pool monitor status")
+    if status["state"] == "error" and not status.get("errors"):
+        raise cpu_pool.CPUPoolError("CPU pool monitor reported an error without details")
+    if status["state"] == "ok" and status.get("errors"):
+        raise cpu_pool.CPUPoolError("CPU pool monitor reported inconsistent status")
+
+    checked_at = status.get("checked_at")
+    if not isinstance(checked_at, str):
+        raise cpu_pool.CPUPoolError("Invalid CPU pool monitor timestamp")
+    try:
+        checked = datetime.fromisoformat(checked_at.replace("Z", "+00:00"))
+        if checked.tzinfo is None:
+            raise ValueError("timezone is missing")
+        age = (
+            (now or datetime.now(timezone.utc)) - checked.astimezone(timezone.utc)
+        ).total_seconds()
+    except (ValueError, OverflowError) as exc:
+        raise cpu_pool.CPUPoolError("Invalid CPU pool monitor timestamp") from exc
+    if age < 0 or age > METRICS_STALE_AFTER_SECONDS:
+        raise cpu_pool.CPUPoolError("CPU pool monitor status is stale")
+    return MonitorStatus(
+        status["state"],
+        checked_at,
+        tuple(status.get("errors", [])),
+        tuple(status.get("warnings", [])),
+    )
+
+
+def verify_status(plan_path: Path, status_path: Path, not_before: datetime | None = None) -> None:
+    """Require a successful check, optionally started after ``not_before``."""
+    if not_before is None:
+        status = read_status(plan_path, status_path)
+    else:
+        deadline = time.monotonic() + 3 * CHECK_INTERVAL_SECONDS
+        while True:
+            try:
+                status = read_status(plan_path, status_path)
+            except cpu_pool.CPUPoolError as exc:
+                reason = str(exc)
+            else:
+                checked = datetime.fromisoformat(status.checked_at.replace("Z", "+00:00"))
+                if checked > not_before:
+                    break
+                reason = "monitor has not checked the plan since it was applied"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise cpu_pool.CPUPoolError(f"Timed out waiting for CPU pool monitor: {reason}")
+            time.sleep(min(1, remaining))
+    if status.state == "error":
+        raise cpu_pool.CPUPoolError("CPU pool monitor: " + "; ".join(status.errors))
+    for warning in status.warnings:
+        logger.warning("CPU pool monitor limitation: %s", warning)
 
 
 def plan_valid(status_path: Path, now: datetime | None = None) -> int:
@@ -180,11 +319,12 @@ def run_monitor(
 
     last_result = None
     metrics_server = None
+    topology_check = _TopologyCheck()
     try:
         while True:
             started = time.monotonic()
             metrics_server = _sync_metrics_server(metrics_server, status_path)
-            record = check_once(plan_path)
+            record = check_once(plan_path, topology_check)
             state.write_json_atomic(status_path, record)
             result = (
                 record["state"],

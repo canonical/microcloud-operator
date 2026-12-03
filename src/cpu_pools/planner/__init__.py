@@ -4,6 +4,7 @@
 """Read-only host topology collection and whole-core CPU pool planning."""
 
 from .allocation import _allocate_cpu_pools
+from .devices import physical_network_devices
 from .models import (
     CacheDomain,
     CPUConstraints,
@@ -31,6 +32,7 @@ __all__ = [
     "HostTopology",
     "PhysicalCore",
     "collect_host_topology",
+    "physical_network_devices",
     "plan_cpu_pools",
     "validated_cpu_plan",
 ]

@@ -70,9 +70,9 @@ class QuotaCreationError(SnapError):
         self.created = created
 
 
-def _cpu_set_quota_command(group: str, snap_name: str, cpu_set: str) -> list[str]:
-    if not re.fullmatch(r"[a-z][a-z0-9-]*", group) or not re.fullmatch(
-        r"[a-z][a-z0-9-]*", snap_name
+def _cpu_set_quota_command(group: str, cpu_set: str, snap_name: str | None = None) -> list[str]:
+    if not re.fullmatch(r"[a-z][a-z0-9-]*", group) or (
+        snap_name is not None and not re.fullmatch(r"[a-z][a-z0-9-]*", snap_name)
     ):
         raise SnapError("Invalid snap quota group or snap name")
 
@@ -88,17 +88,25 @@ def _cpu_set_quota_command(group: str, snap_name: str, cpu_set: str) -> list[str
     if not cpu_ids:
         raise SnapError("CPU set cannot be empty")
 
-    return ["snap", "set-quota", f"--cpu-set={cpu_set}", group, snap_name]
+    command = ["snap", "set-quota", f"--cpu-set={cpu_set}", group]
+    if snap_name is not None:
+        command.append(snap_name)
+    return command
 
 
 def set_cpu_set_quota(group: str, snap_name: str, cpu_set: str) -> None:
     """Add ``snap_name`` to a quota group with the requested CPU set."""
-    _run(_cpu_set_quota_command(group, snap_name, cpu_set))
+    _run(_cpu_set_quota_command(group, cpu_set, snap_name))
+
+
+def update_cpu_set_quota(group: str, cpu_set: str) -> None:
+    """Update an existing quota group's CPU set without re-adding its snaps."""
+    _run(_cpu_set_quota_command(group, cpu_set))
 
 
 def create_cpu_set_quota(group: str, snap_name: str, cpu_set: str) -> None:
     """Create a quota, preserving proof of a completed change if watching fails."""
-    command = _cpu_set_quota_command(group, snap_name, cpu_set)
+    command = _cpu_set_quota_command(group, cpu_set, snap_name)
     command.insert(2, "--no-wait")
     try:
         change_id = _run(command)

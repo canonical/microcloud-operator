@@ -266,6 +266,7 @@ def collect_host_topology(
     osd_devices: tuple[str, ...],
     ovn_devices: tuple[str, ...],
     reserved_cpus: frozenset[int],
+    network_devices: tuple[str, ...] = (),
     owned_cgroups: frozenset[Path] = frozenset(),
     previous: HostTopology | None = None,
     sysfs_root: Path = Path("/sys"),
@@ -279,6 +280,8 @@ def collect_host_topology(
     parent cgroup. ``previous`` is this host's snapshot from the same boot.
     Before applying a plan, recollect and compare device identities and locality;
     collection alone does not ensure the snapshot remains current.
+    ``ovn_devices`` are placement inputs; ``network_devices`` are the broader
+    IRQ inventory. OVN devices are always included in that inventory.
     """
     cpu_root = sysfs_root / "devices/system/cpu"
     node_root = sysfs_root / "devices/system/node"
@@ -300,12 +303,19 @@ def collect_host_topology(
         if previous.architecture != architecture or previous.cpu_models != models:
             raise CPUPlannerError("Host CPU identity differs from the previous topology")
     cores = _cores(cpu_root, constraints, previous)
-    if len(set(osd_devices)) != len(osd_devices) or len(set(ovn_devices)) != len(ovn_devices):
+    if (
+        len(set(osd_devices)) != len(osd_devices)
+        or len(set(ovn_devices)) != len(ovn_devices)
+        or len(set(network_devices)) != len(network_devices)
+    ):
         raise CPUPlannerError("Duplicate configured devices")
+    network_names = tuple(dict.fromkeys((*network_devices, *ovn_devices)))
     osd_snapshots = tuple(_osd_device_snapshot(name, sysfs_root) for name in osd_devices)
-    ovn_snapshots = tuple(_ovn_device_snapshot(name, sysfs_root) for name in ovn_devices)
+    network_snapshots = tuple(_ovn_device_snapshot(name, sysfs_root) for name in network_names)
     osds = tuple(device for device, _ in osd_snapshots)
-    ovn = tuple(device for device, _ in ovn_snapshots)
+    network = tuple(device for device, _ in network_snapshots)
+    network_by_name = {device.name: device for device in network}
+    ovn = tuple(network_by_name[name] for name in ovn_devices)
     block_ids = [(identity[0], identity[1]) for _, identity in osd_snapshots]
     if len(set(block_ids)) != len(block_ids):
         raise CPUPlannerError("Duplicate configured block devices")
@@ -315,7 +325,7 @@ def collect_host_topology(
             and set(core.cpu_ids) & constraints.online_cpus
         ):
             raise CPUPlannerError(f"Online core has an unknown NUMA node: {core.numa_node}")
-    for device in (*osds, *ovn):
+    for device in (*osds, *network):
         if device.numa_node not in constraints.online_nodes:
             raise CPUPlannerError(
                 f"Device {device.name} has an unknown NUMA node: {device.numa_node}"
@@ -327,12 +337,12 @@ def collect_host_topology(
         raise CPUPlannerError("Host CPU or memory constraints changed during topology collection")
     try:
         osd_after = tuple(_osd_device_snapshot(name, sysfs_root) for name in osd_devices)
-        ovn_after = tuple(_ovn_device_snapshot(name, sysfs_root) for name in ovn_devices)
+        network_after = tuple(_ovn_device_snapshot(name, sysfs_root) for name in network_names)
     except CPUPlannerError as exc:
         raise CPUPlannerError(
             "Configured device identity or locality changed during topology collection"
         ) from exc
-    if osd_after != osd_snapshots or ovn_after != ovn_snapshots:
+    if osd_after != osd_snapshots or network_after != network_snapshots:
         raise CPUPlannerError(
             "Configured device identity or locality changed during topology collection"
         )
@@ -350,4 +360,5 @@ def collect_host_topology(
         constraints=constraints,
         osd_devices=osds,
         ovn_devices=ovn,
+        network_devices=network,
     )

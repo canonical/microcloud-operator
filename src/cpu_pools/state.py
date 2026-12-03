@@ -21,6 +21,7 @@ class MonitorTopology:
 
     osd_devices: tuple[cpu_planner.Device, ...]
     ovn_devices: tuple[cpu_planner.Device, ...]
+    network_devices: tuple[cpu_planner.Device, ...]
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,10 @@ def monitor_plan_data(
         "ovn_devices": [
             {"name": device.name, "numa_node": device.numa_node}
             for device in plan.topology.ovn_devices
+        ],
+        "network_devices": [
+            {"name": device.name, "numa_node": device.numa_node}
+            for device in plan.topology.network_devices
         ],
     }
     if irq_state is not None:
@@ -199,6 +204,7 @@ def monitor_plan_from_data(data: object) -> MonitorPlan:
         MonitorTopology(
             _monitor_devices(data.get("osd_devices"), "storage devices"),
             _monitor_devices(data.get("ovn_devices"), "network devices"),
+            _monitor_devices(data.get("network_devices"), "network IRQ devices"),
         ),
         tuple(pools),
         _monitor_irq_masks(data["irq_masks"]) if "irq_masks" in data else None,

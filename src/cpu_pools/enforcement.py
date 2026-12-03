@@ -3,10 +3,14 @@
 
 """Apply and verify the host CPU pools planned for snap services."""
 
+import fcntl
+import http.client
 import json
 import logging
 import os
 import re
+import tempfile
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
@@ -21,12 +25,16 @@ from .common import CPUPoolError as CPUPoolError
 from .irq import apply_irq_policy
 from .state import (
     MonitorPlan,
+    _monitor_devices,
+    _monitor_id_list,
+    _monitor_integer,
+    _monitor_irq_masks,
     monitor_plan_data,
     monitor_plan_from_data,
     read_monitor_plan,
     write_json_atomic,
 )
-from .transactions import TransactionStore
+from .transactions import MAINTENANCE_PHASES, TransactionStore
 
 _CGROUP_ROOT = Path("/sys/fs/cgroup")
 _SYSTEMD_UNIT_DIR = Path("/etc/systemd/system")
@@ -34,6 +42,10 @@ _DROPIN_NAME = "50-microcloud-cpu-pool.conf"
 _DROPIN_MARKER = "# Managed by microcloud-operator host CPU pools."
 _MONITOR_UNIT = "microcloud-cpu-pool-monitor@.service"
 _PLAN_PATH = Path("/var/lib/microcloud/cpu-pool-plan.json")
+_PROC_ROOT = Path("/proc")
+_LXD_SOCKET = "snap.lxd.daemon.unix.socket"
+_LXD_DAEMON = "snap.lxd.daemon.service"
+_LXD_UNIX_SOCKET = "/var/snap/lxd/common/lxd/unix.socket"
 
 logger = logging.getLogger(__name__)
 
@@ -339,6 +351,7 @@ def _verify_lxd_scope(
             raise CPUPoolError(f"Cannot inspect LXD managed cgroup {path.parent}: {exc}") from exc
         if not descendant_cpus <= expected_cpus or not descendant_nodes <= expected_nodes:
             raise CPUPoolError(f"LXD managed cgroup {path.parent} exceeds its CPU pool boundary")
+    _verify_lxd_instances(scope_path)
 
 
 def verify(plan: cpu_planner.CPUPlan | MonitorPlan) -> None:
@@ -431,13 +444,31 @@ def _lxd_option() -> str:
     if not isinstance(config, dict):
         raise CPUPoolError("Cannot read LXD snap configuration")
     value = config.get("cpus", "")
+    if type(value) is int and value >= 0:
+        return str(value)
     if not isinstance(value, str):
         raise CPUPoolError("Invalid LXD snap cpus option")
     return value
 
 
+def _local_lxd_query(path: str) -> object:
+    """Query the local snap daemon, independent of the client's default remote."""
+    try:
+        response = snap._get_json(_LXD_UNIX_SOCKET, path)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise CPUPoolError(f"Cannot query local LXD {path}: {exc}") from exc
+    if (
+        not isinstance(response, dict)
+        or response.get("type") != "sync"
+        or response.get("status_code") != 200
+        or "metadata" not in response
+    ):
+        raise CPUPoolError(f"Invalid or unsuccessful response from local LXD {path}")
+    return response["metadata"]
+
+
 def _lxd_server() -> dict:
-    server = _read_json_command(["lxc", "query", "/1.0"])
+    server = _local_lxd_query("/1.0")
     if not isinstance(server, dict):
         raise CPUPoolError("Cannot read LXD server information")
     extensions = server.get("api_extensions")
@@ -509,16 +540,333 @@ def _check_lxd_safe_for_setup() -> None:
 
 
 def _check_lxd_no_workloads() -> None:
-    cluster = _read_json_command(["lxc", "query", "/1.0/cluster"])
+    cluster = _local_lxd_query("/1.0/cluster")
     if not isinstance(cluster, dict) or type(cluster.get("enabled")) is not bool:
         raise CPUPoolError("Cannot establish whether LXD is clustered")
     if cluster["enabled"]:
         raise CPUPoolError("Refusing to configure an existing LXD cluster during setup")
-    instances = _read_json_command(["lxc", "query", "/1.0/instances?all-projects=true"])
+    instances = _local_lxd_query("/1.0/instances?all-projects=true")
     if not isinstance(instances, list):
         raise CPUPoolError("Cannot establish whether LXD has instances")
     if instances:
         raise CPUPoolError("Refusing to restart LXD while instances exist")
+
+
+def _local_lxd_instances(environment: dict) -> list[dict]:
+    server_name = environment.get("server_name")
+    clustered = environment.get("server_clustered")
+    if not isinstance(server_name, str) or not server_name or type(clustered) is not bool:
+        raise CPUPoolError("Cannot establish the local LXD member")
+    instances = _local_lxd_query("/1.0/instances?recursion=2&all-projects=true")
+    if not isinstance(instances, list):
+        raise CPUPoolError("Cannot establish the all-project LXD instance inventory")
+    local = []
+    for instance in instances:
+        if not isinstance(instance, dict):
+            raise CPUPoolError("Invalid instance in the LXD inventory")
+        location = instance.get("location")
+        project = instance.get("project")
+        name = instance.get("name")
+        if (
+            not isinstance(location, str)
+            or not location
+            or not isinstance(project, str)
+            or not project
+            or not isinstance(name, str)
+            or not name
+        ):
+            raise CPUPoolError("Incomplete instance data in the LXD inventory")
+        if clustered and location == "none":
+            raise CPUPoolError(f"Cannot establish the location of LXD instance {project}/{name}")
+        if clustered and location != server_name:
+            continue
+        if not clustered and location not in ("none", server_name):
+            raise CPUPoolError(
+                f"Unexpected location for LXD instance {project}/{name}: {location}"
+            )
+        local.append(instance)
+    return local
+
+
+def _namespace_key(path: Path) -> tuple[int, int]:
+    namespace = path.stat()
+    return namespace.st_dev, namespace.st_ino
+
+
+def _container_processes(containers: dict[tuple[int, int], str]) -> dict[str, set[int]]:
+    """Find processes in each container PID namespace, including nested namespaces."""
+    host_namespace = _namespace_key(_PROC_ROOT / "1/ns/pid")
+    if host_namespace in containers:
+        raise CPUPoolError("Cannot distinguish an LXD container from the host PID namespace")
+    owners: dict[tuple[int, int], str | None] = {host_namespace: None, **containers}
+    processes = {name: set() for name in containers.values()}
+    for process in _PROC_ROOT.iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            namespace_path = process / "ns/pid"
+            key = _namespace_key(namespace_path)
+            if key not in owners:
+                fd = os.open(namespace_path, os.O_RDONLY | os.O_CLOEXEC)
+                try:
+                    opened = os.fstat(fd)
+                    if (opened.st_dev, opened.st_ino) != key:
+                        raise CPUPoolError(f"PID namespace changed for process {process.name}")
+                    visited = []
+                    while key not in owners:
+                        visited.append(key)
+                        parent = fcntl.ioctl(fd, 0xB702)
+                        os.close(fd)
+                        fd = parent
+                        namespace = os.fstat(fd)
+                        key = namespace.st_dev, namespace.st_ino
+                    for child in visited:
+                        owners[child] = owners[key]
+                finally:
+                    os.close(fd)
+            owner = owners[key]
+            if owner is not None:
+                processes[owner].add(int(process.name))
+        except FileNotFoundError:
+            try:
+                status = (process / "stat").read_text()
+            except FileNotFoundError:
+                continue
+            end = status.rfind(")")
+            if end < 0 or status[end + 2 : end + 3] not in ("Z", "X"):
+                raise
+    return processes
+
+
+class _LXDProcessChanged(CPUPoolError):
+    """A process disappeared while its LXD workload was being inspected."""
+
+
+def _verify_lxd_process(pid: int, name: str, scope_path: PurePosixPath) -> None:
+    process = _PROC_ROOT / str(pid)
+    try:
+        threads = tuple((process / "task").iterdir())
+        if not threads:
+            raise _LXDProcessChanged(f"Cannot establish threads of LXD instance {name} PID {pid}")
+        for thread in threads:
+            entries = thread.joinpath("cgroup").read_text().splitlines()
+            paths = [line[3:] for line in entries if line.startswith("0::")]
+            if len(paths) != 1:
+                raise CPUPoolError(f"Cannot establish cgroup of LXD instance {name} PID {pid}")
+            path = PurePosixPath(paths[0])
+            if not path.is_absolute() or ".." in path.parts:
+                raise CPUPoolError(f"Invalid cgroup of LXD instance {name}: {paths[0]!r}")
+            if path != scope_path and scope_path not in path.parents:
+                raise CPUPoolError(f"LXD instance {name} PID {pid} is outside its CPU pool scope")
+    except FileNotFoundError as exc:
+        raise _LXDProcessChanged(
+            f"LXD instance {name} PID {pid} changed during inspection"
+        ) from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CPUPoolError(
+            f"Cannot inspect process of LXD instance {name} PID {pid}: {exc}"
+        ) from exc
+
+
+def _verify_lxd_instances_once(scope_path: PurePosixPath) -> None:
+    """Verify local LXD runtime and container processes are in the pool scope."""
+    running = []
+    containers = {}
+    for instance in _local_lxd_instances(_lxd_server()["environment"]):
+        project, name = instance["project"], instance["name"]
+        status = instance.get("status_code")
+        state = instance.get("state")
+        if type(status) is not int or not isinstance(state, dict):
+            raise CPUPoolError(f"Cannot establish state of LXD instance {project}/{name}")
+        pid = state.get("pid")
+        if status == 102 and state.get("status_code") == 102 and type(pid) is int and pid == 0:
+            continue
+        if (
+            status not in (103, 110)
+            or state.get("status_code") != status
+            or type(pid) is not int
+            or pid <= 0
+        ):
+            raise CPUPoolError(f"Cannot establish running state of LXD instance {project}/{name}")
+        instance_name = f"{project}/{name}"
+        instance_type = instance.get("type")
+        if instance_type not in ("container", "virtual-machine"):
+            raise CPUPoolError(f"Cannot establish type of LXD instance {instance_name}")
+        running.append((instance_name, pid, instance_type))
+        if instance_type == "container":
+            try:
+                namespace = _namespace_key(_PROC_ROOT / str(pid) / "ns/pid")
+            except FileNotFoundError as exc:
+                raise _LXDProcessChanged(
+                    f"PID namespace of {instance_name} changed during inspection"
+                ) from exc
+            except OSError as exc:
+                raise CPUPoolError(
+                    f"Cannot inspect PID namespace of {instance_name}: {exc}"
+                ) from exc
+            if namespace in containers:
+                raise CPUPoolError(f"LXD containers share a PID namespace: {instance_name}")
+            containers[namespace] = instance_name
+
+    try:
+        container_processes = _container_processes(containers) if containers else {}
+    except FileNotFoundError as exc:
+        raise _LXDProcessChanged("LXD container PID namespaces changed during inspection") from exc
+    except OSError as exc:
+        raise CPUPoolError(f"Cannot inspect LXD container PID namespaces: {exc}") from exc
+    for name, pid, instance_type in running:
+        processes = container_processes[name] if instance_type == "container" else {pid}
+        if pid not in processes:
+            raise _LXDProcessChanged(
+                f"Cannot establish runtime process of LXD instance {name} PID {pid}"
+            )
+        for process in sorted(processes):
+            _verify_lxd_process(process, name, scope_path)
+
+
+def _verify_lxd_instances(scope_path: PurePosixPath) -> None:
+    """Retry a changing process inventory, but fail if it never stabilizes."""
+    for attempt in range(3):
+        try:
+            _verify_lxd_instances_once(scope_path)
+            return
+        except _LXDProcessChanged:
+            if attempt == 2:
+                raise
+            time.sleep(0.1)
+
+
+def _check_lxd_instances_stopped(plan: MonitorPlan, expected_cpus: str | None = None) -> None:
+    """Use the live local LXD API to prove every instance is stopped."""
+    environment = _lxd_server()["environment"]
+    expected = expected_cpus or next(
+        spec.cpu_set for spec in _pool_specs(plan) if spec.name == "lxd"
+    )
+    accepted = environment["cpu_pool"]
+    if (
+        _parse_ids(accepted, "LXD accepted CPU pool")
+        != _parse_ids(expected, "recorded LXD CPU pool")
+        or _lxd_option() != expected
+    ):
+        raise CPUPoolError("LXD does not report the recorded CPU pool")
+    for instance in _local_lxd_instances(environment):
+        project, name = instance["project"], instance["name"]
+        status = instance.get("status_code")
+        state = instance.get("state")
+        if (
+            status != 102
+            or not isinstance(state, dict)
+            or state.get("status_code") != 102
+            or type(state.get("pid")) is not int
+            or state["pid"] != 0
+        ):
+            raise CPUPoolError(f"LXD instance {project}/{name} is not confirmed stopped")
+
+
+def _systemd_units_for_snap(snap_name: str) -> tuple[str, ...]:
+    output = _run(["systemctl", "list-unit-files", "--type=service", "--no-legend", "--no-pager"])
+    prefix = f"snap.{snap_name}."
+    return tuple(
+        sorted(
+            unit
+            for line in output.splitlines()
+            if (parts := line.split())
+            and (unit := parts[0]).startswith(prefix)
+            and unit.endswith(".service")
+        )
+    )
+
+
+def _require_snap_services_stopped(
+    snap_names: tuple[str, ...], *, allow_lxd_daemon: bool = False
+) -> None:
+    for snap_name in snap_names:
+        if not snap.is_installed(snap_name):
+            raise CPUPoolError(f"Required snap is not installed: {snap_name}")
+        units = _systemd_units_for_snap(snap_name)
+        if not units:
+            raise CPUPoolError(f"Cannot enumerate services for snap {snap_name}")
+        for unit in units:
+            state = _run(["systemctl", "show", "--property=ActiveState", "--value", unit])
+            if allow_lxd_daemon and unit == "snap.lxd.daemon.service" and state == "active":
+                continue
+            if state == "inactive":
+                continue
+            if state == "active":
+                substate = _run(["systemctl", "show", "--property=SubState", "--value", unit])
+                main_pid = _run(["systemctl", "show", "--property=MainPID", "--value", unit])
+                if substate == "exited" and main_pid == "0":
+                    control_group = _run(
+                        ["systemctl", "show", "--property=ControlGroup", "--value", unit]
+                    )
+                    if control_group:
+                        _require_empty_cgroup(_cgroup_path(control_group, unit), unit)
+                    continue
+            raise CPUPoolError(
+                f"Snap service must be stopped before maintenance: {unit} ({state})"
+            )
+
+
+def _lxd_scope_path() -> Path | None:
+    unit = "snap.lxd.cpu-pool.scope"
+    load_state = _run(["systemctl", "show", "--property=LoadState", "--value", unit])
+    if load_state == "not-found":
+        parent = "snap.lxdcpu.slice"
+        if _run(["systemctl", "show", "--property=LoadState", "--value", parent]) != "loaded":
+            raise CPUPoolError("Cannot establish the LXD CPU pool slice state")
+        parent_cgroup = _run(["systemctl", "show", "--property=ControlGroup", "--value", parent])
+        path = _cgroup_path(parent_cgroup, parent) / unit
+        return path if path.is_dir() else None
+    if load_state != "loaded":
+        raise CPUPoolError("LXD CPU pool scope is not loaded")
+    control_group = _run(["systemctl", "show", "--property=ControlGroup", "--value", unit])
+    return _cgroup_path(control_group, unit)
+
+
+def _require_lxd_scope_empty() -> None:
+    scope = _lxd_scope_path()
+    if scope is not None:
+        _require_empty_cgroup(scope, "the LXD CPU pool scope")
+
+
+def _require_empty_cgroup(root: Path, description: str) -> None:
+    if not root.is_dir():
+        raise CPUPoolError(f"Cannot inspect {description}: {root} is missing")
+    try:
+        for path in root.rglob("cgroup.procs"):
+            value = path.read_text().strip()
+            if value:
+                pids = value.splitlines()
+                if not all(item.isdigit() for item in pids):
+                    raise CPUPoolError(f"Invalid process list in {path}")
+                raise CPUPoolError(f"Processes remain in {description}: {pids}")
+    except OSError as exc:
+        raise CPUPoolError(f"Cannot inspect {description}: {exc}") from exc
+
+
+def _atomic_write_text(path: Path, contents: str) -> None:
+    temporary_path = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.parent.is_symlink() or path.is_symlink():
+            raise CPUPoolError(f"Refusing symlinked CPU pool drop-in: {path}")
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(contents)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.replace(temporary_path, path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+        raise CPUPoolError(f"Cannot write CPU pool drop-in {path}: {exc}") from exc
 
 
 def _json_data(value: object) -> object:
@@ -538,6 +886,283 @@ def _snapshot_data(topology: cpu_planner.HostTopology) -> dict[str, object]:
     return {key: _json_data(value) for key, value in data.items()}
 
 
+def _snapshot_matches(recorded: object, current: cpu_planner.HostTopology) -> bool:
+    return isinstance(recorded, dict) and recorded == _snapshot_data(current)
+
+
+def _recorded_topology(data: object) -> cpu_planner.HostTopology:
+    if not isinstance(data, dict) or not isinstance(data.get("full_plan"), dict):
+        raise CPUPoolError("Recorded CPU plan has no topology")
+    topology = data["full_plan"].get("topology")
+    if not isinstance(topology, dict):
+        raise CPUPoolError("Recorded CPU plan has no topology")
+
+    def cache(value: object) -> cpu_planner.CacheDomain:
+        if not isinstance(value, dict):
+            raise CPUPoolError("Invalid recorded cache topology")
+        level = _monitor_integer(value.get("level"), "cache level")
+        if level == 0:
+            raise CPUPoolError("Invalid recorded cache level")
+        return cpu_planner.CacheDomain(level, _monitor_id_list(value.get("cpu_ids"), "cache CPU"))
+
+    core_data = topology.get("cores")
+    cache_data = topology.get("cache_domains")
+    models = topology.get("cpu_models")
+    constraints_data = topology.get("constraints")
+    if (
+        not isinstance(core_data, list)
+        or not isinstance(cache_data, list)
+        or not isinstance(models, list)
+        or not all(
+            isinstance(pair, list)
+            and len(pair) == 2
+            and all(isinstance(item, str) for item in pair)
+            for pair in models
+        )
+        or not isinstance(constraints_data, dict)
+        or not isinstance(topology.get("architecture"), str)
+        or not isinstance(topology.get("boot_id"), str)
+    ):
+        raise CPUPoolError("Invalid recorded CPU topology")
+
+    cores = []
+    for item in core_data:
+        if not isinstance(item, dict):
+            raise CPUPoolError("Invalid recorded physical core")
+        exclusions = item.get("exclusions")
+        if not isinstance(exclusions, list) or not all(
+            isinstance(value, str) for value in exclusions
+        ):
+            raise CPUPoolError("Invalid recorded core exclusions")
+        cores.append(
+            cpu_planner.PhysicalCore(
+                _monitor_integer(item.get("socket"), "socket"),
+                None if item.get("die") is None else _monitor_integer(item.get("die"), "die"),
+                _monitor_integer(item.get("core"), "core"),
+                _monitor_integer(item.get("numa_node"), "NUMA node"),
+                _monitor_id_list(item.get("cpu_ids"), "core CPU"),
+                None if item.get("cache") is None else cache(item["cache"]),
+                tuple(exclusions),
+            )
+        )
+
+    constraint_fields = (
+        "present_cpus",
+        "online_cpus",
+        "parent_effective_cpus",
+        "allowed_cpus",
+        "isolated_cpus",
+        "reserved_cpus",
+        "online_nodes",
+        "online_memory_nodes",
+        "allowed_memory_nodes",
+    )
+    constraints = cpu_planner.CPUConstraints(
+        *(
+            frozenset(_monitor_id_list(constraints_data.get(field), field))
+            for field in constraint_fields
+        )
+    )
+
+    def devices(value: object, source: str) -> tuple[cpu_planner.Device, ...]:
+        parsed = _monitor_devices(value, source)
+        result = []
+        for device, item in zip(parsed, value, strict=True):
+            identity = item.get("identity", [])
+            if not isinstance(identity, list) or any(
+                type(part) not in (int, str) or (type(part) is int and part < 0)
+                for part in identity
+            ):
+                raise CPUPoolError(f"Invalid {source} identity in recorded CPU topology")
+            result.append(replace(device, identity=tuple(identity)))
+        return tuple(result)
+
+    return cpu_planner.HostTopology(
+        topology["architecture"],
+        tuple((pair[0], pair[1]) for pair in models),
+        topology["boot_id"],
+        tuple(cores),
+        tuple(cache(item) for item in cache_data),
+        constraints,
+        devices(topology.get("osd_devices"), "storage devices"),
+        devices(topology.get("ovn_devices"), "OVN devices"),
+        devices(topology.get("network_devices"), "network IRQ devices"),
+    )
+
+
+def _recorded_cpu_plan(data: object) -> cpu_planner.CPUPlan:
+    if not isinstance(data, dict) or not isinstance(data.get("full_plan"), dict):
+        raise CPUPoolError("Recorded CPU plan is incomplete")
+    full = data["full_plan"]
+    topology = _recorded_topology(data)
+    pools_data = full.get("pools")
+    if not isinstance(pools_data, list):
+        raise CPUPoolError("Invalid recorded CPU pools")
+
+    def core_from_data(value: object) -> cpu_planner.PhysicalCore:
+        if not isinstance(value, dict):
+            raise CPUPoolError("Invalid recorded physical core")
+        core = next(
+            (
+                item
+                for item in topology.cores
+                if item.socket == value.get("socket")
+                and item.die == value.get("die")
+                and item.core == value.get("core")
+                and list(item.cpu_ids) == value.get("cpu_ids")
+            ),
+            None,
+        )
+        if core is None:
+            raise CPUPoolError("Recorded pool core is not in the host topology")
+        return core
+
+    pools = []
+    for item in pools_data:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            raise CPUPoolError("Invalid recorded CPU pool")
+        allocations = item.get("cpu_ids_by_numa")
+        cores = item.get("cores")
+        if not isinstance(allocations, list) or not isinstance(cores, list):
+            raise CPUPoolError("Invalid recorded CPU pool allocation")
+        cpu_ids_by_numa = []
+        for allocation in allocations:
+            if (
+                not isinstance(allocation, list)
+                or len(allocation) != 2
+                or type(allocation[0]) is not int
+                or not isinstance(allocation[1], list)
+            ):
+                raise CPUPoolError("Invalid recorded CPU pool NUMA allocation")
+            cpu_ids_by_numa.append((allocation[0], _monitor_id_list(allocation[1], "pool CPU")))
+        pools.append(
+            cpu_planner.CPUPool(
+                item["name"],
+                tuple(core_from_data(core) for core in cores),
+                tuple(cpu_ids_by_numa),
+                _monitor_id_list(item.get("memory_nodes"), "pool memory node")
+                if item.get("memory_nodes")
+                else (),
+            )
+        )
+    excluded = full.get("excluded_cores")
+    if not isinstance(excluded, list):
+        raise CPUPoolError("Invalid recorded excluded cores")
+    return cpu_planner.CPUPlan(
+        data.get("profile_name", ""),
+        _monitor_integer(data.get("profile_version"), "profile version"),
+        topology,
+        tuple(pools),
+        tuple(core_from_data(core) for core in excluded),
+        _monitor_integer(full.get("numa_score"), "NUMA score"),
+        _monitor_integer(full.get("cache_score"), "cache score"),
+    )
+
+
+def _read_recorded_data(*, allow_maintenance: bool = False) -> dict:
+    if _PLAN_PATH.is_symlink():
+        raise CPUPoolError(f"CPU pool plan is a symlink: {_PLAN_PATH}")
+    try:
+        data = json.loads(_PLAN_PATH.read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CPUPoolError(f"Cannot read verified CPU setup: {exc}") from exc
+    states = {"verified", "maintenance"} if allow_maintenance else {"verified"}
+    if not isinstance(data, dict) or data.get("setup_state") not in states:
+        raise CPUPoolError("CPU pool setup is not recorded as verified")
+    return data
+
+
+def replan(
+    components: frozenset[str],
+    osds: tuple[str, ...],
+    nics: tuple[str, ...],
+    network_nics: tuple[str, ...] = (),
+) -> cpu_planner.CPUPlan:
+    """Recollect host facts and calculate a proposal without changing controls."""
+    data = _read_recorded_data()
+    recorded = monitor_plan_from_data(data)
+    groups = snap.quota_groups()
+    owned = []
+    for spec in _pool_specs(recorded):
+        path = _dropin_path(spec.quota_group)
+        try:
+            if (
+                path.is_symlink()
+                or path.parent.is_symlink()
+                or path.read_text() != _dropin_contents(spec.memory_nodes)
+                or spec.quota_group not in groups
+                or not snap.quota_group_matches(spec.quota_group, spec.snap_name, spec.cpu_set)
+            ):
+                raise CPUPoolError(
+                    f"Cannot establish ownership of CPU controls for {spec.quota_group}"
+                )
+        except OSError as exc:
+            raise CPUPoolError(
+                f"Cannot inspect CPU controls for {spec.quota_group}: {exc}"
+            ) from exc
+        unit = f"snap.{spec.quota_group}.slice"
+        control_group = _run(["systemctl", "show", "--property=ControlGroup", "--value", unit])
+        if control_group:
+            cgroup = PurePosixPath(control_group)
+            if not cgroup.is_absolute() or ".." in cgroup.parts or len(cgroup.parts) < 2:
+                raise CPUPoolError(f"Invalid cgroup for owned slice {unit}: {control_group!r}")
+            owned.append(Path(*cgroup.parts[1:]))
+    kwargs = {
+        "osd_devices": osds,
+        "ovn_devices": nics,
+        "network_devices": network_nics,
+        "reserved_cpus": frozenset(),
+        "owned_cgroups": frozenset(owned),
+    }
+    try:
+        topology = cpu_planner.collect_host_topology(**kwargs)
+    except cpu_planner.CPUPlannerError as initial_error:
+        try:
+            topology = cpu_planner.collect_host_topology(
+                **kwargs, previous=_recorded_topology(data)
+            )
+        except cpu_planner.CPUPlannerError as exc:
+            raise cpu_planner.CPUPlannerError(
+                f"{initial_error}; cannot use recorded topology: {exc}"
+            ) from exc
+    return cpu_planner.validated_cpu_plan(topology, components=components)
+
+
+def read_monitor_data(path: Path) -> dict:
+    """Read the persisted plan consumed by the host monitor."""
+    try:
+        data = json.loads(path.read_text())
+    except OSError as exc:
+        raise CPUPoolError(f"Cannot read monitored CPU plan {path}: {exc}") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CPUPoolError(f"Invalid monitored CPU plan {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise CPUPoolError(f"Invalid monitored CPU plan {path}")
+    return data
+
+
+def verify_recorded_topology(plan: MonitorPlan, data: dict) -> None:
+    """Check current host topology against the persisted applied snapshot."""
+    if not isinstance(data.get("topology_snapshot"), dict):
+        raise CPUPoolError("CPU pool plan has no recorded topology snapshot")
+    current = _collect_applied_topology(plan, data)
+    if not _snapshot_matches(data["topology_snapshot"], current):
+        raise CPUPoolError("Host CPU topology or constraints changed; maintenance is required")
+
+
+def has_recorded_setup() -> bool:
+    """Check for a recorded plan without performing host verification."""
+    try:
+        _PLAN_PATH.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise CPUPoolError(f"Cannot inspect CPU pool plan {_PLAN_PATH}: {exc}") from exc
+    if _PLAN_PATH.is_symlink():
+        raise CPUPoolError(f"CPU pool plan is a symlink: {_PLAN_PATH}")
+    return True
+
+
 def _owned_cgroups(plan: cpu_planner.CPUPlan | MonitorPlan) -> frozenset[Path]:
     paths = []
     for spec in _pool_specs(plan):
@@ -551,18 +1176,51 @@ def _owned_cgroups(plan: cpu_planner.CPUPlan | MonitorPlan) -> frozenset[Path]:
 
 
 def _collect_applied_topology(
-    plan: cpu_planner.CPUPlan | MonitorPlan,
+    plan: cpu_planner.CPUPlan | MonitorPlan, recorded_data: dict | None = None
 ) -> cpu_planner.HostTopology:
-    return cpu_planner.collect_host_topology(
-        osd_devices=tuple(device.name for device in plan.topology.osd_devices),
-        ovn_devices=tuple(device.name for device in plan.topology.ovn_devices),
-        reserved_cpus=frozenset(),
-        owned_cgroups=_owned_cgroups(plan),
-    )
+    kwargs = {
+        "osd_devices": tuple(device.name for device in plan.topology.osd_devices),
+        "ovn_devices": tuple(device.name for device in plan.topology.ovn_devices),
+        "network_devices": tuple(device.name for device in plan.topology.network_devices),
+        "reserved_cpus": frozenset(),
+        "owned_cgroups": _owned_cgroups(plan),
+    }
+    try:
+        return cpu_planner.collect_host_topology(**kwargs)
+    except cpu_planner.CPUPlannerError as initial_error:
+        if isinstance(plan, cpu_planner.CPUPlan):
+            previous = plan.topology
+        elif recorded_data is not None:
+            previous = _recorded_topology(recorded_data)
+        else:
+            raise
+        try:
+            return cpu_planner.collect_host_topology(**kwargs, previous=previous)
+        except cpu_planner.CPUPlannerError as exc:
+            raise cpu_planner.CPUPlannerError(
+                f"{initial_error}; cannot use recorded topology: {exc}"
+            ) from exc
+
+
+def _device_inputs_match(
+    plan: cpu_planner.CPUPlan | MonitorPlan,
+    osds: tuple[str, ...],
+    nics: tuple[str, ...],
+    network_nics: tuple[str, ...],
+) -> bool:
+    if tuple(device.name for device in plan.topology.osd_devices) != osds:
+        return False
+    expected_network = tuple(dict.fromkeys((*network_nics, *nics)))
+    if tuple(device.name for device in plan.topology.network_devices) != expected_network:
+        return False
+    return tuple(device.name for device in plan.topology.ovn_devices) == nics
 
 
 def verify_recorded_setup(
-    components: frozenset[str], osds: tuple[str, ...], nics: tuple[str, ...]
+    components: frozenset[str],
+    osds: tuple[str, ...],
+    nics: tuple[str, ...],
+    network_nics: tuple[str, ...] = (),
 ) -> bool:
     """Verify an existing setup without changing controls on a running host."""
     if _PLAN_PATH.is_symlink():
@@ -578,10 +1236,7 @@ def verify_recorded_setup(
         raise CPUPoolError("CPU pool setup is not recorded as verified")
     if {pool.name for pool in plan.pools} != {"housekeeping", *components}:
         raise CPUPoolError("CPU pool component set changed; maintenance is required")
-    if (
-        tuple(device.name for device in plan.topology.osd_devices) != osds
-        or tuple(device.name for device in plan.topology.ovn_devices) != nics
-    ):
+    if not _device_inputs_match(plan, osds, nics, network_nics):
         raise CPUPoolError("CPU pool device inputs changed; maintenance is required")
     verify(plan)
     _verify_quota_groups(plan)
@@ -594,8 +1249,8 @@ def verify_recorded_setup(
         raise CPUPoolError("IRQ policy is not verified: " + "; ".join(irq_check.errors))
     for warning in irq_check.warnings:
         logger.warning("IRQ policy limitation: %s", warning)
-    current = _collect_applied_topology(plan)
-    if data.get("topology_snapshot") != _snapshot_data(current):
+    current = _collect_applied_topology(plan, data)
+    if not _snapshot_matches(data.get("topology_snapshot"), current):
         raise CPUPoolError("Host CPU topology or constraints changed; maintenance is required")
     return True
 
@@ -611,6 +1266,7 @@ def verify_existing_setup() -> bool:
         frozenset(pool.name for pool in plan.pools if pool.name != "housekeeping"),
         tuple(device.name for device in plan.topology.osd_devices),
         tuple(device.name for device in plan.topology.ovn_devices),
+        tuple(device.name for device in plan.topology.network_devices),
     )
 
 
@@ -620,6 +1276,10 @@ def _recovery_path() -> Path:
 
 def _journal_path() -> Path:
     return _PLAN_PATH.with_name(_PLAN_PATH.name + ".transaction")
+
+
+def _maintenance_path() -> Path:
+    return _PLAN_PATH.with_name(_PLAN_PATH.name + ".maintenance")
 
 
 def _component_installs_path() -> Path:
@@ -858,6 +1518,572 @@ def recover_initial_setup() -> None:
     """Recover interrupted setup and retry unresolved quota rollback."""
     recover_interrupted_setup()
     _recover_pending_quota()
+
+
+def maintenance_pending() -> bool:
+    """Return whether a CPU plan is awaiting maintenance recovery or restart."""
+    path = _maintenance_path()
+    if path.is_symlink():
+        raise CPUPoolError(f"CPU pool maintenance state is a symlink: {path}")
+    if path.exists():
+        return True
+    if _PLAN_PATH.is_symlink():
+        raise CPUPoolError(f"CPU pool plan is a symlink: {_PLAN_PATH}")
+    if not _PLAN_PATH.exists():
+        return False
+    try:
+        data = json.loads(_PLAN_PATH.read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CPUPoolError(f"Cannot read CPU pool setup state: {exc}") from exc
+    if not isinstance(data, dict):
+        raise CPUPoolError("Invalid CPU pool setup state")
+    return data.get("setup_state") == "maintenance"
+
+
+def _read_maintenance() -> dict:
+    data = TransactionStore(_maintenance_path(), "maintenance").read()
+    if (
+        not isinstance(data, dict)
+        or data.get("schema_version") != 1
+        or not isinstance(data.get("old_plan"), dict)
+        or not isinstance(data.get("target_plan"), dict)
+        or not isinstance(data.get("target_full_plan"), dict)
+        or data.get("phase") not in MAINTENANCE_PHASES
+        or not isinstance(data.get("new_irq_masks"), list)
+        or (
+            "lxd_socket" in data
+            and (
+                not isinstance(data["lxd_socket"], dict)
+                or type(data["lxd_socket"].get("enabled")) is not bool
+                or type(data["lxd_socket"].get("active")) is not bool
+            )
+        )
+    ):
+        raise CPUPoolError("Invalid CPU pool maintenance state")
+    return data
+
+
+def maintenance_socket_was_active() -> bool:
+    """Return whether the LXD socket was active before the maintenance transaction."""
+    socket = _read_maintenance().get("lxd_socket")
+    if socket is None:
+        raise CPUPoolError("Interrupted maintenance has no recorded LXD socket state")
+    return socket["active"]
+
+
+def _write_maintenance(data: dict, *, create: bool = False) -> None:
+    TransactionStore(_maintenance_path(), "maintenance").write(data, create=create)
+
+
+def _remove_maintenance() -> None:
+    TransactionStore(_maintenance_path(), "maintenance").remove()
+
+
+def _lxd_socket_state() -> tuple[str, str]:
+    load = _run(["systemctl", "show", "--property=LoadState", "--value", _LXD_SOCKET])
+    enabled = _run(["systemctl", "show", "--property=UnitFileState", "--value", _LXD_SOCKET])
+    active = _run(["systemctl", "show", "--property=ActiveState", "--value", _LXD_SOCKET])
+    if (
+        load != "loaded"
+        or enabled not in ("enabled", "disabled")
+        or active
+        not in (
+            "active",
+            "inactive",
+        )
+    ):
+        raise CPUPoolError(f"Cannot establish LXD socket state: {load}, {enabled}, {active}")
+    return enabled, active
+
+
+def _lxd_socket_guard() -> tuple[Path, str]:
+    path = _SYSTEMD_UNIT_DIR / f"{_LXD_SOCKET}.d" / _DROPIN_NAME
+    state_path = str(_maintenance_path())
+    if not re.fullmatch(r"/[A-Za-z0-9_./-]+", state_path):
+        raise CPUPoolError("Cannot safely represent the maintenance state path in systemd")
+    return path, f"{_DROPIN_MARKER}\n[Unit]\nConditionPathExists=!{state_path}\n"
+
+
+def _inhibit_lxd_socket(transaction: dict) -> None:
+    if "lxd_socket" not in transaction:
+        raise CPUPoolError("Interrupted maintenance has no recorded LXD socket state")
+    guard, contents = _lxd_socket_guard()
+    if guard.parent.is_symlink() or guard.is_symlink():
+        raise CPUPoolError(f"Refusing symlinked LXD socket guard: {guard}")
+    try:
+        if guard.exists() and guard.read_text() != contents:
+            raise CPUPoolError(f"LXD socket guard changed outside the charm: {guard}")
+        if not guard.exists():
+            _atomic_write_text(guard, contents)
+    except OSError as exc:
+        raise CPUPoolError(f"Cannot inspect LXD socket guard {guard}: {exc}") from exc
+    _run(["systemctl", "daemon-reload"])
+    enabled, active = _lxd_socket_state()
+    if enabled == "enabled":
+        _run(["systemctl", "disable", _LXD_SOCKET])
+    if active == "active":
+        _run(["systemctl", "stop", _LXD_SOCKET], timeout=120)
+    if _lxd_socket_state() != ("disabled", "inactive"):
+        raise CPUPoolError("LXD socket activation was not inhibited")
+
+
+def _release_lxd_socket_guard() -> None:
+    guard, contents = _lxd_socket_guard()
+    if guard.parent.is_symlink() or guard.is_symlink():
+        raise CPUPoolError(f"Refusing symlinked LXD socket guard: {guard}")
+    try:
+        if guard.exists():
+            if guard.read_text() != contents:
+                raise CPUPoolError(f"LXD socket guard changed outside the charm: {guard}")
+            guard.unlink()
+            fd = os.open(guard.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    except OSError as exc:
+        raise CPUPoolError(f"Cannot remove LXD socket guard {guard}: {exc}") from exc
+    _run(["systemctl", "daemon-reload"])
+
+
+def _restore_lxd_socket(transaction: dict) -> None:
+    socket = transaction.get("lxd_socket")
+    if socket is None:
+        raise CPUPoolError("Interrupted maintenance has no recorded LXD socket state")
+    _release_lxd_socket_guard()
+    enabled, active = _lxd_socket_state()
+    if socket["active"] and active == "inactive":
+        _run(["systemctl", "start", _LXD_SOCKET], timeout=120)
+    if not socket["active"] and active != "inactive":
+        raise CPUPoolError("LXD socket state changed during maintenance")
+    if socket["enabled"] and enabled == "disabled":
+        _run(["systemctl", "enable", _LXD_SOCKET])
+    if not socket["enabled"] and enabled != "disabled":
+        raise CPUPoolError("LXD socket enablement changed during maintenance")
+    expected = (
+        "enabled" if socket["enabled"] else "disabled",
+        "active" if socket["active"] else "inactive",
+    )
+    if _lxd_socket_state() != expected:
+        raise CPUPoolError("LXD socket state was not restored")
+
+
+def _validate_owned_maintenance_controls(
+    old: MonitorPlan, target: MonitorPlan, *, interrupted: bool = False
+) -> tuple[dict[str, PoolSpec], dict[str, PoolSpec]]:
+    old_specs = {spec.quota_group: spec for spec in _pool_specs(old)}
+    target_specs = {spec.quota_group: spec for spec in _pool_specs(target)}
+    groups = snap.quota_groups()
+    for group in old_specs.keys() | target_specs.keys():
+        path = _dropin_path(group)
+        if path.parent.is_symlink() or path.is_symlink():
+            raise CPUPoolError(f"Refusing symlinked CPU pool drop-in: {path}")
+        old_spec = old_specs.get(group)
+        target_spec = target_specs.get(group)
+        if old_spec is None:
+            if target_spec is None:
+                raise CPUPoolError(f"Invalid CPU pool maintenance target for {group}")
+            target_contents = _dropin_contents(target_spec.memory_nodes)
+            if group in groups and (
+                not interrupted
+                or not snap.quota_group_matches(group, target_spec.snap_name, target_spec.cpu_set)
+            ):
+                raise CPUPoolError(f"Unowned CPU pool control already exists for {group}")
+            if path.exists() and (not interrupted or path.read_text() != target_contents):
+                raise CPUPoolError(f"Unowned CPU pool control already exists for {group}")
+            if group not in groups and not path.exists():
+                fragment = _run(
+                    [
+                        "systemctl",
+                        "show",
+                        "--property=FragmentPath",
+                        "--value",
+                        f"snap.{group}.slice",
+                    ]
+                )
+                if fragment:
+                    raise CPUPoolError(f"Unowned systemd slice already exists for {group}")
+        else:
+            allowed_dropins = {_dropin_contents(old_spec.memory_nodes)}
+            if target_spec is not None:
+                allowed_dropins.add(_dropin_contents(target_spec.memory_nodes))
+            if path.exists() and path.read_text() not in allowed_dropins:
+                raise CPUPoolError(f"CPU pool drop-in changed outside the charm: {path}")
+            if not interrupted and (group not in groups or not path.exists()):
+                raise CPUPoolError(f"Owned CPU pool control is missing for {group}")
+            if group in groups:
+                matches_old = snap.quota_group_matches(group, old_spec.snap_name, old_spec.cpu_set)
+                matches_target = target_spec is not None and snap.quota_group_matches(
+                    group, target_spec.snap_name, target_spec.cpu_set
+                )
+                if not matches_old and not matches_target:
+                    raise CPUPoolError(f"Snap quota group changed outside the charm: {group}")
+    return old_specs, target_specs
+
+
+def _verify_stopped_plan(plan: MonitorPlan) -> None:
+    for spec in _pool_specs(plan):
+        path = _dropin_path(spec.quota_group)
+        if path.read_text() != _dropin_contents(spec.memory_nodes):
+            raise CPUPoolError(f"CPU pool drop-in for {spec.name} differs from the plan")
+        if not snap.quota_group_matches(spec.quota_group, spec.snap_name, spec.cpu_set):
+            raise CPUPoolError(f"Snap quota group for {spec.name} differs from the plan")
+        unit = f"snap.{spec.quota_group}.slice"
+        control_group = _run(["systemctl", "show", "--property=ControlGroup", "--value", unit])
+        cgroup = _cgroup_path(control_group, unit)
+        try:
+            partition = (cgroup / "cpuset.cpus.partition").read_text().strip()
+            effective = _parse_ids(
+                (cgroup / "cpuset.cpus.effective").read_text().strip(),
+                f"{spec.name} effective CPUs",
+            )
+            exclusive = _parse_ids(
+                (cgroup / "cpuset.cpus.exclusive.effective").read_text().strip(),
+                f"{spec.name} exclusive CPUs",
+            )
+            effective_nodes = _parse_ids(
+                (cgroup / "cpuset.mems.effective").read_text().strip(),
+                f"{spec.name} effective memory nodes",
+            )
+        except OSError as exc:
+            raise CPUPoolError(f"Cannot verify stopped CPU pool {spec.name}: {exc}") from exc
+        if (
+            partition != "root"
+            or effective != _parse_ids(spec.cpu_set, f"{spec.name} planned CPUs")
+            or exclusive != _parse_ids(spec.cpu_set, f"{spec.name} planned exclusive CPUs")
+            or effective_nodes
+            != _parse_ids(spec.memory_nodes, f"{spec.name} planned memory nodes")
+        ):
+            raise CPUPoolError(f"Stopped CPU pool {spec.name} differs from the plan")
+    lxd_cpus = next(spec.cpu_set for spec in _pool_specs(plan) if spec.name == "lxd")
+    if _lxd_option() != lxd_cpus:
+        raise CPUPoolError("LXD snap cpus option differs from the maintenance plan")
+
+
+def _set_maintenance_dropins(
+    old_specs: dict[str, PoolSpec], target_specs: dict[str, PoolSpec]
+) -> None:
+    for group, target in target_specs.items():
+        old = old_specs.get(group)
+        path = _dropin_path(group)
+        expected = _dropin_contents(old.memory_nodes) if old else None
+        target_contents = _dropin_contents(target.memory_nodes)
+        if path.exists():
+            contents = path.read_text()
+            if contents not in (expected, target_contents):
+                raise CPUPoolError(f"CPU pool drop-in changed outside the charm: {path}")
+        _atomic_write_text(path, target_contents)
+    _run(["systemctl", "daemon-reload"])
+
+
+def _set_maintenance_quotas(target_specs: dict[str, PoolSpec]) -> None:
+    for group, spec in target_specs.items():
+        if group in snap.quota_groups() and snap.quota_group_matches(
+            group, spec.snap_name, spec.cpu_set
+        ):
+            continue
+        if group in snap.quota_groups():
+            snap.update_cpu_set_quota(group, spec.cpu_set)
+        else:
+            snap.create_cpu_set_quota(group, spec.snap_name, spec.cpu_set)
+        if not snap.quota_group_matches(group, spec.snap_name, spec.cpu_set):
+            raise CPUPoolError(f"Snap quota group for {spec.snap_name} was not updated")
+
+
+def _remove_obsolete_maintenance_controls(
+    old_specs: dict[str, PoolSpec], target_specs: dict[str, PoolSpec]
+) -> None:
+    for group in old_specs.keys() - target_specs.keys():
+        spec = old_specs[group]
+        if group in snap.quota_groups():
+            if not snap.quota_group_matches(group, spec.snap_name, spec.cpu_set):
+                raise CPUPoolError(f"Snap quota group changed outside the charm: {group}")
+            _run(["snap", "remove-quota", group], timeout=120)
+            if group in snap.quota_groups():
+                raise CPUPoolError(f"Snap quota group was not removed: {group}")
+        path = _dropin_path(group)
+        if path.exists():
+            if path.read_text() != _dropin_contents(spec.memory_nodes):
+                raise CPUPoolError(f"CPU pool drop-in changed outside the charm: {path}")
+            path.unlink()
+            if path.parent.is_dir() and not any(path.parent.iterdir()):
+                path.parent.rmdir()
+    if old_specs.keys() - target_specs.keys():
+        _run(["systemctl", "daemon-reload"])
+
+
+def apply_maintenance(
+    components: frozenset[str],
+    osds: tuple[str, ...],
+    nics: tuple[str, ...],
+    network_nics: tuple[str, ...] = (),
+) -> MonitorPlan:
+    """Reconcile owned CPU controls while LXD workloads and component services are stopped."""
+    if _journal_path().exists() or _journal_path().is_symlink():
+        raise CPUPoolError("Interrupted initial CPU setup must be recovered first")
+    if _recovery_path().exists() or _recovery_path().is_symlink():
+        raise CPUPoolError("Pending initial CPU setup recovery must be resolved first")
+
+    transaction_path = _maintenance_path()
+    if transaction_path.exists():
+        transaction = _read_maintenance()
+        if (
+            transaction["phase"] == "applied"
+            and _read_recorded_data(allow_maintenance=True)["setup_state"] == "verified"
+        ):
+            raise CPUPoolError("Completed maintenance must be recovered before applying again")
+        old_data = transaction["old_plan"]
+        target_data = transaction["target_plan"]
+        old_plan = monitor_plan_from_data(old_data)
+        target_plan = monitor_plan_from_data(target_data)
+        plan = _recorded_cpu_plan(
+            {
+                "profile_name": target_plan.profile_name,
+                "profile_version": target_plan.profile_version,
+                "full_plan": transaction["target_full_plan"],
+            }
+        )
+        if {pool.name for pool in target_plan.pools} != {"housekeeping", *components}:
+            raise CPUPoolError("Component set changed during interrupted maintenance")
+        if not _device_inputs_match(target_plan, osds, nics, network_nics):
+            raise CPUPoolError("Device inputs changed during interrupted maintenance")
+    else:
+        old_data = _read_recorded_data()
+        old_plan = monitor_plan_from_data(old_data)
+        plan = replan(components, osds, nics, network_nics)
+        target_data = monitor_plan_data(plan)
+        target_plan = monitor_plan_from_data(target_data)
+        transaction = {
+            "schema_version": 1,
+            "phase": "prepared",
+            "old_plan": old_data,
+            "target_plan": target_data,
+            "target_full_plan": _json_data(asdict(plan)),
+            "new_irq_masks": [],
+        }
+
+    old_specs, target_specs = _validate_owned_maintenance_controls(
+        old_plan, target_plan, interrupted=transaction_path.exists()
+    )
+    for name in components:
+        if name != "lxd" and not snap.is_installed(name):
+            raise CPUPoolError(f"Required snap is not installed: {name}")
+
+    old_lxd = next(spec.cpu_set for spec in _pool_specs(old_plan) if spec.name == "lxd")
+    target_lxd = next(spec.cpu_set for spec in _pool_specs(target_plan) if spec.name == "lxd")
+    current_option = _lxd_option()
+    if current_option not in (old_lxd, target_lxd):
+        raise CPUPoolError("LXD snap cpus option changed outside the CPU pool policy")
+
+    daemon_state = _run(
+        ["systemctl", "show", "--property=ActiveState", "--value", "snap.lxd.daemon.service"]
+    )
+    if daemon_state == "active":
+        _require_snap_services_stopped(tuple(sorted(components)), allow_lxd_daemon=True)
+        _check_lxd_instances_stopped(old_plan, current_option)
+        if not transaction_path.exists():
+            enabled, active = _lxd_socket_state()
+            transaction["lxd_socket"] = {
+                "enabled": enabled == "enabled",
+                "active": active == "active",
+            }
+            _write_maintenance(transaction, create=True)
+        _inhibit_lxd_socket(transaction)
+        _run(["systemctl", "stop", "snap.lxd.daemon.service"], timeout=120)
+        daemon_state = _run(
+            ["systemctl", "show", "--property=ActiveState", "--value", "snap.lxd.daemon.service"]
+        )
+    elif not transaction_path.exists():
+        raise CPUPoolError(
+            "LXD must be running to verify every project before maintenance; refusing to apply"
+        )
+
+    if daemon_state != "inactive":
+        raise CPUPoolError(f"LXD daemon is not stopped: {daemon_state}")
+    _inhibit_lxd_socket(transaction)
+    _require_snap_services_stopped(tuple(sorted(components)))
+    _require_lxd_scope_empty()
+    if transaction["phase"] == "prepared":
+        TransactionStore(transaction_path, "maintenance").advance(
+            transaction, "lxd-stopped", MAINTENANCE_PHASES
+        )
+
+    _set_maintenance_dropins(old_specs, target_specs)
+    _set_maintenance_quotas(target_specs)
+    if current_option != target_lxd:
+        _run(["snap", "set", "lxd", f"cpus={target_lxd}"], timeout=120)
+    if _lxd_option() != target_lxd:
+        raise CPUPoolError("LXD snap cpus option was not updated")
+
+    old_irq_plan = _recorded_cpu_plan(old_data)
+    if transaction["phase"] not in ("old-irqs-restored", "irqs-applied", "applied"):
+        if old_plan.irq_masks is None:
+            raise CPUPoolError("Recorded CPU plan has no IRQ policy")
+        cpu_pool_irq.restore_irq_policy(
+            old_irq_plan, cpu_pool_irq.IRQPolicyState(old_plan.irq_masks, ())
+        )
+        TransactionStore(transaction_path, "maintenance").advance(
+            transaction, "old-irqs-restored", MAINTENANCE_PHASES
+        )
+
+    assignments = cpu_pool_irq._irq_inventory(plan).by_irq()
+    if not transaction["new_irq_masks"]:
+        new_irq_masks = []
+        for irq, assignment in sorted(assignments.items()):
+            affinity_path = cpu_pool_irq._irq_affinity_path(irq, "smp_affinity_list")
+            previous = _format_ids(
+                tuple(sorted(cpu_pool_irq._read_irq_ids(affinity_path, f"IRQ {irq} affinity"))),
+                f"IRQ {irq} original affinity",
+            )
+            mask = cpu_pool_irq.IRQMask(
+                irq, previous, assignment.requested, False, assignment.sources
+            )
+            mask_data = asdict(mask)
+            mask_data["sources"] = list(mask.sources)
+            new_irq_masks.append(mask_data)
+        transaction["new_irq_masks"] = new_irq_masks
+        _write_maintenance(transaction)
+    new_state = cpu_pool_irq.IRQPolicyState(_monitor_irq_masks(transaction["new_irq_masks"]), ())
+    new_state = cpu_pool_irq.apply_irq_policy(plan, new_state)
+    checked_irq = cpu_pool_irq.verify_irq_policy(plan, new_state)
+    transaction["new_irq_masks"] = [asdict(mask) for mask in checked_irq.masks]
+    if transaction["phase"] == "applied":
+        _write_maintenance(transaction)
+    else:
+        TransactionStore(transaction_path, "maintenance").advance(
+            transaction, "irqs-applied", MAINTENANCE_PHASES
+        )
+
+    _remove_obsolete_maintenance_controls(old_specs, target_specs)
+    _verify_stopped_plan(target_plan)
+    _require_snap_services_stopped(tuple(sorted(components)))
+    _require_lxd_scope_empty()
+
+    current_topology = _collect_applied_topology(plan)
+    pending_data = monitor_plan_data(plan, checked_irq)
+    pending_data.update(
+        setup_state="maintenance",
+        full_plan=_json_data(asdict(plan)),
+        topology_snapshot=_snapshot_data(current_topology),
+        irq_limitations=list(checked_irq.limitations),
+    )
+    write_json_atomic(_PLAN_PATH, pending_data)
+    TransactionStore(transaction_path, "maintenance").advance(
+        transaction, "applied", MAINTENANCE_PHASES
+    )
+    _release_lxd_socket_guard()
+    return monitor_plan_from_data(pending_data)
+
+
+def complete_maintenance(
+    components: frozenset[str],
+    osds: tuple[str, ...],
+    nics: tuple[str, ...],
+    network_nics: tuple[str, ...] = (),
+) -> bool:
+    """Verify a restarted maintenance plan before marking enforcement active."""
+    if not _maintenance_path().exists():
+        return False
+    transaction = _read_maintenance()
+    if transaction["phase"] != "applied":
+        raise CPUPoolError("CPU plan maintenance has not finished applying")
+    old_plan = _recorded_cpu_plan(transaction["old_plan"])
+    data = _read_recorded_data(allow_maintenance=True)
+    plan = _recorded_cpu_plan(data)
+    target_monitor = monitor_plan_from_data(transaction["target_plan"])
+    target_plan = _recorded_cpu_plan(
+        {
+            "profile_name": target_monitor.profile_name,
+            "profile_version": target_monitor.profile_version,
+            "full_plan": transaction["target_full_plan"],
+        }
+    )
+    recorded_plan = monitor_plan_from_data(data)
+    if (
+        plan != target_plan
+        or replace(recorded_plan, irq_masks=None) != target_monitor
+        or recorded_plan.irq_masks != _monitor_irq_masks(transaction["new_irq_masks"])
+    ):
+        raise CPUPoolError("CPU plan differs from the applied maintenance target")
+    if {pool.name for pool in plan.pools} != {"housekeeping", *components}:
+        raise CPUPoolError("CPU pool component set changed during maintenance")
+    if not _device_inputs_match(recorded_plan, osds, nics, network_nics):
+        raise CPUPoolError("CPU pool device inputs changed during maintenance")
+
+    if "lxd_socket" not in transaction:
+        raise CPUPoolError("Interrupted maintenance has no recorded LXD socket state")
+    daemon_state = _run(["systemctl", "show", "--property=ActiveState", "--value", _LXD_DAEMON])
+    guard, _ = _lxd_socket_guard()
+    if guard.exists() or guard.is_symlink():
+        if daemon_state == "active":
+            raise CPUPoolError("Restart LXD with its socket before starting the daemon")
+        if _lxd_socket_state() != ("disabled", "inactive"):
+            raise CPUPoolError("LXD socket activation was not inhibited")
+        _release_lxd_socket_guard()
+    elif daemon_state != "active":
+        _release_lxd_socket_guard()
+    if daemon_state != "active":
+        return False
+    if transaction["lxd_socket"]["active"] and _lxd_socket_state()[1] != "active":
+        raise CPUPoolError("Restart LXD with its socket before starting the daemon")
+    _check_lxd_instances_stopped(recorded_plan)
+    verify(plan)
+    _verify_quota_groups(plan)
+    lxd_cpus = next(spec.cpu_set for spec in _pool_specs(plan) if spec.name == "lxd")
+    _verify_lxd_option(lxd_cpus)
+    irq_state = cpu_pool_irq.IRQPolicyState(recorded_plan.irq_masks or (), ())
+    checked_irq = cpu_pool_irq.verify_irq_policy(plan, irq_state)
+    irq_check = cpu_pool_irq.check_irq_policy(plan, checked_irq.masks)
+    if irq_check.errors:
+        raise CPUPoolError("IRQ policy is not verified: " + "; ".join(irq_check.errors))
+    current = _collect_applied_topology(plan)
+    planned_constraints = plan.topology.constraints
+    owned_cpus = {
+        cpu
+        for recorded in (old_plan, plan)
+        for pool in recorded.pools
+        if pool.name != "housekeeping"
+        for _, cpus in pool.cpu_ids_by_numa
+        for cpu in cpus
+    }
+    adjusted_topology = replace(
+        plan.topology,
+        constraints=replace(
+            planned_constraints,
+            parent_effective_cpus=current.constraints.parent_effective_cpus,
+        ),
+    )
+    changed_parent_cpus = (
+        planned_constraints.parent_effective_cpus ^ current.constraints.parent_effective_cpus
+    ) - owned_cpus
+    if changed_parent_cpus or adjusted_topology != current:
+        expected = asdict(adjusted_topology)
+        actual = asdict(current)
+        changed_fields = [name for name in expected if expected[name] != actual[name]]
+        details = []
+        if changed_parent_cpus:
+            details.append(
+                "parent effective CPUs changed outside recorded pools: "
+                f"{_format_ids(tuple(sorted(changed_parent_cpus)), 'changed CPUs')}"
+            )
+        if changed_fields:
+            details.append(f"topology fields changed: {', '.join(changed_fields)}")
+        raise CPUPoolError(
+            "Host topology or constraints changed during maintenance"
+            + (f": {'; '.join(details)}" if details else "")
+        )
+
+    verified = monitor_plan_data(plan, checked_irq)
+    verified.update(
+        setup_state="verified",
+        full_plan=_json_data(asdict(plan)),
+        topology_snapshot=_snapshot_data(current),
+        irq_limitations=list(checked_irq.limitations),
+    )
+    write_json_atomic(_PLAN_PATH, verified)
+    _restore_lxd_socket(transaction)
+    _remove_maintenance()
+    return True
 
 
 def _recover_pending_quota() -> None:

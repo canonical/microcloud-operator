@@ -13,9 +13,12 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+import cpu_pools.planner as cpu_planner
 import cpu_pools.planner.devices as devices
 import cpu_pools.planner.profiles as profiles
 import cpu_pools.planner.topology as collector
+from cpu_pools import irq as cpu_pool_irq
+from cpu_pools import state as cpu_pool_state
 from cpu_pools.planner import (
     CacheDomain,
     CPUConstraints,
@@ -91,6 +94,115 @@ def _collect(host, **kwargs):
     }
     inputs.update(kwargs)
     return collect_host_topology(**inputs)
+
+
+def test_resolves_stacked_networks_to_all_physical_interfaces(host, monkeypatch):
+    sysfs, _, _ = host
+    root = sysfs / "devices"
+    net = sysfs / "class/net"
+    net.mkdir(parents=True)
+    for name in ("eth0", "eth1", "bond0", "vlan10", "br0"):
+        interface = root / "net" / name
+        interface.mkdir(parents=True)
+        (net / name).symlink_to(interface)
+    for index, name in enumerate(("eth0", "eth1"), 1):
+        pci = root / "pci" / f"0000:0{index}:00.0"
+        pci.mkdir(parents=True)
+        _write(pci / "class", "0x020000")
+        _write(pci / "numa_node", "0" if name == "eth0" else "1")
+        _write(net / name / "ifindex", str(index))
+        (pci / "msi_irqs").mkdir()
+        (pci / "msi_irqs" / ("40" if name == "eth0" else "41")).touch()
+        (net / name / "device").symlink_to(pci)
+    for upper, lower in (
+        ("bond0", "eth0"),
+        ("bond0", "eth1"),
+        ("vlan10", "bond0"),
+        ("br0", "vlan10"),
+        ("br0", "eth0"),
+    ):
+        (net / upper / f"lower_{lower}").symlink_to(net / lower)
+
+    devices = cpu_planner.physical_network_devices(("br0", "eth1"), sysfs_root=sysfs)
+    assert devices == ("eth0", "eth1")
+    topology = _collect(host, ovn_devices=devices)
+    assert [(device.name, device.numa_node) for device in topology.ovn_devices] == [
+        ("eth0", 0),
+        ("eth1", 1),
+    ]
+    monkeypatch.setattr(cpu_pool_irq, "_SYSFS_ROOT", sysfs)
+    plan = cpu_pool_state.MonitorPlan(
+        "test",
+        1,
+        cpu_pool_state.MonitorTopology((), topology.ovn_devices, topology.network_devices),
+        (cpu_planner.CPUPool("housekeeping", (), ((0, (0,)), (1, (2,))), ()),),
+    )
+    assert {
+        assignment.irq: assignment.requested
+        for assignment in cpu_pool_irq._irq_inventory(plan).assignments
+    } == {40: "0", 41: "2"}
+
+
+def test_distinct_ovn_and_network_irq_devices_are_collected_and_persisted(host, monkeypatch):
+    sysfs, _, _ = host
+    for index, name in enumerate(("ovn0", "mgmt0", "storage0"), 1):
+        interface = sysfs / "class/net" / name
+        _write(interface / "ifindex", str(index))
+        pci = sysfs / "devices/pci" / f"0000:0{index}:00.0"
+        _write(pci / "class", "0x020000")
+        _write(pci / "numa_node", "0" if name == "ovn0" else "1")
+        (pci / "msi_irqs").mkdir()
+        (pci / "msi_irqs" / str(40 + index)).touch()
+        (interface / "device").symlink_to(pci)
+
+    topology = _collect(host, ovn_devices=("ovn0",), network_devices=("mgmt0", "storage0"))
+    assert [device.name for device in topology.ovn_devices] == ["ovn0"]
+    assert [device.name for device in topology.network_devices] == ["mgmt0", "storage0", "ovn0"]
+    monkeypatch.setattr(cpu_pool_irq, "_SYSFS_ROOT", sysfs)
+    plan = cpu_pool_state.MonitorPlan(
+        "test",
+        1,
+        cpu_pool_state.MonitorTopology((), topology.ovn_devices, topology.network_devices),
+        (cpu_planner.CPUPool("housekeeping", (), ((0, (0,)), (1, (2,))), ()),),
+    )
+    data = cpu_pool_state.monitor_plan_data(plan)
+    restored = cpu_pool_state.monitor_plan_from_data(data)
+    assert {
+        assignment.irq: assignment.requested
+        for assignment in cpu_pool_irq._irq_inventory(restored).assignments
+    } == {41: "0", 42: "2", 43: "2"}
+    assert [device.name for device in restored.topology.ovn_devices] == ["ovn0"]
+    assert [device.name for device in restored.topology.network_devices] == [
+        "mgmt0",
+        "storage0",
+        "ovn0",
+    ]
+
+    del data["network_devices"]
+    with pytest.raises(cpu_pool_irq.CPUPoolError, match="network IRQ devices"):
+        cpu_pool_state.monitor_plan_from_data(data)
+    data["network_devices"] = []
+    assert cpu_pool_state.monitor_plan_from_data(data).topology.network_devices == ()
+    data["network_devices"] = None
+    with pytest.raises(cpu_pool_irq.CPUPoolError, match="network IRQ devices"):
+        cpu_pool_state.monitor_plan_from_data(data)
+
+
+def test_rejects_unresolved_or_cyclic_virtual_networks(host):
+    sysfs, _, _ = host
+    net = sysfs / "class/net"
+    net.mkdir(parents=True)
+    root = sysfs / "devices/net"
+    for name in ("br0", "vlan0"):
+        (root / name).mkdir(parents=True)
+        (net / name).symlink_to(root / name)
+
+    with pytest.raises(CPUPlannerError, match="Cannot resolve network device"):
+        cpu_planner.physical_network_devices(("br0",), sysfs_root=sysfs)
+    (net / "br0/lower_vlan0").symlink_to(net / "vlan0")
+    (net / "vlan0/lower_br0").symlink_to(net / "br0")
+    with pytest.raises(CPUPlannerError, match="Cycle in network device topology"):
+        cpu_planner.physical_network_devices(("br0",), sysfs_root=sysfs)
 
 
 def test_collects_whole_cores_numa_cache_and_host_facts(host):
@@ -598,6 +710,26 @@ def test_rechecks_network_locality_before_return(host):
             _collect(host, ovn_devices=("eth0",))
 
 
+def test_rechecks_irq_only_network_locality_before_return(host):
+    node = host[0] / "class/net/mgmt0/device/numa_node"
+    _write(host[0] / "class/net/mgmt0/ifindex", "7")
+    _write(node, "0")
+    original = Path.read_text
+    changed = False
+
+    def read_text(path, *args, **kwargs):
+        nonlocal changed
+        value = original(path, *args, **kwargs)
+        if path == node and not changed:
+            changed = True
+            _write(node, "1")
+        return value
+
+    with patch.object(Path, "read_text", read_text):
+        with pytest.raises(CPUPlannerError, match="device identity or locality changed"):
+            _collect(host, network_devices=("mgmt0",))
+
+
 def test_rechecks_network_device_identity_before_return(host):
     sysfs = host[0]
     first = sysfs / "devices/pci0/net0"
@@ -782,6 +914,7 @@ def _planner_topology(node_sizes=(4, 4), *, siblings=2, cache_size=2):
         ),
         osd_devices=(),
         ovn_devices=(),
+        network_devices=(),
     )
 
 
@@ -1095,6 +1228,29 @@ def test_device_locality_follows_osd_and_network_device_counts():
     assert plan.numa_score == 0
 
 
+def test_ovn_placement_ignores_irq_only_network_devices():
+    topology = replace(
+        _planner_topology(),
+        ovn_devices=(Device("ovn0", 0),),
+        network_devices=(Device("ovn0", 0), Device("mgmt0", 1), Device("storage0", 1)),
+    )
+    plan = allocate_cpu_pools(
+        topology,
+        _planner_profile(topology),
+        components=frozenset({"lxd", "microceph", "microovn"}),
+    )
+    assert plan.pools[3].memory_nodes == (0,)
+    without_other_networks = allocate_cpu_pools(
+        replace(topology, network_devices=topology.ovn_devices),
+        _planner_profile(topology),
+        components=frozenset({"lxd", "microceph", "microovn"}),
+    )
+    assert (plan.pools, plan.numa_score) == (
+        without_other_networks.pools,
+        without_other_networks.numa_score,
+    )
+
+
 @pytest.mark.parametrize(
     "cache_members",
     [
@@ -1391,6 +1547,9 @@ def _large_topology(osd_nodes, uplink_nodes) -> HostTopology:
             Device(f"osd{index}", node) for node in osd_nodes for index in range(32)
         ),
         ovn_devices=tuple(Device(f"nic{index}", node) for index, node in enumerate(uplink_nodes)),
+        network_devices=tuple(
+            Device(f"nic{index}", node) for index, node in enumerate(uplink_nodes)
+        ),
     )
 
 

@@ -285,7 +285,7 @@ def _irq_inventory(
     devices = []
     if "microceph" in pools:
         devices.extend((device, True) for device in plan.topology.osd_devices)
-    devices.extend((device, False) for device in plan.topology.ovn_devices)
+    devices.extend((device, False) for device in plan.topology.network_devices)
     if not devices:
         return IRQInventory((), ())
 
@@ -425,6 +425,8 @@ def apply_irq_policy(
     planned_masks = []
     entry_affinities = {}
     system_default = _read_default_irq_affinity()
+    present_path = _SYSFS_ROOT / "devices/system/cpu/present"
+    present_default = system_default & _read_irq_ids(present_path, str(present_path))
     for irq, assignment in assignments.items():
         requested = assignment.requested
         affinity_path = _irq_affinity_path(irq, "smp_affinity_list")
@@ -452,7 +454,7 @@ def apply_irq_policy(
             original = entry_affinity
             if (
                 current != _parse_ids(requested, f"requested IRQ {irq} affinity")
-                and current != system_default
+                and current not in (system_default, present_default)
                 and not _irq_affinity_is_read_only(irq)
             ):
                 raise CPUPoolError(

@@ -55,6 +55,51 @@ def _osd_device_snapshot(name: str, sysfs_root: Path) -> tuple[Device, tuple[int
     return replace(device, identity=identity), identity
 
 
+def physical_network_devices(
+    names: tuple[str, ...], *, sysfs_root: Path = Path("/sys")
+) -> tuple[str, ...]:
+    """Resolve configured interfaces to every physical lower interface."""
+    devices: set[str] = set()
+    visited: set[str] = set()
+    visiting: set[str] = set()
+    net_root = sysfs_root / "class/net"
+
+    def visit(name: str) -> None:
+        if not name or Path(name).name != name or name in (".", ".."):
+            raise CPUPlannerError(f"Invalid network device name: {name!r}")
+        if name in visiting:
+            raise CPUPlannerError(f"Cycle in network device topology at {name}")
+        if name in visited:
+            return
+        path = net_root / name
+        try:
+            resolved = path.resolve(strict=True)
+            lower = sorted(entry for entry in path.iterdir() if entry.name.startswith("lower_"))
+            for entry in lower:
+                lower_name = entry.name.removeprefix("lower_")
+                if entry.resolve(strict=True) != (net_root / lower_name).resolve(strict=True):
+                    raise CPUPlannerError(f"Invalid lower device link for {name}: {entry.name}")
+            has_device = (path / "device").resolve(strict=True) if not lower else None
+        except OSError as exc:
+            raise CPUPlannerError(f"Cannot resolve network device {name}: {exc}") from exc
+        if not resolved.is_relative_to((sysfs_root / "devices").resolve()):
+            raise CPUPlannerError(f"Invalid sysfs topology for network device {name}")
+        visiting.add(name)
+        if lower:
+            for entry in lower:
+                visit(entry.name.removeprefix("lower_"))
+        elif has_device is not None:
+            if not has_device.is_relative_to((sysfs_root / "devices").resolve()):
+                raise CPUPlannerError(f"Invalid sysfs device for network interface {name}")
+            devices.add(name)
+        visiting.remove(name)
+        visited.add(name)
+
+    for name in names:
+        visit(name)
+    return tuple(sorted(devices))
+
+
 def _ovn_device_snapshot(name: str, sysfs_root: Path) -> tuple[Device, tuple[int, str, str]]:
     if not name or Path(name).name != name or name in (".", ".."):
         raise CPUPlannerError(f"Invalid network device name: {name!r}")

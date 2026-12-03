@@ -10,6 +10,14 @@ from pathlib import Path
 from .common import CPUPoolError
 from .state import write_json_atomic
 
+MAINTENANCE_PHASES = (
+    "prepared",
+    "lxd-stopped",
+    "old-irqs-restored",
+    "irqs-applied",
+    "applied",
+)
+
 
 class TransactionStore:
     """Durably store one CPU-pool transaction."""
@@ -45,6 +53,23 @@ class TransactionStore:
         self._check_path()
         write_json_atomic(self.path, data, overwrite=not create)
         self._sync_directory()
+
+    def advance(self, data: dict, phase: str, phases: tuple[str, ...]) -> None:
+        """Persist a forward transition; retries never move a phase backwards."""
+        current = data.get("phase")
+        if current not in phases or phase not in phases:
+            raise CPUPoolError(f"Invalid CPU pool {self.label} phase")
+        current_index, next_index = phases.index(current), phases.index(phase)
+        if next_index not in (current_index, current_index + 1):
+            raise CPUPoolError(
+                f"Invalid CPU pool {self.label} phase transition: {current} to {phase}"
+            )
+        if next_index > current_index:
+            updated = {**data, "phase": phase}
+            self.write(updated)
+            data["phase"] = phase
+        else:
+            self.write(data)
 
     def remove(self) -> None:
         """Remove an existing transaction; repeated removal is safe."""

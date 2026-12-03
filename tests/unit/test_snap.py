@@ -43,6 +43,13 @@ def test_set_cpu_set_quota_uses_snapd_quota_command():
     )
 
 
+def test_update_cpu_set_quota_does_not_readd_snap_to_group():
+    with patch.object(snap, "_run") as run:
+        snap.update_cpu_set_quota("lxdcpu", "2,3,4")
+
+    run.assert_called_once_with(["snap", "set-quota", "--cpu-set=2,3,4", "lxdcpu"])
+
+
 @pytest.mark.parametrize(
     ("group", "snap_name", "cpu_set"),
     [

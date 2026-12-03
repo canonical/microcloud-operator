@@ -81,6 +81,7 @@ class HostTopology:
     constraints: CPUConstraints
     osd_devices: tuple[Device, ...]
     ovn_devices: tuple[Device, ...]
+    network_devices: tuple[Device, ...]
 
 
 @dataclass(frozen=True)
