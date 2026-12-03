@@ -11,6 +11,8 @@ import re
 import stat
 import subprocess
 import tempfile
+import uuid
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 
@@ -209,6 +211,8 @@ def apply(
     created_dropins: list[Path] | None = None,
     attempted_groups: list[str] | None = None,
     uncertain_groups: list[str] | None = None,
+    journal: Callable[[str, str], None] | None = None,
+    transaction_id: str | None = None,
 ) -> None:
     """Create quota groups and install owned partition drop-ins for ``plan``."""
     specs = _pool_specs(plan)
@@ -235,8 +239,20 @@ def apply(
 
     for (name, quota_group, _, _, memory_nodes), path in paths:
         try:
+            if journal is not None:
+                journal("dropins", quota_group)
             path.parent.mkdir(parents=True, exist_ok=True)
-            if created_dropins is not None:
+            if journal is not None and transaction_id is not None:
+                temporary = path.parent / f".microcloud-cpu-pool-{transaction_id}.tmp"
+                with temporary.open("x") as stream:
+                    stream.write(_dropin_contents(memory_nodes))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.link(temporary, path)
+                if created_dropins is not None:
+                    created_dropins.append(path)
+                temporary.unlink()
+            elif created_dropins is not None:
                 with path.open("x") as stream:
                     created_dropins.append(path)
                     stream.write(_dropin_contents(memory_nodes))
@@ -254,6 +270,8 @@ def apply(
             if attempted_groups is None:
                 snap.set_cpu_set_quota(quota_group, snap_name, cpu_set)
             else:
+                if journal is not None:
+                    journal("groups", quota_group)
                 snap.create_cpu_set_quota(quota_group, snap_name, cpu_set)
                 attempted_groups.append(quota_group)
         except snap.QuotaCreationError as exc:
@@ -1132,6 +1150,10 @@ def _check_lxd_safe_for_setup() -> None:
         raise CPUPoolError("Existing LXD snap cpus option is not owned by this setup")
     if _lxd_server()["environment"]["cpu_pool"]:
         raise CPUPoolError("LXD is already running with a CPU pool")
+    _check_lxd_no_workloads()
+
+
+def _check_lxd_no_workloads() -> None:
     cluster = _read_json_command(["lxc", "query", "/1.0/cluster"])
     if not isinstance(cluster, dict) or type(cluster.get("enabled")) is not bool:
         raise CPUPoolError("Cannot establish whether LXD is clustered")
@@ -1242,8 +1264,258 @@ def _recovery_path() -> Path:
     return _PLAN_PATH.with_name(_PLAN_PATH.name + ".recovery")
 
 
+def _journal_path() -> Path:
+    return _PLAN_PATH.with_name(_PLAN_PATH.name + ".transaction")
+
+
+def _component_installs_path() -> Path:
+    return _PLAN_PATH.with_name(_PLAN_PATH.name + ".components")
+
+
+def _sync_state_directory() -> None:
+    try:
+        fd = os.open(_PLAN_PATH.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise CPUPoolError(f"Cannot sync CPU pool state directory: {exc}") from exc
+
+
+def pending_component_installs() -> frozenset[str]:
+    """Read component installs started by a previous setup hook."""
+    path = _component_installs_path()
+    if path.is_symlink():
+        raise CPUPoolError(f"CPU pool component state is a symlink: {path}")
+    if not path.exists():
+        return frozenset()
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CPUPoolError(f"Cannot read CPU pool component state: {exc}") from exc
+    if (
+        not isinstance(data, dict)
+        or type(data.get("schema_version")) is not int
+        or data["schema_version"] != 1
+        or not isinstance(data.get("components"), list)
+        or any(name not in ("microceph", "microovn") for name in data["components"])
+        or len(set(data["components"])) != len(data["components"])
+    ):
+        raise CPUPoolError("Invalid CPU pool component state")
+    return frozenset(data["components"])
+
+
+def record_component_install(name: str) -> None:
+    """Persist ownership intent before installing an absent component."""
+    if name not in ("microceph", "microovn"):
+        raise CPUPoolError(f"Invalid CPU pool component: {name}")
+    pending = pending_component_installs() | {name}
+    path = _component_installs_path()
+    write_json_atomic(
+        path, {"schema_version": 1, "components": sorted(pending)}, overwrite=path.exists()
+    )
+    _sync_state_directory()
+
+
+def clear_component_installs() -> None:
+    """Clear component install intents after the CPU plan is verified."""
+    path = _component_installs_path()
+    pending_component_installs()
+    if path.exists():
+        try:
+            path.unlink()
+        except OSError as exc:
+            raise CPUPoolError(f"Cannot remove CPU pool component state: {exc}") from exc
+        _sync_state_directory()
+
+
+def _write_transaction(data: dict, *, create: bool = False) -> None:
+    path = _journal_path()
+    if path.is_symlink():
+        raise CPUPoolError(f"CPU pool transaction state is a symlink: {path}")
+    write_json_atomic(path, data, overwrite=not create)
+    _sync_state_directory()
+
+
+def _remove_transaction() -> None:
+    try:
+        _journal_path().unlink()
+    except OSError as exc:
+        raise CPUPoolError(f"Cannot remove CPU pool transaction state: {exc}") from exc
+    _sync_state_directory()
+
+
+def recover_interrupted_setup(*, allow_rollback: bool = True) -> None:
+    """Finish or roll back an initial setup interrupted between host changes."""
+    try:
+        _recover_interrupted_setup(allow_rollback=allow_rollback)
+    except OSError as exc:
+        raise CPUPoolError(f"Cannot recover interrupted CPU setup: {exc}") from exc
+
+
+def _recover_interrupted_setup(*, allow_rollback: bool) -> None:
+    path = _journal_path()
+    if path.is_symlink():
+        raise CPUPoolError(f"CPU pool transaction state is a symlink: {path}")
+    if not path.exists():
+        return
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CPUPoolError(f"Cannot read CPU pool transaction state: {exc}") from exc
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        raise CPUPoolError("Invalid CPU pool transaction state")
+    plan = monitor_plan_from_data(data.get("plan"))
+    specs = {spec[1]: spec for spec in _pool_specs(plan)}
+    groups = data.get("groups")
+    dropins = data.get("dropins")
+    token = data.get("transaction_id")
+    if (
+        not isinstance(token, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", token)
+        or not isinstance(groups, list)
+        or not isinstance(dropins, list)
+        or any(not isinstance(group, str) or group not in specs for group in groups + dropins)
+        or len(groups) != len(set(groups))
+        or len(dropins) != len(set(dropins))
+        or not set(groups) <= set(dropins)
+        or type(data.get("lxd_option")) is not bool
+        or type(data.get("lxd_stopping")) is not bool
+    ):
+        raise CPUPoolError("Invalid controls in CPU pool transaction state")
+    masks = _monitor_irq_masks(data.get("irq_masks"))
+
+    if _PLAN_PATH.is_symlink():
+        raise CPUPoolError(f"CPU pool plan is a symlink: {_PLAN_PATH}")
+    if _PLAN_PATH.exists():
+        recorded = read_monitor_plan(_PLAN_PATH)
+        if replace(recorded, irq_masks=None) != plan:
+            raise CPUPoolError("Verified CPU pool plan differs from interrupted transaction")
+        recorded_masks = {mask.irq: mask for mask in recorded.irq_masks or ()}
+        if recorded.irq_masks is None or set(recorded_masks) != {mask.irq for mask in masks}:
+            raise CPUPoolError("Verified IRQ policy differs from interrupted transaction")
+        for mask in masks:
+            actual = recorded_masks[mask.irq]
+            if _parse_ids(actual.previous, "recorded IRQ affinity") != _parse_ids(
+                mask.previous, "transaction IRQ affinity"
+            ) or _parse_ids(actual.requested, "recorded IRQ affinity") != _parse_ids(
+                mask.requested, "transaction IRQ affinity"
+            ):
+                raise CPUPoolError("Verified IRQ policy differs from interrupted transaction")
+        if not verify_existing_setup():
+            raise CPUPoolError("The verified CPU pool plan disappeared during recovery")
+        _remove_transaction()
+        return
+    if not allow_rollback:
+        raise CPUPoolError("Interrupted CPU setup on an initialized host requires maintenance")
+
+    if groups and snap.quota_changes_pending():
+        raise CPUPoolError("Snap quota changes are still in progress; recovery will retry")
+    existing = snap.quota_groups() if dropins else frozenset()
+    for group in dropins:
+        dropin = _dropin_path(group)
+        temporary = dropin.parent / f".microcloud-cpu-pool-{token}.tmp"
+        if dropin.parent.is_symlink() or dropin.is_symlink() or temporary.is_symlink():
+            raise CPUPoolError(f"Refusing to recover symlinked drop-in {dropin}")
+        if dropin.exists() and dropin.read_text() != _dropin_contents(specs[group][4]):
+            raise CPUPoolError(f"Refusing to remove changed drop-in {dropin}")
+        if group in existing:
+            if group not in groups:
+                raise CPUPoolError(f"Unowned quota group {group} appeared during recovery")
+            if not dropin.exists() or not snap.quota_group_matches(
+                group, specs[group][2], specs[group][3]
+            ):
+                raise CPUPoolError(f"Cannot safely recover quota group {group}")
+
+    lxd_affected = data["lxd_option"] or "lxdcpu" in groups or data["lxd_stopping"]
+    option = ""
+    if lxd_affected:
+        option = _lxd_option()
+        planned = specs["lxdcpu"][3]
+        if option and (
+            not data["lxd_option"]
+            or _parse_ids(option, "LXD snap option") != _parse_ids(planned, "planned LXD CPUs")
+        ):
+            raise CPUPoolError("LXD snap cpus option changed outside this setup")
+        active = True
+        if data["lxd_stopping"]:
+            state = _run(
+                [
+                    "systemctl",
+                    "show",
+                    "--property=ActiveState",
+                    "--value",
+                    "snap.lxd.daemon.service",
+                ]
+            )
+            if state not in ("active", "activating", "inactive", "failed"):
+                raise CPUPoolError(f"Cannot safely recover LXD while its service is {state!r}")
+            active = state in ("active", "activating")
+        if active:
+            _run(["lxd", "waitready", "--timeout=120"], timeout=150)
+            _check_lxd_no_workloads()
+        if not data["lxd_stopping"]:
+            data["lxd_stopping"] = True
+            _write_transaction(data)
+
+    if masks:
+        assignments, _ = _irq_assignments(plan)
+        if set(assignments) != {mask.irq for mask in masks} or any(
+            _parse_ids(assignments[mask.irq], f"IRQ {mask.irq} planned affinity")
+            != _parse_ids(mask.requested, f"IRQ {mask.irq} saved affinity")
+            for mask in masks
+        ):
+            raise CPUPoolError("IRQ assignments changed; cannot safely recover")
+        restore_irq_policy(IRQPolicyState(masks, ()))
+        for mask in masks:
+            affinity = _irq_affinity_path(mask.irq, "smp_affinity_list")
+            if _read_irq_ids(affinity, str(affinity)) != _parse_ids(
+                mask.previous, f"IRQ {mask.irq} previous affinity"
+            ):
+                raise CPUPoolError(f"IRQ {mask.irq} affinity was not restored")
+
+    if lxd_affected:
+        _run(["systemctl", "stop", "snap.lxd.daemon.service"])
+        scope = "snap.lxd.cpu-pool.scope"
+        if _run(["systemctl", "show", "--property=LoadState", "--value", scope]) != "not-found":
+            _run(["systemctl", "stop", scope])
+        if option:
+            _run(["snap", "unset", "lxd", "cpus"], timeout=120)
+        if _lxd_option():
+            raise CPUPoolError("LXD cpus option was not restored")
+
+    for group in reversed(groups):
+        if group in existing:
+            _run(["snap", "remove-quota", group], timeout=120)
+            if group in snap.quota_groups():
+                raise CPUPoolError(f"Quota group {group} was not removed")
+    for group in reversed(dropins):
+        dropin = _dropin_path(group)
+        temporary = dropin.parent / f".microcloud-cpu-pool-{token}.tmp"
+        try:
+            dropin.unlink(missing_ok=True)
+            temporary.unlink(missing_ok=True)
+            if dropin.parent.is_dir() and not any(dropin.parent.iterdir()):
+                dropin.parent.rmdir()
+        except OSError as exc:
+            raise CPUPoolError(f"Cannot remove CPU pool drop-in {dropin}: {exc}") from exc
+    if dropins:
+        _run(["systemctl", "daemon-reload"])
+    if lxd_affected:
+        _run(["systemctl", "start", "snap.lxd.daemon.service"], timeout=120)
+        _run(["lxd", "waitready", "--timeout=120"], timeout=150)
+        _check_lxd_safe_for_setup()
+    _remove_transaction()
+
+
 def recover_initial_setup() -> None:
-    """Retry rollback of quota operations whose outcome was not yet known."""
+    """Recover interrupted setup and retry unresolved quota rollback."""
+    recover_interrupted_setup()
+    _recover_pending_quota()
+
+
+def _recover_pending_quota() -> None:
     path = _recovery_path()
     if path.is_symlink():
         raise CPUPoolError(f"CPU pool recovery state is a symlink: {path}")
@@ -1323,14 +1595,34 @@ def apply_initial_setup(plan: cpu_planner.CPUPlan) -> None:
     irq_state: IRQPolicyState | None = None
     irq_original: dict[int, frozenset[int]] | None = None
     lxd_option_attempted = False
+    transaction = {
+        "schema_version": 1,
+        "transaction_id": uuid.uuid4().hex,
+        "plan": monitor_plan_data(plan),
+        "groups": [],
+        "dropins": [],
+        "lxd_option": False,
+        "lxd_stopping": False,
+        "irq_masks": [],
+    }
+    _write_transaction(transaction, create=True)
+
+    def record_intent(kind: str, group: str) -> None:
+        transaction[kind].append(group)
+        _write_transaction(transaction)
+
     try:
         apply(
             plan,
             created_dropins=created_dropins,
             attempted_groups=attempted_groups,
             uncertain_groups=uncertain_groups,
+            journal=record_intent,
+            transaction_id=transaction["transaction_id"],
         )
         _run(["lxd", "waitready", "--timeout=120"], timeout=150)
+        transaction["lxd_option"] = True
+        _write_transaction(transaction)
         lxd_option_attempted = True
         _run(["snap", "set", "lxd", f"cpus={lxd_cpus}"], timeout=120)
         _run(["systemctl", "restart", "snap.lxd.daemon.service"], timeout=120)
@@ -1343,7 +1635,23 @@ def apply_initial_setup(plan: cpu_planner.CPUPlan) -> None:
             irq: _read_irq_ids(_irq_affinity_path(irq, "smp_affinity_list"), f"IRQ {irq} affinity")
             for irq in assignments
         }
-        irq_state = apply_irq_policy(plan)
+        original_irq_state = IRQPolicyState(
+            tuple(
+                IRQMask(
+                    irq,
+                    _format_ids(tuple(sorted(irq_original[irq])), f"IRQ {irq} original affinity"),
+                    requested,
+                    False,
+                )
+                for irq, requested in sorted(assignments.items())
+            ),
+            (),
+        )
+        transaction["irq_masks"] = [
+            asdict(replace(mask, applied=True)) for mask in original_irq_state.masks
+        ]
+        _write_transaction(transaction)
+        irq_state = apply_irq_policy(plan, original_irq_state)
         checked_irq = verify_irq_policy(plan, irq_state)
         irq_check = check_irq_policy(plan, checked_irq.masks)
         if irq_check.errors:
@@ -1420,7 +1728,16 @@ def apply_initial_setup(plan: cpu_planner.CPUPlan) -> None:
             except CPUPoolError as error:
                 errors.append(f"cannot record quota recovery: {error}")
         lxd_affected = lxd_option_attempted or "lxdcpu" in attempted_groups
+        lxd_recovery_recorded = True
         if lxd_affected:
+            transaction["lxd_stopping"] = True
+            try:
+                _write_transaction(transaction)
+            except CPUPoolError as error:
+                errors.append(f"record LXD recovery: {error}")
+                lxd_recovery_recorded = False
+
+        if lxd_affected and lxd_recovery_recorded:
             rollback("stop LXD", lambda: _run(["systemctl", "stop", "snap.lxd.daemon.service"]))
 
             def stop_lxd_scope() -> None:
@@ -1448,6 +1765,8 @@ def apply_initial_setup(plan: cpu_planner.CPUPlan) -> None:
             path = _dropin_path(group)
 
             def remove_group(group: str = group, path: Path = path) -> None:
+                if group == "lxdcpu" and not lxd_recovery_recorded:
+                    raise CPUPoolError("LXD recovery could not be recorded")
                 if group not in snap.quota_groups():
                     return
                 spec = next(spec for spec in _pool_specs(plan) if spec[1] == group)
@@ -1479,7 +1798,7 @@ def apply_initial_setup(plan: cpu_planner.CPUPlan) -> None:
             rollback(f"remove drop-in {path}", remove_dropin)
         if created_dropins:
             rollback("reload systemd", lambda: _run(["systemctl", "daemon-reload"]))
-        if lxd_affected:
+        if lxd_affected and lxd_recovery_recorded:
             rollback(
                 "restart LXD",
                 lambda: _run(["systemctl", "start", "snap.lxd.daemon.service"], timeout=120),
@@ -1495,7 +1814,21 @@ def apply_initial_setup(plan: cpu_planner.CPUPlan) -> None:
                     raise CPUPoolError("LXD still reports a CPU pool")
 
             rollback("verify restored LXD option", verify_option)
-        if pending_recovery:
-            rollback("quota recovery will retry", recover_initial_setup)
+        if pending_recovery and lxd_recovery_recorded:
+            rollback("quota recovery will retry", _recover_pending_quota)
+        for group in transaction["dropins"]:
+
+            def remove_temporary(group: str = group) -> None:
+                path = _dropin_path(group).parent / (
+                    f".microcloud-cpu-pool-{transaction['transaction_id']}.tmp"
+                )
+                if path.is_symlink():
+                    raise CPUPoolError(f"Refusing to remove symlinked temporary file {path}")
+                path.unlink(missing_ok=True)
+
+            rollback(f"remove temporary drop-in for {group}", remove_temporary)
+        if not errors:
+            rollback("remove transaction state", _remove_transaction)
         suffix = f"; recovery incomplete: {'; '.join(errors)}" if errors else ""
         raise CPUPoolError(f"CPU pool setup failed: {exc}{suffix}") from exc
+    _remove_transaction()

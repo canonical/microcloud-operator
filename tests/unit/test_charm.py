@@ -1656,8 +1656,50 @@ def test_cpu_setup_missing_verified_plan_blocks_later_hook(monkeypatch):
     apply.assert_called_once()
 
 
+def test_cpu_setup_retries_interrupted_recovery_before_install(monkeypatch):
+    import ops
+    import ops.testing
+
+    import cpu_pool
+    from charm import MicroCloudCharm
+
+    recovered = [False]
+    installs = []
+
+    def recover():
+        if not recovered[0]:
+            raise cpu_pool.CPUPoolError("Interrupted CPU setup requires recovery")
+
+    def reconcile(charm):
+        try:
+            charm._ensure_host_cpu_setup(
+                {"lxd": "6/stable"},
+                {"ovn_uplink_interface": "", "storage_ceph_paths": []},
+                lambda channels: installs.append(channels),
+            )
+        except cpu_pool.CPUPoolError as exc:
+            charm.unit.status = ops.BlockedStatus(str(exc))
+        else:
+            charm.unit.status = ops.ActiveStatus()
+
+    monkeypatch.setattr(MicroCloudCharm, "_reconcile", reconcile)
+    monkeypatch.setattr(MicroCloudCharm, "_bgp_uplinks", lambda self: [])
+    monkeypatch.setattr(UnitNetwork, "binding_network", lambda self, binding: None)
+    monkeypatch.setattr(cpu_pool, "ensure_monitor", lambda *args: None)
+    monkeypatch.setattr(cpu_pool, "recover_initial_setup", recover)
+    monkeypatch.setattr(cpu_pool, "verify_recorded_setup", lambda *args: True)
+    ctx = ops.testing.Context(MicroCloudCharm)
+    first = ctx.run(ctx.on.config_changed(), ops.testing.State())
+    assert isinstance(first.unit_status, ops.testing.BlockedStatus)
+    assert not installs
+    recovered[0] = True
+    second = ctx.run(ctx.on.update_status(), first)
+    assert isinstance(second.unit_status, ops.testing.ActiveStatus)
+    assert installs == [{"lxd": "6/stable"}]
+
+
 @pytest.mark.parametrize("failure", ["install", "install_after", "apply"])
-def test_cpu_setup_retries_charm_owned_components_across_hooks(monkeypatch, failure):
+def test_cpu_setup_retries_charm_owned_components_across_hooks(tmp_path, monkeypatch, failure):
     import ops
     import ops.testing
 
@@ -1665,6 +1707,7 @@ def test_cpu_setup_retries_charm_owned_components_across_hooks(monkeypatch, fail
     import snap
     from charm import MicroCloudCharm
 
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
     channels = {"lxd": "6/stable", "microceph": "tentacle/stable", "microovn": "26.03/stable"}
     installed = {}
     attempts = []
@@ -1718,6 +1761,61 @@ def test_cpu_setup_retries_charm_owned_components_across_hooks(monkeypatch, fail
     second = ctx.run(ctx.on.config_changed(), first)
     assert isinstance(second.unit_status, ops.testing.ActiveStatus)
     assert attempts.count("microceph") == 2
+
+
+@pytest.mark.parametrize("installed_before_interrupt", [False, True])
+def test_cpu_setup_recovers_component_install_after_hook_interruption(
+    tmp_path, monkeypatch, installed_before_interrupt
+):
+    import cpu_pool
+    import snap
+    from charm import MicroCloudCharm
+
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    monkeypatch.setattr(cpu_pool, "ensure_monitor", lambda *args: None)
+    monkeypatch.setattr(cpu_pool, "verify_recorded_setup", lambda *args: False)
+    monkeypatch.setattr(cpu_pool, "apply_initial_setup", lambda plan: None)
+    topology = object()
+    monkeypatch.setattr("cpu_planner.collect_host_topology", lambda **kwargs: topology)
+    monkeypatch.setattr("cpu_planner.validated_cpu_plan", lambda *args, **kwargs: object())
+    monkeypatch.setattr(snap, "is_installed", lambda name: False)
+    monkeypatch.setattr(snap, "check_component_uninitialized", lambda name: None)
+    installed = {}
+    identity = {"revision": "1", "install-date": "now", "tracking-channel": "stable", "config": {}}
+    monkeypatch.setattr(snap, "component_install_identity", lambda name: installed.get(name))
+    holds = []
+    monkeypatch.setattr(snap, "hold", lambda name: holds.append(name))
+    attempts = []
+
+    def install_component(name, channel):
+        attempts.append(name)
+        if len(attempts) == 1:
+            if installed_before_interrupt:
+                installed[name] = identity
+            raise KeyboardInterrupt
+        installed[name] = identity
+
+    monkeypatch.setattr(snap, "install", install_component)
+
+    def charm_stub():
+        stub = MagicMock(spec=MicroCloudCharm)
+        stub.unit.name = "microcloud/0"
+        stub._stored = SimpleNamespace(cpu_setup_owned_snaps={}, cpu_setup_complete=False)
+        stub._network = MagicMock(spec=UnitNetwork)
+        stub._network.binding_network.return_value = None
+        stub._bgp_uplinks.return_value = []
+        return stub
+
+    channels = {"lxd": "6/stable", "microceph": "stable"}
+    system = {"ovn_uplink_interface": "", "storage_ceph_paths": []}
+    with pytest.raises(KeyboardInterrupt):
+        MicroCloudCharm._ensure_host_cpu_setup(charm_stub(), channels, system, lambda _: None)
+    assert cpu_pool.pending_component_installs() == {"microceph"}
+
+    MicroCloudCharm._ensure_host_cpu_setup(charm_stub(), channels, system, lambda _: None)
+    assert len(attempts) == (1 if installed_before_interrupt else 2)
+    assert holds == ["microceph"]
+    assert not cpu_pool.pending_component_installs()
 
 
 @pytest.mark.parametrize("change", ["preexisting", "replaced", "removed"])
