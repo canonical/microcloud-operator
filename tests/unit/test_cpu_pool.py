@@ -144,6 +144,46 @@ def test_initial_setup_intent_rejects_symlink(tmp_path, monkeypatch):
         cpu_pool.record_initial_setup_intent()
 
 
+@pytest.mark.parametrize(
+    "contents,removed",
+    [("original", True), ("updated", True), ("external", False), ("symlink", False)],
+)
+def test_live_cleanup_preserves_external_dropin(tmp_path, monkeypatch, contents, removed):
+    from tests.integration import test_cpu_pool
+
+    dropin = tmp_path / "slice.d" / "test.conf"
+    dropin.parent.mkdir()
+    if contents == "symlink":
+        dropin.symlink_to(tmp_path / "missing")
+    else:
+        dropin.write_text(contents)
+    monkeypatch.setattr(cpu_pool, "_dropin_path", lambda name: dropin)
+    monkeypatch.setattr(test_cpu_pool, "_unit_active", lambda unit: False)
+    monkeypatch.setattr(test_cpu_pool, "_configured_lxd_cpu_pool", lambda: "")
+    monkeypatch.setattr(test_cpu_pool, "_lxd_cpu_pool", lambda: "")
+    monkeypatch.setattr(test_cpu_pool.snap, "quota_groups", lambda: frozenset())
+
+    def run(*args, **kwargs):
+        if args[:2] == ("lxc", "list"):
+            return "[]"
+        if args[:2] == ("systemctl", "show"):
+            return "LoadState=loaded\nActiveState=inactive"
+        return "active" if args[:2] == ("systemctl", "is-active") else ""
+
+    monkeypatch.setattr(test_cpu_pool, "_run", run)
+
+    if removed:
+        test_cpu_pool._cleanup_lxd_cpu_test("original", "2,3", "updated")
+        assert not dropin.exists()
+    else:
+        with pytest.raises(AssertionError, match="refusing to remove changed drop-in"):
+            test_cpu_pool._cleanup_lxd_cpu_test("original", "2,3", "updated")
+        if contents == "symlink":
+            assert dropin.is_symlink()
+        else:
+            assert dropin.read_text() == "external"
+
+
 def _irq_plan():
     plan = _plan()
     constraints = replace(
