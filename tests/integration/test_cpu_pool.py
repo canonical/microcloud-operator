@@ -144,7 +144,7 @@ def _unit_active(unit: str) -> bool:
     return result.returncode == 0 and result.stdout.strip() == "active"
 
 
-def _cleanup_lxd_cpu_test(expected_dropin: str) -> None:
+def _cleanup_lxd_cpu_test(expected_dropin: str, *other_expected_dropins: str) -> None:
     errors: list[str] = []
 
     def attempt(description: str, action: Callable[[], object]) -> None:
@@ -183,7 +183,7 @@ def _cleanup_lxd_cpu_test(expected_dropin: str) -> None:
     dropin = cpu_pool._dropin_path("lxdcpu")
     if dropin.exists():
         try:
-            if dropin.read_text() != expected_dropin:
+            if dropin.read_text() not in (expected_dropin, *other_expected_dropins):
                 errors.append(f"refusing to remove changed drop-in {dropin}")
             else:
                 dropin.unlink()
@@ -349,6 +349,7 @@ def test_apply_and_complete_maintenance_live(tmp_path, monkeypatch) -> None:
     plan = cpu_planner.allocate_cpu_pools(topology, profile, components=frozenset({"lxd"}))
     pool = next(pool for pool in plan.pools if pool.name == "lxd")
     expected_dropin = cpu_pool._dropin_contents(",".join(map(str, pool.memory_nodes)))
+    proposed_dropins = []
     monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
 
     try:
@@ -363,6 +364,10 @@ def test_apply_and_complete_maintenance_live(tmp_path, monkeypatch) -> None:
         monkeypatch.setattr(cpu_planner, "_CPU_PROFILES", (changed_profile,))
         proposed = cpu_pool.replan(frozenset({"lxd"}), (), ())
         assert cpu_pool._pool_specs(proposed) != cpu_pool._pool_specs(plan)
+        proposed_pool = next(pool for pool in proposed.pools if pool.name == "lxd")
+        proposed_dropins.append(
+            cpu_pool._dropin_contents(",".join(map(str, proposed_pool.memory_nodes)))
+        )
 
         pending = cpu_pool.apply_maintenance(frozenset({"lxd"}), (), ())
         assert pending.profile_name == changed_profile.name
@@ -376,6 +381,125 @@ def test_apply_and_complete_maintenance_live(tmp_path, monkeypatch) -> None:
         assert cpu_pool.complete_maintenance(frozenset({"lxd"}), (), ())
         assert json.loads(cpu_pool._PLAN_PATH.read_text())["setup_state"] == "verified"
         assert not cpu_pool.maintenance_pending()
+    finally:
+        _cleanup_lxd_cpu_test(expected_dropin, *proposed_dropins)
+
+
+@pytest.mark.parametrize("failure", ["partial", "interrupted"])
+def test_maintenance_recovers_after_partial_apply_live(tmp_path, monkeypatch, failure) -> None:
+    _live_enabled("CPU_POOL_APPLY_LIVE")
+    _live_enabled("CPU_POOL_MAINTENANCE_LIVE")
+    _preflight_lxd_cpu_test()
+    components = frozenset({"lxd"})
+    topology = cpu_planner.collect_host_topology(
+        osd_devices=(), ovn_devices=(), reserved_cpus=frozenset()
+    )
+    profile = replace(
+        _test_profile(topology),
+        architecture={"x86_64": "amd64", "aarch64": "arm64"}.get(
+            topology.architecture, topology.architecture
+        ),
+        validated_components=(components,),
+    )
+    monkeypatch.setattr(cpu_planner, "_CPU_PROFILES", (profile,))
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    plan = cpu_planner.allocate_cpu_pools(topology, profile, components=components)
+    pool = next(pool for pool in plan.pools if pool.name == "lxd")
+    expected_dropin = cpu_pool._dropin_contents(",".join(map(str, pool.memory_nodes)))
+    proposed_dropins = []
+    set_quotas = cpu_pool._set_maintenance_quotas
+
+    def fail_after_quota(specs):
+        set_quotas(specs)
+        if failure == "interrupted":
+            os.kill(os.getpid(), signal.SIGKILL)
+        raise cpu_pool.CPUPoolError("injected partial maintenance failure")
+
+    try:
+        cpu_pool.apply_initial_setup(plan)
+        changed_profile = replace(
+            profile,
+            groups=tuple(
+                replace(requirement, percent=25) if requirement.name == "lxd" else requirement
+                for requirement in profile.groups
+            ),
+        )
+        monkeypatch.setattr(cpu_planner, "_CPU_PROFILES", (changed_profile,))
+        proposed = cpu_pool.replan(components, (), ())
+        assert cpu_pool._pool_specs(proposed) != cpu_pool._pool_specs(plan)
+        proposed_pool = next(pool for pool in proposed.pools if pool.name == "lxd")
+        proposed_dropins.append(
+            cpu_pool._dropin_contents(",".join(map(str, proposed_pool.memory_nodes)))
+        )
+
+        if failure == "partial":
+            with monkeypatch.context() as patch:
+                patch.setattr(cpu_pool, "_set_maintenance_quotas", fail_after_quota)
+                with pytest.raises(cpu_pool.CPUPoolError, match="injected partial"):
+                    cpu_pool.apply_maintenance(components, (), ())
+        else:
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    cpu_pool._set_maintenance_quotas = fail_after_quota
+                    cpu_pool.apply_maintenance(components, (), ())
+                except BaseException:
+                    traceback.print_exc()
+                    os._exit(70)
+                os._exit(71)
+            _, status = os.waitpid(pid, 0)
+            assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL, status
+
+        assert cpu_pool.maintenance_pending()
+        assert not _unit_active("snap.lxd.daemon.service")
+        assert cpu_pool_monitor.check_once(cpu_pool._PLAN_PATH)["state"] == "error"
+        cpu_pool.apply_maintenance(components, (), ())
+        assert cpu_pool_monitor.check_once(cpu_pool._PLAN_PATH)["state"] == "error"
+        _run("systemctl", "start", "snap.lxd.daemon.service")
+        _run("/snap/bin/lxd", "waitready", "--timeout=120", timeout=150)
+        assert cpu_pool.complete_maintenance(components, (), ())
+        assert cpu_pool.verify_recorded_setup(components, (), ())
+        assert not cpu_pool.maintenance_pending()
+    finally:
+        _cleanup_lxd_cpu_test(expected_dropin, *proposed_dropins)
+
+
+def test_maintenance_refuses_changed_owned_control_live(tmp_path, monkeypatch) -> None:
+    _live_enabled("CPU_POOL_APPLY_LIVE")
+    _live_enabled("CPU_POOL_MAINTENANCE_LIVE")
+    _preflight_lxd_cpu_test()
+    components = frozenset({"lxd"})
+    topology = cpu_planner.collect_host_topology(
+        osd_devices=(), ovn_devices=(), reserved_cpus=frozenset()
+    )
+    profile = replace(
+        _test_profile(topology),
+        architecture={"x86_64": "amd64", "aarch64": "arm64"}.get(
+            topology.architecture, topology.architecture
+        ),
+        validated_components=(components,),
+    )
+    monkeypatch.setattr(cpu_planner, "_CPU_PROFILES", (profile,))
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    plan = cpu_planner.allocate_cpu_pools(topology, profile, components=components)
+    pool = next(pool for pool in plan.pools if pool.name == "lxd")
+    expected_dropin = cpu_pool._dropin_contents(",".join(map(str, pool.memory_nodes)))
+    path = cpu_pool._dropin_path("lxdcpu")
+
+    try:
+        cpu_pool.apply_initial_setup(plan)
+        original_option = _configured_lxd_cpu_pool()
+        conflicting_contents = expected_dropin + "# external change\n"
+        path.write_text(conflicting_contents)
+        try:
+            with pytest.raises(cpu_pool.CPUPoolError, match="ownership"):
+                cpu_pool.apply_maintenance(components, (), ())
+            assert path.read_text() == conflicting_contents
+            assert _configured_lxd_cpu_pool() == original_option
+            assert _unit_active("snap.lxd.daemon.service")
+            assert not cpu_pool.maintenance_pending()
+        finally:
+            path.write_text(expected_dropin)
     finally:
         _cleanup_lxd_cpu_test(expected_dropin)
 

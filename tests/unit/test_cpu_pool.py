@@ -125,6 +125,35 @@ def test_initial_setup_intent_rejects_symlink(tmp_path, monkeypatch):
         cpu_pool.record_initial_setup_intent()
 
 
+@pytest.mark.parametrize(
+    "contents,removed", [("original", True), ("updated", True), ("external", False)]
+)
+def test_live_cleanup_preserves_external_dropin(tmp_path, monkeypatch, contents, removed):
+    from tests.integration import test_cpu_pool
+
+    dropin = tmp_path / "slice.d" / "test.conf"
+    dropin.parent.mkdir()
+    dropin.write_text(contents)
+    monkeypatch.setattr(cpu_pool, "_dropin_path", lambda name: dropin)
+    monkeypatch.setattr(test_cpu_pool, "_unit_active", lambda unit: False)
+    monkeypatch.setattr(test_cpu_pool, "_configured_lxd_cpu_pool", lambda: "")
+    monkeypatch.setattr(test_cpu_pool, "_lxd_cpu_pool", lambda: "")
+    monkeypatch.setattr(test_cpu_pool.snap, "quota_groups", lambda: frozenset())
+    monkeypatch.setattr(
+        test_cpu_pool,
+        "_run",
+        lambda *args, **kwargs: "active" if args[:2] == ("systemctl", "is-active") else "",
+    )
+
+    if removed:
+        test_cpu_pool._cleanup_lxd_cpu_test("original", "updated")
+        assert not dropin.exists()
+    else:
+        with pytest.raises(AssertionError, match="refusing to remove changed drop-in"):
+            test_cpu_pool._cleanup_lxd_cpu_test("original", "updated")
+        assert dropin.read_text() == "external"
+
+
 def _irq_plan():
     plan = _plan()
     constraints = replace(
