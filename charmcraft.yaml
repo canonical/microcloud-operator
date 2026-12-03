@@ -198,6 +198,15 @@ config:
         endpoint and joins the cluster. Cannot change once the cluster has
         formed.
 
+    enable-host-cpu-pools:
+      type: boolean
+      default: false
+      description: >
+        Enable validated host CPU pool planning and enforcement for new units.
+        Set this before deployment. Existing unmanaged clusters cannot opt in,
+        and turning it off does not remove or stop managing an applied or
+        interrupted policy.
+
     # ------------------------------------------------------------------
     # Snap channels (deployment mode only)
     # ------------------------------------------------------------------

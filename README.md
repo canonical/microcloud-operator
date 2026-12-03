@@ -14,6 +14,19 @@ Run `juju deploy <charm> --config orchestrator=true`.
 
 The application with `orchestrator=true` starts the MicroCloud cluster. Without it, units wait for an `orchestrator` relation and never form a cluster of their own.
 
+## Host CPU pools
+
+Host CPU pool planning and enforcement is disabled by default. To enable it,
+set `enable-host-cpu-pools=true` when deploying each application that should
+manage CPU pools. The host and component combination must have a validated
+profile; otherwise the unit blocks before joining.
+
+The option applies only to new units. It cannot enable CPU pools on an
+existing unmanaged member or after an unmanaged unit has started installing.
+Turning it off does not remove an existing policy or stop the charm from
+managing it. If setup has changed the host, the unit continues or recovers
+that setup; otherwise it returns to normal deployment.
+
 ## Orchestrator and member applications
 
 A Juju application has one architecture and one hardware profile. To add machines of another architecture or profile to the same MicroCloud, deploy them as a *member* application and relate it to the *orchestrator* application:
