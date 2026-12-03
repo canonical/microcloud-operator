@@ -385,10 +385,16 @@ class MicroCloudCharm(ops.CharmBase):
 
         if initialized:
             try:
+                cpu_pool.recover_interrupted_setup(allow_rollback=False)
                 verified = cpu_pool.verify_existing_setup()
                 if not verified and self._stored.cpu_setup_complete is True:
                     raise cpu_pool.CPUPoolError("The verified CPU pool plan is missing")
+                if not verified and cpu_pool.pending_component_installs():
+                    raise cpu_pool.CPUPoolError(
+                        "Interrupted CPU setup on an initialized host requires maintenance"
+                    )
                 if verified:
+                    cpu_pool.clear_component_installs()
                     self._stored.cpu_setup_complete = True
                     cpu_pool.ensure_monitor(self.unit.name, self.charm_dir)
             except (cpu_pool.CPUPoolError, cpu_planner.CPUPlannerError, snap.SnapError) as exc:
@@ -995,6 +1001,8 @@ class MicroCloudCharm(ops.CharmBase):
                 devices.update(interface.name for interface in network.interfaces)
         nics = tuple(sorted(devices))
         if cpu_pool.verify_recorded_setup(components, osds, nics):
+            cpu_pool.clear_component_installs()
+            self._stored.cpu_setup_owned_snaps = {}
             self._stored.cpu_setup_complete = True
             install(channels)
             if not cpu_pool.verify_recorded_setup(components, osds, nics):
@@ -1009,6 +1017,12 @@ class MicroCloudCharm(ops.CharmBase):
         if snap.is_installed("lxd"):
             cpu_pool.check_initial_controls(plan)
         owned = self._stored.cpu_setup_owned_snaps
+        pending_installs = cpu_pool.pending_component_installs()
+        if pending_installs - components:
+            raise cpu_pool.CPUPoolError("Components changed during an interrupted CPU setup")
+        for component in pending_installs:
+            if component not in owned:
+                owned[component] = {"pending": True}
         existing_components = set()
         for component in ("microceph", "microovn"):
             if component not in components:
@@ -1029,6 +1043,7 @@ class MicroCloudCharm(ops.CharmBase):
         for name, channel in channels.items():
             is_component = name in ("microceph", "microovn") and name in components
             if is_component and name not in existing_components:
+                cpu_pool.record_component_install(name)
                 owned[name] = {"pending": True}
                 snap.install(name, channel)
             else:
@@ -1038,7 +1053,7 @@ class MicroCloudCharm(ops.CharmBase):
                 if identity is None:
                     raise cpu_pool.CPUPoolError(f"Installation of {name} did not complete")
                 owned[name] = identity
-                if name not in existing_components:
+                if name not in existing_components or name in pending_installs:
                     snap.hold(name)
                 snap.check_component_uninitialized(name)
         current = cpu_planner.collect_host_topology(
@@ -1049,6 +1064,7 @@ class MicroCloudCharm(ops.CharmBase):
                 "Host CPU topology or constraints changed during snap install"
             )
         cpu_pool.apply_initial_setup(plan)
+        cpu_pool.clear_component_installs()
         self._stored.cpu_setup_owned_snaps = {}
         self._stored.cpu_setup_complete = True
 

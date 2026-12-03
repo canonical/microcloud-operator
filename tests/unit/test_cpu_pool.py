@@ -371,7 +371,9 @@ def test_initial_setup_does_not_remove_changed_quota_on_rollback(tmp_path, monke
     commands = []
     monkeypatch.setattr(cpu_pool, "_run", lambda command, **kwargs: commands.append(command) or "")
 
-    def apply(plan, *, created_dropins, attempted_groups, uncertain_groups):
+    def apply(
+        plan, *, created_dropins, attempted_groups, uncertain_groups, journal, transaction_id
+    ):
         path = cpu_pool._dropin_path("lxdcpu")
         path.parent.mkdir(parents=True)
         path.write_text(cpu_pool._dropin_contents("0"))
@@ -562,7 +564,7 @@ def test_initial_setup_reports_irq_restore_failure(tmp_path, monkeypatch, during
         (cpu_pool_irq.IRQMask(42, "0", "1", True, ("controller",)),), ()
     )
 
-    def apply_irqs(plan):
+    def apply_irqs(plan, previous=None):
         affinity.write_text("1\n")
         if during_apply:
             raise cpu_pool.CPUPoolError("injected IRQ apply failure")
@@ -616,6 +618,277 @@ def test_initial_setup_waits_for_lxd_after_removing_created_quota(tmp_path, monk
     assert "recovery incomplete" not in str(error.value)
     assert ["systemctl", "start", "snap.lxd.daemon.service"] in commands
     assert ["lxd", "waitready", "--timeout=120"] in commands
+
+
+@pytest.mark.parametrize("interrupt", ["dropin", "quota", "option", "irq", "rollback", "plan"])
+def test_interrupted_initial_setup_recovers(tmp_path, monkeypatch, interrupt):
+    plan = _plan()
+    plan = replace(plan, pools=tuple(p for p in plan.pools if p.name in ("housekeeping", "lxd")))
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path / "systemd")
+    monkeypatch.setattr(cpu_pool, "check_initial_controls", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "_check_lxd_no_workloads", lambda: None)
+    monkeypatch.setattr(cpu_pool, "_check_lxd_safe_for_setup", lambda: None)
+    monkeypatch.setattr(cpu_pool, "verify", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "_verify_quota_groups", lambda plan: None)
+    monkeypatch.setattr(cpu_pool, "_verify_lxd_option", lambda cpus: None)
+    monkeypatch.setattr(cpu_pool, "_collect_applied_topology", lambda plan: plan.topology)
+    monkeypatch.setattr(cpu_pool_irq, "_check_irq_managers", lambda: None)
+    monkeypatch.setattr(cpu_pool_irq, "_read_default_irq_affinity", lambda: frozenset(range(8)))
+    inventory = cpu_pool_irq.IRQInventory(
+        (cpu_pool_irq.IRQAssignment(42, "6,7", ("controller",)),), ()
+    )
+    monkeypatch.setattr(cpu_pool_irq, "_irq_inventory", lambda plan: inventory)
+    irq_dir = tmp_path / "irq" / "42"
+    irq_dir.mkdir(parents=True)
+    affinity = irq_dir / "smp_affinity_list"
+    affinity.write_text("0-7\n")
+    (irq_dir / "effective_affinity_list").write_text("6-7\n")
+    monkeypatch.setattr(cpu_pool_irq, "_IRQ_ROOT", irq_dir.parent)
+    groups = set()
+    option = [""]
+    service = ["active"]
+    fired = [False]
+    monkeypatch.setattr(cpu_pool.snap, "quota_groups", lambda: frozenset(groups))
+    monkeypatch.setattr(cpu_pool.snap, "quota_changes_pending", lambda: False)
+    monkeypatch.setattr(cpu_pool.snap, "quota_group_matches", lambda *args: True)
+    monkeypatch.setattr(cpu_pool, "_lxd_option", lambda: option[0])
+
+    def run(command, **kwargs):
+        if "--property=ActiveState" in command:
+            return service[0]
+        if command[:3] == ["snap", "set", "lxd"]:
+            option[0] = command[3].removeprefix("cpus=")
+            if interrupt == "option" and not fired[0]:
+                fired[0] = True
+                raise KeyboardInterrupt
+        elif command[:3] == ["snap", "unset", "lxd"]:
+            option[0] = ""
+        elif command[:2] == ["snap", "remove-quota"]:
+            groups.remove(command[2])
+        elif command[:2] == ["systemctl", "stop"] and command[-1] == "snap.lxd.daemon.service":
+            service[0] = "inactive"
+            if interrupt == "rollback" and not fired[0]:
+                fired[0] = True
+                raise KeyboardInterrupt
+        elif command[:2] == ["systemctl", "start"]:
+            service[0] = "active"
+        return "not-found" if "--property=LoadState" in command else ""
+
+    def create(group, name, cpus):
+        groups.add(group)
+        if interrupt == "quota" and not fired[0]:
+            fired[0] = True
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(cpu_pool, "_run", run)
+    monkeypatch.setattr(cpu_pool.snap, "create_cpu_set_quota", create)
+    real_link = os.link
+
+    def link(source, destination):
+        real_link(source, destination)
+        if interrupt == "dropin" and destination == cpu_pool._dropin_path("lxdcpu"):
+            fired[0] = True
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(cpu_pool.os, "link", link)
+    real_irq_write = cpu_pool_irq._write_irq_affinity
+
+    def write_irq(irq, cpus):
+        real_irq_write(irq, cpus)
+        if interrupt == "irq" and not fired[0]:
+            fired[0] = True
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(cpu_pool_irq, "_write_irq_affinity", write_irq)
+    real_write_json = cpu_pool.write_json_atomic
+
+    def write_json(path, data, **kwargs):
+        real_write_json(path, data, **kwargs)
+        if interrupt == "plan" and path == cpu_pool._PLAN_PATH:
+            fired[0] = True
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(cpu_pool, "write_json_atomic", write_json)
+    if interrupt == "rollback":
+        monkeypatch.setattr(
+            cpu_pool,
+            "verify",
+            lambda plan: (_ for _ in ()).throw(cpu_pool.CPUPoolError("injected failure")),
+        )
+
+    with pytest.raises(KeyboardInterrupt):
+        cpu_pool.apply_initial_setup(plan)
+    assert fired[0]
+    assert cpu_pool._journal_path().exists()
+    if interrupt == "plan":
+        monkeypatch.setattr(cpu_pool, "verify_existing_setup", lambda: True)
+
+    cpu_pool.recover_initial_setup()
+    assert not cpu_pool._journal_path().exists()
+    if interrupt == "plan":
+        assert cpu_pool._PLAN_PATH.exists()
+        assert groups == {"lxdcpu"}
+        assert option[0] == "2,3"
+        assert affinity.read_text().strip() == "6,7"
+    else:
+        assert not cpu_pool._PLAN_PATH.exists()
+        assert not groups
+        assert not option[0]
+        assert cpu_pool._parse_ids(affinity.read_text().strip(), "restored IRQ") == frozenset(
+            range(8)
+        )
+        assert service[0] == "active"
+        assert not cpu_pool._dropin_path("lxdcpu").exists()
+        if cpu_pool._dropin_path("lxdcpu").parent.exists():
+            assert not list(cpu_pool._dropin_path("lxdcpu").parent.iterdir())
+    cpu_pool.recover_initial_setup()
+
+
+def test_interrupted_setup_does_not_change_initialized_host(tmp_path, monkeypatch):
+    plan = _plan()
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    transaction = {
+        "schema_version": 1,
+        "transaction_id": "a" * 32,
+        "plan": cpu_pool.monitor_plan_data(plan),
+        "groups": [],
+        "dropins": [],
+        "lxd_option": False,
+        "lxd_stopping": False,
+        "irq_masks": [],
+    }
+    cpu_pool._write_transaction(transaction, create=True)
+    with pytest.raises(cpu_pool.CPUPoolError, match="initialized host requires maintenance"):
+        cpu_pool.recover_interrupted_setup(allow_rollback=False)
+    assert cpu_pool._journal_path().exists()
+
+
+def test_interrupted_setup_does_not_accept_different_recorded_irq_state(tmp_path, monkeypatch):
+    plan = _plan()
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    transaction = {
+        "schema_version": 1,
+        "transaction_id": "a" * 32,
+        "plan": cpu_pool.monitor_plan_data(plan),
+        "groups": [],
+        "dropins": [],
+        "lxd_option": True,
+        "lxd_stopping": False,
+        "irq_masks": [
+            {
+                "irq": 42,
+                "previous": "0",
+                "requested": "6,7",
+                "applied": True,
+                "sources": ["controller"],
+                "settle_until": None,
+            }
+        ],
+    }
+    cpu_pool._write_transaction(transaction, create=True)
+    state = cpu_pool_irq.IRQPolicyState(
+        (cpu_pool_irq.IRQMask(42, "1", "6,7", True, ("controller",)),), ()
+    )
+    cpu_pool.write_json_atomic(cpu_pool._PLAN_PATH, cpu_pool.monitor_plan_data(plan, state))
+    with pytest.raises(cpu_pool.CPUPoolError, match="IRQ policy differs"):
+        cpu_pool.recover_initial_setup()
+    assert cpu_pool._journal_path().exists()
+
+
+def test_recovery_rechecks_running_lxd_after_interrupted_rollback(tmp_path, monkeypatch):
+    plan = _plan()
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    transaction = {
+        "schema_version": 1,
+        "transaction_id": "a" * 32,
+        "plan": cpu_pool.monitor_plan_data(plan),
+        "groups": [],
+        "dropins": [],
+        "lxd_option": True,
+        "lxd_stopping": True,
+        "irq_masks": [],
+    }
+    cpu_pool._write_transaction(transaction, create=True)
+    monkeypatch.setattr(cpu_pool, "_lxd_option", lambda: "")
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        return "active" if "--property=ActiveState" in command else ""
+
+    def refuse():
+        raise cpu_pool.CPUPoolError("LXD has instances")
+
+    monkeypatch.setattr(cpu_pool, "_run", run)
+    monkeypatch.setattr(cpu_pool, "_check_lxd_no_workloads", refuse)
+    with pytest.raises(cpu_pool.CPUPoolError, match="LXD has instances"):
+        cpu_pool.recover_initial_setup()
+    assert cpu_pool._journal_path().exists()
+    assert not any(command[:2] == ["systemctl", "stop"] for command in commands)
+
+
+@pytest.mark.parametrize(
+    "conflict", ["pending", "quota", "unexpected-quota", "dropin", "irq", "identity"]
+)
+def test_interrupted_setup_preserves_conflicting_controls(tmp_path, monkeypatch, conflict):
+    plan = _plan()
+    plan = replace(plan, pools=tuple(p for p in plan.pools if p.name in ("housekeeping", "lxd")))
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path / "systemd")
+    monkeypatch.setattr(cpu_pool.snap, "quota_changes_pending", lambda: conflict == "pending")
+    monkeypatch.setattr(cpu_pool.snap, "quota_groups", lambda: frozenset({"lxdcpu"}))
+    monkeypatch.setattr(cpu_pool.snap, "quota_group_matches", lambda *args: conflict != "quota")
+    inventory = cpu_pool_irq.IRQInventory(
+        (
+            cpu_pool_irq.IRQAssignment(
+                42, "6,7", ("replacement" if conflict == "identity" else "controller",)
+            ),
+        ),
+        (),
+    )
+    monkeypatch.setattr(cpu_pool_irq, "_irq_inventory", lambda plan: inventory)
+    monkeypatch.setattr(cpu_pool_irq, "_check_irq_managers", lambda: None)
+    irq_dir = tmp_path / "irq" / "42"
+    irq_dir.mkdir(parents=True)
+    affinity = irq_dir / "smp_affinity_list"
+    affinity.write_text("3\n" if conflict == "irq" else "0\n")
+    monkeypatch.setattr(cpu_pool_irq, "_IRQ_ROOT", irq_dir.parent)
+    dropin = cpu_pool._dropin_path("lxdcpu")
+    dropin.parent.mkdir(parents=True)
+    dropin.write_text("changed" if conflict == "dropin" else cpu_pool._dropin_contents("0"))
+    transaction = {
+        "schema_version": 1,
+        "transaction_id": "a" * 32,
+        "plan": cpu_pool.monitor_plan_data(plan),
+        "groups": [] if conflict == "unexpected-quota" else ["lxdcpu"],
+        "dropins": ["lxdcpu"],
+        "lxd_option": False,
+        "lxd_stopping": False,
+        "irq_masks": [
+            {
+                "irq": 42,
+                "previous": "0",
+                "requested": "6,7",
+                "applied": True,
+                "sources": ["controller"],
+                "settle_until": None,
+            }
+        ],
+    }
+    cpu_pool._write_transaction(transaction, create=True)
+    commands = []
+    monkeypatch.setattr(cpu_pool, "_lxd_option", lambda: "")
+    monkeypatch.setattr(cpu_pool, "_check_lxd_no_workloads", lambda: None)
+    monkeypatch.setattr(cpu_pool, "_run", lambda command, **kwargs: commands.append(command) or "")
+
+    with pytest.raises(cpu_pool.CPUPoolError):
+        cpu_pool.recover_initial_setup()
+    assert cpu_pool._journal_path().exists()
+    assert dropin.exists()
+    assert not any(
+        command[:2] in (["systemctl", "stop"], ["snap", "remove-quota"]) for command in commands
+    )
 
 
 def _prepare_verification(

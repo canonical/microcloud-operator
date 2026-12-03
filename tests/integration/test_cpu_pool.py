@@ -28,7 +28,9 @@ from __future__ import annotations
 import errno
 import json
 import os
+import signal
 import subprocess
+import traceback
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -425,6 +427,149 @@ def test_initial_cpu_setup_retries_unresolved_quota_rollback_live(tmp_path, monk
         assert not cpu_pool._dropin_path("lxdcpu").exists()
     finally:
         _cleanup_lxd_cpu_test(expected_dropin, _lxd_cpu_set(plan))
+
+
+@pytest.mark.parametrize("interrupt", ["quota", "lxd-option", "irq", "recovery", "verified"])
+def test_interrupted_initial_cpu_setup_live(tmp_path, monkeypatch, interrupt) -> None:
+    _live_enabled("CPU_POOL_APPLY_LIVE")
+    if interrupt == "irq":
+        _live_enabled("CPU_POOL_IRQ_LIVE")
+    _preflight_lxd_cpu_test()
+    topology = cpu_planner.collect_host_topology(
+        osd_devices=(), ovn_devices=(), reserved_cpus=frozenset()
+    )
+    device = os.environ.get("CPU_POOL_IRQ_DEVICE", "").strip()
+    if interrupt == "irq":
+        assert device, "Set CPU_POOL_IRQ_DEVICE to an IRQ-capable network interface"
+        assert len(topology.constraints.online_nodes) == 1, "Requires a single NUMA node"
+        topology = replace(
+            topology,
+            ovn_devices=(
+                cpu_planner.Device(device, next(iter(topology.constraints.online_nodes))),
+            ),
+        )
+    plan = _test_plan(topology, frozenset({"lxd"}))
+    assignments = cpu_pool_irq._irq_inventory(plan).by_irq()
+    original_irqs = {
+        irq: cpu_pool_irq._read_irq_ids(
+            cpu_pool_irq._irq_affinity_path(irq, "smp_affinity_list"), f"IRQ {irq} affinity"
+        )
+        for irq in assignments
+    }
+    if interrupt == "irq" and not any(
+        original_irqs[irq]
+        != cpu_pool._parse_ids(assignment.requested, f"IRQ {irq} planned affinity")
+        for irq, assignment in assignments.items()
+    ):
+        pytest.skip("No IRQ requires an affinity change")
+    pool = next(pool for pool in plan.pools if pool.name == "lxd")
+    expected_dropin = cpu_pool._dropin_contents(",".join(map(str, pool.memory_nodes)))
+    monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
+    if interrupt == "irq":
+
+        def collect_applied(plan):
+            current = cpu_planner.collect_host_topology(
+                osd_devices=(),
+                ovn_devices=(),
+                reserved_cpus=frozenset(),
+                owned_cgroups=cpu_pool._owned_cgroups(plan),
+            )
+            return replace(current, ovn_devices=topology.ovn_devices)
+
+        monkeypatch.setattr(cpu_pool, "_collect_applied_topology", collect_applied)
+
+    try:
+        pid = os.fork()
+        if pid == 0:
+            try:
+
+                def terminate():
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+                if interrupt == "quota":
+                    real_create = snap.create_cpu_set_quota
+
+                    def create_then_interrupt(*args):
+                        real_create(*args)
+                        terminate()
+
+                    snap.create_cpu_set_quota = create_then_interrupt
+                elif interrupt in ("lxd-option", "recovery"):
+                    real_run = cpu_pool._run
+
+                    def set_then_interrupt(command, **kwargs):
+                        result = real_run(command, **kwargs)
+                        if command[:3] == ["snap", "set", "lxd"]:
+                            terminate()
+                        return result
+
+                    cpu_pool._run = set_then_interrupt
+                elif interrupt == "irq":
+                    real_write = cpu_pool_irq._write_irq_affinity
+
+                    def write_then_interrupt(irq, affinity):
+                        real_write(irq, affinity)
+                        terminate()
+
+                    cpu_pool_irq._write_irq_affinity = write_then_interrupt
+                else:
+                    real_write_json = cpu_pool.write_json_atomic
+
+                    def persist_then_interrupt(path, data, **kwargs):
+                        real_write_json(path, data, **kwargs)
+                        if path == cpu_pool._PLAN_PATH:
+                            terminate()
+
+                    cpu_pool.write_json_atomic = persist_then_interrupt
+                cpu_pool.apply_initial_setup(plan)
+            except BaseException:
+                traceback.print_exc()
+                os._exit(70)
+            os._exit(71)
+
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL, status
+        assert cpu_pool._journal_path().exists()
+        if interrupt == "recovery":
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    real_run = cpu_pool._run
+
+                    def remove_then_interrupt(command, **kwargs):
+                        result = real_run(command, **kwargs)
+                        if command[:2] == ["snap", "remove-quota"]:
+                            os.kill(os.getpid(), signal.SIGKILL)
+                        return result
+
+                    cpu_pool._run = remove_then_interrupt
+                    cpu_pool.recover_initial_setup()
+                except BaseException:
+                    traceback.print_exc()
+                    os._exit(70)
+                os._exit(71)
+            _, status = os.waitpid(pid, 0)
+            assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL, status
+            assert cpu_pool._journal_path().exists()
+        cpu_pool.recover_initial_setup()
+        assert not cpu_pool._journal_path().exists()
+        if interrupt == "verified":
+            assert cpu_pool.verify_recorded_setup(frozenset({"lxd"}), (), ())
+        else:
+            assert not cpu_pool._PLAN_PATH.exists()
+            assert not _configured_lxd_cpu_pool()
+            assert not _lxd_cpu_pool()
+            assert "lxdcpu" not in snap.quota_groups()
+            for irq, original in original_irqs.items():
+                path = cpu_pool_irq._irq_affinity_path(irq, "smp_affinity_list")
+                assert cpu_pool_irq._read_irq_ids(path, str(path)) == original
+        cpu_pool.recover_initial_setup()
+    finally:
+        try:
+            if cpu_pool._journal_path().exists():
+                cpu_pool.recover_initial_setup()
+        finally:
+            _cleanup_lxd_cpu_test(expected_dropin, _lxd_cpu_set(plan))
 
 
 @pytest.mark.parametrize("case", ["success", "unsteerable", "rollback"])
