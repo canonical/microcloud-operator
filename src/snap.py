@@ -11,6 +11,7 @@ holds refreshes to avoid uncoordinated auto-updates.
 import http.client
 import json
 import logging
+import re
 import socket
 import subprocess
 from collections.abc import Mapping
@@ -58,6 +59,47 @@ _SNAPD_SOCKET = "/run/snapd.socket"
 
 class SnapError(Exception):
     """Raised when a snap operation fails."""
+
+
+def set_cpu_set_quota(group: str, snap_name: str, cpu_set: str) -> None:
+    """Add ``snap_name`` to a quota group with the requested CPU set."""
+    if not re.fullmatch(r"[a-z][a-z0-9-]*", group) or not re.fullmatch(
+        r"[a-z][a-z0-9-]*", snap_name
+    ):
+        raise SnapError("Invalid snap quota group or snap name")
+
+    cpu_ids = set()
+    for item in cpu_set.split(","):
+        if not re.fullmatch(r"[0-9]+", item):
+            raise SnapError(f"Invalid CPU set: {cpu_set!r}")
+        cpu_id = int(item)
+        if cpu_id in cpu_ids:
+            raise SnapError(f"Invalid CPU set: {cpu_set!r}")
+        cpu_ids.add(cpu_id)
+
+    if not cpu_ids:
+        raise SnapError("CPU set cannot be empty")
+
+    _run(["snap", "set-quota", f"--cpu-set={cpu_set}", group, snap_name])
+
+
+def quota_groups() -> frozenset[str]:
+    """Return all snapd quota group names."""
+    try:
+        body = _get_json(_SNAPD_SOCKET, "/v2/quotas")
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise SnapError(f"Cannot read snap quota groups: {exc}") from exc
+    groups = body.get("result") if isinstance(body, dict) else None
+    if not isinstance(groups, list):
+        raise SnapError("Cannot read snap quota groups: unexpected response from snapd")
+
+    names = set()
+    for group in groups:
+        name = group.get("group-name") if isinstance(group, dict) else None
+        if not isinstance(name, str) or not name:
+            raise SnapError("Cannot read snap quota groups: invalid group in response")
+        names.add(name)
+    return frozenset(names)
 
 
 def _run(cmd: list[str]) -> str:

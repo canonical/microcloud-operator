@@ -1,0 +1,12 @@
+[Unit]
+Description=MicroCloud host CPU pool monitor for Juju unit %i
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /var/lib/juju/agents/unit-%i/charm/src/cpu_pool_monitor.py
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
