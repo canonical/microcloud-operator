@@ -19,13 +19,121 @@ The application with `orchestrator=true` starts the MicroCloud cluster. Without 
 Host CPU pool planning and enforcement is disabled by default. To enable it,
 set `enable-host-cpu-pools=true` when deploying each application that should
 manage CPU pools. The host and component combination must have a validated
-profile; otherwise the unit blocks before joining.
+profile; otherwise the unit blocks before joining. 
+
+For example, to opt in a new application once a matching profile is available:
+
+```sh
+juju deploy <charm> microcloud --config orchestrator=true \
+    --config enable-host-cpu-pools=true
+```
 
 The option applies only to new units. It cannot enable CPU pools on an
 existing unmanaged member or after an unmanaged unit has started installing.
 Turning it off does not remove an existing policy or stop the charm from
-managing it. If setup has changed the host, the unit continues or recovers
-that setup; otherwise it returns to normal deployment.
+managing it.
+
+### Planning and enforcement
+
+The charm selects an internal, versioned profile from the host's architecture,
+CPU model and topology, and the enabled components. It assigns whole physical
+cores, including their sibling threads, to LXD, the enabled MicroCeph and
+MicroOVN services, and host housekeeping. It considers NUMA and device locality
+and shared caches. The charm does not accept a user-supplied CPU allocation.
+Unsupported hardware, unvalidated profiles, insufficient eligible CPUs and
+incomplete topology block setup.
+
+The host needs cgroup v2, snapd CPU-set quota group support, and systemd 261
+or a verified backport of `CPUSetPartition=`. LXD must support its `cpus` snap
+option and the `server_cpu_pool` API extension. Existing unowned CPU controls
+or conflicting IRQ managers such as `irqbalance` and `tuned` block setup rather
+than being overwritten.
+
+For each enabled snap, the charm creates a CPU-set quota group and a systemd
+slice drop-in that makes the group a root CPU partition. These partitions
+protect the assigned CPUs from processes outside them while valid. The charm
+also restricts each snap group's memory allocations to the NUMA nodes in its
+plan and steers supported storage and network device IRQs toward local
+housekeeping CPUs. It configures LXD's `cpus` snap option and verifies the
+accepted pool, effective CPU and memory-node sets, partition validity and
+service membership before publishing readiness. Initial setup can restart
+snap services before the unit joins the cluster.
+
+### Inspect CPU pool status
+
+Check the unit status and, after a charm-managed plan has been established,
+run the `status` action:
+
+```sh
+juju status microcloud
+juju run microcloud/0 status
+```
+
+The action reports `cpu-pool-monitor-state`, its check time, errors and
+warnings, and a proposed plan when available. It reports `unverified` if the
+monitor status cannot be read or is stale. The recorded plan, including the
+profile, pools, NUMA allocations and topology snapshot, is on the unit at
+`/var/lib/microcloud/cpu-pool-plan.json`. The monitor's latest result is at
+`/run/microcloud/cpu-pool-status.json`. For example:
+
+```sh
+juju ssh microcloud/0 'sudo cat /var/lib/microcloud/cpu-pool-plan.json'
+juju ssh microcloud/0 'sudo cat /run/microcloud/cpu-pool-status.json'
+juju ssh microcloud/0 'sudo journalctl -u microcloud-cpu-pool-monitor@microcloud-0.service -n 50 --no-pager'
+juju debug-log --include microcloud/0
+```
+
+The monitor checks the boundaries and IRQ policy every 10 seconds. Detection
+is not instantaneous. If enforcement or topology no longer matches the plan,
+the charm blocks the unit and may report a proposed replan. It does not remove
+the member from the cluster or automatically apply a new plan on a running
+host.
+
+With a `cos-agent` relation, the monitor exposes
+`microcloud_host_cpu_plan_valid`: `1` for a recent successful check and `0`
+for a failed, missing or stale check. The charm provides alerts for an invalid
+plan and an unavailable monitor. See the unit and monitor logs for details.
+
+### Reconfigure or recover a CPU plan
+
+CPU pools cannot be reconfigured live. To apply a changed plan, follow the
+cluster's maintenance procedure and keep workloads evacuated until the
+unit and cluster are healthy:
+
+1. Evacuate the member and stop all LXD instances on it, across all projects.
+   Leave the LXD daemon running so the action can verify the instance inventory.
+2. When safe for the cluster, stop the MicroCeph and MicroOVN services on
+   the member if those components are enabled. Stop any other running LXD
+   snap services, but leave the LXD daemon running. Record which services
+   need to be restarted.
+3. Run the action on the unit:
+
+   ```sh
+   juju run --wait=10m microcloud/0 apply-cpu-plan
+   ```
+
+   The action checks the stopped services, instance inventory and ownership
+   of the controls. It stops the LXD daemon and applies the plan. On success
+   it reports `applied-awaiting-service-restart`.
+4. Restart the required services, including the LXD daemon, while keeping
+   workloads evacuated and instances stopped. To start the LXD daemon:
+
+   ```sh
+   juju ssh microcloud/0 'sudo systemctl start snap.lxd.daemon.service'
+   ```
+
+   Wait for reconciliation, then check that the unit is active, the `status`
+   action reports `cpu-pool-monitor-state: ok`, and the recorded plan has
+   `setup_state: verified`. Return the member to service only after cluster
+   health checks also pass.
+
+If maintenance fails or is interrupted, keep the host out of service, resolve
+the reported problem and rerun `apply-cpu-plan`. If applying CPU controls 
+fails during initial setup, the
+charm attempts to restore its CPU and IRQ changes and reports any incomplete
+recovery. Keep CPU pools enabled so a subsequent hook can recover interrupted
+setup. Do not remove the charm's state or controls to bypass a reported
+conflict.
 
 ## Orchestrator and member applications
 
