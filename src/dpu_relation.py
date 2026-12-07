@@ -15,7 +15,7 @@ member it belongs to), ``address`` (its agent's address) and, once it has
 joined, ``joined``.
 
 Each MicroCloud unit publishes ``member`` (its LXD member name),
-``cluster-address`` (its address on the ``cluster`` binding, which LXD
+``cluster-address`` (its selected cluster address, which LXD
 advertises in join tokens and the DPU agents accept LXD from) and ``tokens``: a JSON object that maps each DPU unit
 waiting to join to the ID of a secret holding its join token.
 

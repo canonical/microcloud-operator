@@ -11,10 +11,12 @@ from typing import Any
 import ops
 import yaml
 
+import loopback
 import microcloud
 
 # The option that gives each space's /64 where its addresses sit on "lo".
 NETWORK_OPTIONS = {
+    "microcloud-internal": "microcloud-internal-network",
     "ceph-public": "ceph-public-network",
     "ceph-internal": "ceph-internal-network",
     "ovn-underlay": "ovn-underlay-network",
@@ -75,9 +77,13 @@ class UnitNetwork:
     def __init__(self, model: ops.Model, config: Mapping[str, Any]) -> None:
         self._model = model
         self._config = config
+        self._selected: dict[ipaddress.IPv6Network, ipaddress.IPv6Address] = {}
 
     def bind_address(self) -> str:
-        """Return this unit's bind address for the peer relation."""
+        """Return the MicroCloud session address for this unit."""
+        internal = self.configured_network("microcloud-internal")
+        if internal is not None:
+            return str(self._selected.get(internal, ""))
         return self.space_bind_address("cluster")
 
     def binding_network(self, binding_name: str) -> ops.Network | None:
@@ -115,7 +121,7 @@ class UnitNetwork:
 
         A Ceph space's option may instead be a /56 pool; its slot-0 /64 is
         returned. None also covers a value that is neither, which
-        ``network_options_problem`` reports.
+        ``resolve_service_networks`` reports.
         """
         raw = str(self._config.get(NETWORK_OPTIONS.get(binding_name, ""), "")).strip()
         if not raw:
@@ -132,26 +138,35 @@ class UnitNetwork:
             return None
         return network
 
-    def network_options_problem(self) -> str | None:
+    def resolve_service_networks(self) -> str | None:
         """Return a problem if a space's network option cannot be used.
 
-        Each option must be an IPv6 /64 (a Ceph one may be a /56 pool), and
-        this unit's cluster address must be IPv6, since its host part is what
-        the addresses are derived from.
-        A unit with no cluster address yet has nothing to report.
+        In provisioned mode, read the installed addresses once per reconcile.
+        The management address does not participate in their selection.
         """
-        configured = False
+        self._selected = {}
+        networks = []
         for binding_name, option in NETWORK_OPTIONS.items():
             raw = str(self._config.get(option, "")).strip()
             if not raw:
                 continue
-            if self.configured_network(binding_name) is None:
+            network = self.configured_network(binding_name)
+            if network is None:
                 accepted = "/64 or /56" if binding_name in POOL_BINDINGS else "/64"
                 return f"{option}: {raw!r} is not an IPv6 {accepted}"
-            configured = True
+            networks.append(network)
+
+        if self._config.get("preconfigured-service-addresses", False):
+            try:
+                self._selected = loopback.select_provisioned(networks)
+            except loopback.LoopbackError as exc:
+                return str(exc)
+            return None
+        if self._config.get("microcloud-internal-network"):
+            return "microcloud-internal-network requires preconfigured-service-addresses=true"
 
         address = self.bind_address()
-        if not configured or not address:
+        if not networks or not address:
             return None
         try:
             ipaddress.IPv6Address(address)
@@ -162,25 +177,24 @@ class UnitNetwork:
     def space_address(self, binding_name: str) -> str:
         """Return this unit's address in the given space, if any.
 
-        With the space's network option set, this is that /64 with the host
-        part of the unit's cluster address: the space has no interface, so the
-        address sits on "lo" and no binding can report it. Otherwise it is the
-        binding's address.
+        A configured prefix selects a service /128 on loopback. Otherwise use
+        the address from the Juju binding.
         """
         network = self.configured_network(binding_name)
         if network is None:
             return self.space_bind_address(binding_name)
+        if self._config.get("preconfigured-service-addresses", False):
+            return str(self._selected.get(network, ""))
         try:
             source = ipaddress.IPv6Address(self.bind_address())
         except ValueError:
             return ""
         return str(derive_address(network, source))
 
-    def derived_addresses(self) -> dict[ipaddress.IPv6Network, ipaddress.IPv6Address]:
-        """Return this unit's derived address in each network that has its option set.
-
-        Empty until the unit has an IPv6 cluster address to derive from.
-        """
+    def service_addresses(self) -> dict[ipaddress.IPv6Network, ipaddress.IPv6Address]:
+        """Return this unit's selected or charm-managed service addresses."""
+        if self._config.get("preconfigured-service-addresses", False):
+            return self._selected
         try:
             source = ipaddress.IPv6Address(self.bind_address())
         except ValueError:

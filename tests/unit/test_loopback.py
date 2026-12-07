@@ -175,3 +175,18 @@ class TestReachable:
         error = subprocess.CalledProcessError(1, ["ping"], stderr="")
         with patch("loopback.subprocess.run", side_effect=error):
             assert not loopback.reachable("fd2b:5d1a:7c93:3:0:1:0:5", "fd2b:5d1a:7c93:3:0:1:0:6")
+
+
+@pytest.mark.parametrize(
+    ("interfaces", "error"),
+    [
+        ({"lo": []}, "found 0"),
+        ({"lo": [str(PUBLIC_ADDRESS), "fd2b:5d1a:7c93:3::8"]}, "found 2"),
+        ({"eth0": [str(PUBLIC_ADDRESS)]}, "must be a /128 on lo"),
+    ],
+)
+def test_provisioned_address_must_be_unique_on_loopback(interfaces, error, ip):
+    ip.links = _links(**interfaces)
+    with pytest.raises(loopback.LoopbackError, match=error):
+        loopback.select_provisioned([CEPH_PUBLIC])
+    assert len(ip.calls) == 1

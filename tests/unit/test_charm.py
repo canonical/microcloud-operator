@@ -23,6 +23,7 @@ def _charm_stub():
     from charm import MicroCloudCharm
 
     stub = MagicMock(spec=MicroCloudCharm)
+    stub.config = {}
     stub._stored.transient_since = 0.0
     stub._reconcile_unit.side_effect = lambda: MicroCloudCharm._reconcile_unit(stub)
     stub._problem_status.side_effect = lambda problem: MicroCloudCharm._problem_status(
@@ -715,7 +716,7 @@ class TestUnreachablePeer:
 
         stub = _charm_stub()
         stub._network = MagicMock(spec=UnitNetwork)
-        stub._network.derived_addresses.return_value = {
+        stub._network.service_addresses.return_value = {
             ipaddress.IPv6Network(network): ipaddress.IPv6Address(address)
             for network, address in derived.items()
         }
@@ -732,7 +733,7 @@ class TestUnreachablePeer:
 
         return PeerSystem(name=name, address="fd00:2::9", loopback_addresses=addresses)
 
-    def test_nothing_to_wait_for_without_derived_addresses(self):
+    def test_nothing_to_wait_for_without_service_addresses(self):
         waiting, reachable = self._check({}, [self._system("node1", {self.NETWORK: "fd00:3::2"})])
         assert waiting is None
         reachable.assert_not_called()
@@ -838,7 +839,7 @@ class TestEnsureBGP:
         stub = _charm_stub()
         stub.config = config
         stub._network = MagicMock(spec=UnitNetwork)
-        stub._network.derived_addresses.return_value = derived
+        stub._network.service_addresses.return_value = derived
         stub._bgp_uplinks.side_effect = lambda: MicroCloudCharm._bgp_uplinks(stub)
         return stub
 
@@ -1145,8 +1146,8 @@ class TestHeldStatus:
         stub._status_held = False
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.ovn_uplink_interface.return_value = ("", None)
-        stub._network.network_options_problem.return_value = None
-        stub._network.derived_addresses.return_value = {}
+        stub._network.resolve_service_networks.return_value = None
+        stub._network.service_addresses.return_value = {}
         stub._ensure_bgp.return_value = None
         stub._bgp_uplinks.return_value = []
         stub._storage_local_path.return_value = ""
@@ -1175,7 +1176,7 @@ class TestHeldStatus:
         stub = _charm_stub()
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.ovn_uplink_interface.return_value = ("", None)
-        stub._network.network_options_problem.return_value = (
+        stub._network.resolve_service_networks.return_value = (
             "ceph-public-network: '10.0.0.0/24' is not an IPv6 /64 or /56"
         )
         stub._coordinator = MagicMock()
@@ -1187,6 +1188,30 @@ class TestHeldStatus:
         )
         stub._coordinator.publish_identity.assert_not_called()
 
+    def test_preconfigured_addresses_pass_to_peers_without_writing_loopback(self):
+        from charm import MicroCloudCharm
+
+        stub = _charm_stub()
+        stub.config = {"preconfigured-service-addresses": True}
+        stub._network = MagicMock(spec=UnitNetwork)
+        stub._coordinator = MagicMock()
+        stub._network.ovn_uplink_interface.return_value = ("", None)
+        stub._network.resolve_service_networks.return_value = None
+        stub._network.service_addresses.return_value = {"fd00:101::/64": "fd00:101::cafe"}
+        stub._network.bind_address.return_value = "fd00:101::cafe"
+        stub._storage_ceph_paths.return_value = ([], None)
+        stub._check_cluster_mode.return_value = "Awaiting cluster"
+        with (
+            patch("charm.loopback.ensure") as ensure,
+            patch("charm.bgp.installed", return_value=False),
+            patch("charm.microcloud.is_initialized", return_value=False),
+        ):
+            MicroCloudCharm._reconcile(stub)
+        ensure.assert_not_called()
+        published = stub._coordinator.publish_identity.call_args.kwargs
+        assert published["loopback_addresses"] == {"fd00:101::/64": "fd00:101::cafe"}
+        assert published["address"] == "fd00:101::cafe"
+
     def test_a_loopback_problem_blocks(self):
         import ops
 
@@ -1195,7 +1220,7 @@ class TestHeldStatus:
         stub = _charm_stub()
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.ovn_uplink_interface.return_value = ("", None)
-        stub._network.network_options_problem.return_value = None
+        stub._network.resolve_service_networks.return_value = None
         stub._coordinator = MagicMock()
 
         with patch("charm.loopback.ensure", return_value="Cannot put addresses on lo: boom"):
@@ -1210,8 +1235,8 @@ class TestHeldStatus:
         stub._status_held = False
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.ovn_uplink_interface.return_value = ("", None)
-        stub._network.network_options_problem.return_value = None
-        stub._network.derived_addresses.return_value = {}
+        stub._network.resolve_service_networks.return_value = None
+        stub._network.service_addresses.return_value = {}
         stub._ensure_bgp.return_value = None
         stub._bgp_uplinks.return_value = []
         stub._storage_local_path.return_value = ""
@@ -1630,8 +1655,8 @@ class TestGrowCharm:
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.bind_address.return_value = "10.0.0.1"
         stub._network.ovn_uplink_interface.return_value = ("", None)
-        stub._network.network_options_problem.return_value = None
-        stub._network.derived_addresses.return_value = {}
+        stub._network.resolve_service_networks.return_value = None
+        stub._network.service_addresses.return_value = {}
         stub._ensure_bgp.return_value = None
         stub._bgp_uplinks.return_value = []
         stub._storage_local_path.return_value = ""
@@ -2883,8 +2908,8 @@ class TestFailureDomains:
         stub._status_held = False
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.ovn_uplink_interface.return_value = ("", None)
-        stub._network.network_options_problem.return_value = None
-        stub._network.derived_addresses.return_value = {}
+        stub._network.resolve_service_networks.return_value = None
+        stub._network.service_addresses.return_value = {}
         stub._ensure_bgp.return_value = None
         stub._bgp_uplinks.return_value = []
         stub._storage_local_path.return_value = ""
@@ -3115,8 +3140,8 @@ class TestFailureDomains:
         stub._status_held = False
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.ovn_uplink_interface.return_value = ("", None)
-        stub._network.network_options_problem.return_value = None
-        stub._network.derived_addresses.return_value = {}
+        stub._network.resolve_service_networks.return_value = None
+        stub._network.service_addresses.return_value = {}
         stub._ensure_bgp.return_value = None
         stub._bgp_uplinks.return_value = []
         stub._storage_local_path.return_value = ""
@@ -4165,6 +4190,33 @@ class TestDPUs:
         with patch.object(lxd_cluster, "own_name", return_value="node-1"):
             assert MicroCloudCharm._reconcile_dpus(stub) is None
         stub._dpus.reconcile.assert_called_once_with("node-1", "fd2b:5d1a:7c93:101::10")
+
+    def test_pairs_dpus_with_the_provisioned_cluster_address(self):
+        import lxd_cluster
+        from charm import MicroCloudCharm
+
+        stub = self._stub()
+        model = MagicMock(spec=ops.Model)
+        model.get_binding.return_value.network.bind_address = "10.0.0.1"
+        stub._network = UnitNetwork(
+            model,
+            {
+                "preconfigured-service-addresses": True,
+                "microcloud-internal-network": "fd00:101::/64",
+            },
+        )
+        address = "fd00:101::cafe"
+        lo = {
+            "ifname": "lo",
+            "addr_info": [
+                {"family": "inet6", "scope": "global", "local": address, "prefixlen": 128}
+            ],
+        }
+        with patch("loopback._run", return_value=json.dumps([lo])):
+            assert stub._network.resolve_service_networks() is None
+        with patch.object(lxd_cluster, "own_name", return_value="node-1"):
+            assert MicroCloudCharm._reconcile_dpus(stub) is None
+        stub._dpus.reconcile.assert_called_once_with("node-1", address)
 
     def test_an_lxd_error_does_not_block_the_unit(self):
         import lxd_cluster

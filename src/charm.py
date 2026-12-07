@@ -378,18 +378,19 @@ class MicroCloudCharm(ops.CharmBase):
             self.unit.status = self._problem_status(problem)
             return
 
-        problem = self._network.network_options_problem()
+        problem = self._network.resolve_service_networks()
         if problem:
             self.unit.status = self._problem_status(problem)
             return
 
         # Before anything names these addresses: MicroCloud looks for them on
         # the host when it reads the preseed.
-        derived = self._network.derived_addresses()
-        problem = loopback.ensure(derived)
-        if problem:
-            self.unit.status = self._problem_status(problem)
-            return
+        addresses = self._network.service_addresses()
+        if not self.config.get("preconfigured-service-addresses", False):
+            problem = loopback.ensure(addresses)
+            if problem:
+                self.unit.status = self._problem_status(problem)
+                return
 
         # On every hook once the snap is in: keeps BIRD alone and up to date.
         if bgp.installed():
@@ -414,7 +415,7 @@ class MicroCloudCharm(ops.CharmBase):
             "storage_wipe": bool(self.config.get("storage-wipe", True)),
             "storage_encrypt": bool(self.config.get("storage-encrypt", False)),
             "loopback_addresses": {
-                str(network): str(address) for network, address in derived.items()
+                str(network): str(address) for network, address in addresses.items()
             },
             "initialized": initialized,
         }
@@ -1127,9 +1128,9 @@ class MicroCloudCharm(ops.CharmBase):
             return None
         if not snap.channel(self.config, "microovn"):
             return "bgp-uplinks needs snap-channel-microovn for BIRD"
-        derived = self._network.derived_addresses()
+        derived = self._network.service_addresses()
         if not derived:
-            return "bgp-uplinks needs a network option and an IPv6 cluster address"
+            return "bgp-uplinks needs a service network with a usable address"
         try:
             router_id, asn = bgp.identity(next(iter(derived.values())))
         except ValueError as exc:
@@ -1144,7 +1145,7 @@ class MicroCloudCharm(ops.CharmBase):
         """
         own = {
             str(network): str(address)
-            for network, address in self._network.derived_addresses().items()
+            for network, address in self._network.service_addresses().items()
         }
         if not own:
             return None

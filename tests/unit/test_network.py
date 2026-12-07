@@ -4,6 +4,7 @@
 """Unit tests for resolving this unit's network settings."""
 
 import ipaddress
+import json
 from unittest.mock import MagicMock, patch
 
 import ops
@@ -248,13 +249,13 @@ class TestCephPool:
     def test_ovn_underlay_does_not_take_a_pool(self):
         network = _network(config={"ovn-underlay-network": "fd2b:5d1a:7c93:200::/56"})
         assert network.configured_network("ovn-underlay") is None
-        assert network.network_options_problem() == (
+        assert network.resolve_service_networks() == (
             "ovn-underlay-network: 'fd2b:5d1a:7c93:200::/56' is not an IPv6 /64"
         )
 
     def test_other_prefix_lengths_are_rejected(self):
         network = _network(config={"ceph-public-network": "fd2b:5d1a:7c93:400::/60"})
-        assert network.network_options_problem() == (
+        assert network.resolve_service_networks() == (
             "ceph-public-network: 'fd2b:5d1a:7c93:400::/60' is not an IPv6 /64 or /56"
         )
 
@@ -288,32 +289,32 @@ class TestConfiguredNetwork:
 
 class TestNetworkOptionsProblem:
     def test_none_when_no_option_is_set(self):
-        assert _network(binding=_bound("10.0.0.1")).network_options_problem() is None
+        assert _network(binding=_bound("10.0.0.1")).resolve_service_networks() is None
 
     def test_none_when_the_options_and_cluster_address_are_usable(self):
         network = _network(
             config={"ceph-public-network": CEPH_PUBLIC, "ovn-underlay-network": OVN_UNDERLAY},
             binding=_bound(OAM_ADDRESS),
         )
-        assert network.network_options_problem() is None
+        assert network.resolve_service_networks() is None
 
     def test_an_option_that_is_not_an_ipv6_64_is_named(self):
         network = _network(
             config={"ceph-internal-network": "10.0.0.0/24"}, binding=_bound(OAM_ADDRESS)
         )
-        assert network.network_options_problem() == (
+        assert network.resolve_service_networks() == (
             "ceph-internal-network: '10.0.0.0/24' is not an IPv6 /64 or /56"
         )
 
     def test_an_ipv4_cluster_address_cannot_be_derived_from(self):
         network = _network(config={"ceph-public-network": CEPH_PUBLIC}, binding=_bound("10.0.0.1"))
-        assert network.network_options_problem() == (
+        assert network.resolve_service_networks() == (
             "Cluster address 10.0.0.1 is not IPv6: cannot derive addresses from it"
         )
 
     def test_no_cluster_address_yet_is_not_a_problem(self):
         network = _network(config={"ceph-public-network": CEPH_PUBLIC}, binding=_bound(""))
-        assert network.network_options_problem() is None
+        assert network.resolve_service_networks() is None
 
 
 class TestSpaceAddress:
@@ -350,14 +351,60 @@ class TestDerivedAddresses:
             config={"ceph-public-network": CEPH_PUBLIC, "ovn-underlay-network": OVN_UNDERLAY},
             binding=_bound(OAM_ADDRESS),
         )
-        assert network.derived_addresses() == {
+        assert network.service_addresses() == {
             ipaddress.IPv6Network(CEPH_PUBLIC): ipaddress.IPv6Address("fd2b:5d1a:7c93:3:0:1:0:5"),
             ipaddress.IPv6Network(OVN_UNDERLAY): ipaddress.IPv6Address("fd2b:5d1a:7c93:1:0:1:0:5"),
         }
 
     def test_empty_when_no_option_is_set(self):
-        assert _network(binding=_bound(OAM_ADDRESS)).derived_addresses() == {}
+        assert _network(binding=_bound(OAM_ADDRESS)).service_addresses() == {}
 
     def test_empty_without_an_ipv6_cluster_address(self):
         network = _network(config={"ceph-public-network": CEPH_PUBLIC}, binding=_bound("10.0.0.1"))
-        assert network.derived_addresses() == {}
+        assert network.service_addresses() == {}
+
+
+class TestProvisionedAddresses:
+    @pytest.mark.parametrize("oam", ["10.22.2.61", OAM_ADDRESS])
+    def test_selects_existing_addresses_independently_of_oam(self, oam):
+        config = {
+            "preconfigured-service-addresses": True,
+            "microcloud-internal-network": "fd00:101::/64",
+            "ceph-public-network": "fd00:400::/56",
+            "ceph-internal-network": "fd00:300::/64",
+            "ovn-underlay-network": "fd00:200::/64",
+        }
+        network = _network(config=config, binding=_bound(oam))
+        # Each subnet uses a different suffix, independent of either OAM address.
+        installed = [("101", "dead"), ("400", "7"), ("300", "cafe"), ("200", "5")]
+        entries = [
+            {
+                "family": "inet6",
+                "scope": "global",
+                "local": f"fd00:{group}::{suffix}",
+                "prefixlen": 128,
+            }
+            for group, suffix in installed + [("401", "77")]
+        ]
+        with patch(
+            "loopback._run", return_value=json.dumps([{"ifname": "lo", "addr_info": entries}])
+        ) as ip:
+            assert network.resolve_service_networks() is None
+            assert network.bind_address() == "fd00:101::dead"
+            assert network.space_address("ovn-underlay") == "fd00:200::5"
+            assert network.space_address("ceph-public") == "fd00:400::7"
+            assert network.space_cidr("ceph-internal") == "fd00:300::/64"
+            assert set(map(str, network.service_addresses().values())) == {
+                f"fd00:{group}::{suffix}" for group, suffix in installed
+            }
+            ip.assert_called_once_with("ip", "-json", "-6", "address", "show", "scope", "global")
+        with patch("loopback._run", return_value="[]"):
+            assert "found 0" in network.resolve_service_networks()
+            assert network.service_addresses() == {}
+
+    def test_preserves_cluster_binding_without_an_internal_subnet(self):
+        network = _network(
+            config={"preconfigured-service-addresses": True}, binding=_bound("10.22.2.61")
+        )
+        assert network.resolve_service_networks() is None
+        assert network.bind_address() == "10.22.2.61"
