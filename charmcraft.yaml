@@ -104,6 +104,11 @@ provides:
   members:
     interface: microcloud_cluster
     optional: true
+  # The DPUs in this unit's host, each a microcloud-dpu unit. The DPU agents
+  # accept LXD only from this unit's address on the cluster binding.
+  dpus:
+    interface: lxd_dpu
+    optional: true
 
 requires:
   orchestrator:
