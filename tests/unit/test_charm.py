@@ -231,9 +231,28 @@ class TestPreseed:
 
         assert doc["systems"][0]["storage"]["ceph"] == [{"path": "/dev/sdb", "wipe": True}]
         assert doc["systems"][1]["storage"] == {
-            "local": {"path": "/dev/sdc", "encrypt": True},
+            "local": {"path": "/dev/sdc"},
             "ceph": [{"path": "/dev/sdd", "encrypt": True}],
         }
+
+    def test_encrypt_is_never_sent_for_local_storage(self):
+        """MicroCloud drops it for local storage, so sending it only misleads."""
+        from preseed import SystemEntry, build_preseed
+
+        doc = build_preseed(
+            self._inputs(
+                systems=[
+                    SystemEntry(
+                        name="node1",
+                        address="10.0.0.1",
+                        storage_local_path="/dev/sdc",
+                        storage_encrypt=True,
+                    ),
+                ],
+            )
+        )
+
+        assert doc["systems"][0]["storage"] == {"local": {"path": "/dev/sdc"}}
 
 
 # ---------------------------------------------------------------------------
