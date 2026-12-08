@@ -83,6 +83,7 @@ import ops
 from charms.grafana_agent.v0.cos_agent import COSAgentProvider
 from charms.loki_k8s.v1.loki_push_api import LokiPushApiConsumer
 
+import encryption
 import loopback
 import lxd_cluster
 import lxd_proxy
@@ -151,6 +152,7 @@ class MicroCloudCharm(ops.CharmBase):
             lxd_join_since=0.0,
             transient_since=0.0,
             dpu_agent_address="",
+            storage_encrypt_warned=False,
         )
         # Set while a hook reports a transient problem; see _reconcile.
         self._transient_seen = False
@@ -405,6 +407,11 @@ class MicroCloudCharm(ops.CharmBase):
             self.unit.status = self._problem_status(problem)
             return
 
+        problem = self._check_storage_encryption()
+        if problem:
+            self.unit.status = self._problem_status(problem)
+            return
+
         # Publish our identity for peers as early as possible.
         system = {
             "name": microcloud.hostname(),
@@ -414,7 +421,7 @@ class MicroCloudCharm(ops.CharmBase):
             "storage_local_path": self._storage_local_path(),
             "storage_ceph_paths": storage_ceph_paths,
             "storage_wipe": bool(self.config.get("storage-wipe", True)),
-            "storage_encrypt": bool(self.config.get("storage-encrypt", False)),
+            "storage_encrypt": encryption.encrypts_ceph(self.config),
             "loopback_addresses": {
                 str(network): str(address) for network, address in addresses.items()
             },
@@ -1216,6 +1223,23 @@ class MicroCloudCharm(ops.CharmBase):
                 source = own.get(cidr)
                 if source and not loopback.reachable(source, target):
                     return f"Waiting for {system.name} to answer on {target}"
+        return None
+
+    def _check_storage_encryption(self) -> str | None:
+        """Return the problem with the encryption options, or None.
+
+        Logs once while the deprecated "storage-encrypt" is in use.
+        """
+        _, problem = encryption.resolve_mode(self.config)
+        if problem:
+            return problem
+
+        deprecated = encryption.uses_deprecated_option(self.config)
+        if deprecated and not self._stored.storage_encrypt_warned:
+            logger.warning(
+                "storage-encrypt is deprecated; set storage-encryption=microceph instead"
+            )
+        self._stored.storage_encrypt_warned = deprecated
         return None
 
     def _storage_local_path(self) -> str:

@@ -48,6 +48,7 @@ from typing import Any
 
 import ops
 
+import encryption
 import microcloud
 import snap
 from cluster import ClusterCoordinator, JoinSession, PeerSystem
@@ -611,12 +612,12 @@ class JoinSessions:
     def _peer_entries(self, systems: list[PeerSystem]) -> list[SystemEntry]:
         """Return the preseed entries of this application's own units.
 
-        "storage-wipe" and "storage-encrypt" are read from the config here.
+        "storage-wipe" and the encryption options are read from the config here.
         They are the same for every unit of the application, and what a unit
         published lags behind a config change until that unit's next hook.
         """
         wipe = bool(self._config.get("storage-wipe", True))
-        encrypt = bool(self._config.get("storage-encrypt", False))
+        encrypt = encryption.encrypts_ceph(self._config)
         return [
             replace(entry, storage_wipe=wipe, storage_encrypt=encrypt)
             for entry in _system_entries(systems)

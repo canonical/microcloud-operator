@@ -37,6 +37,7 @@ def _charm_stub():
     stub._problem_status.side_effect = lambda problem: MicroCloudCharm._problem_status(
         stub, problem
     )
+    stub._check_storage_encryption.return_value = None
     return stub
 
 
@@ -631,6 +632,41 @@ options:
             )
         finally:
             harness.cleanup()
+
+
+class TestCheckStorageEncryption:
+    def _check(self, config, warned=False):
+        from charm import MicroCloudCharm
+
+        stub = MagicMock(spec=MicroCloudCharm)
+        stub.config = config
+        stub._stored.storage_encrypt_warned = warned
+        return MicroCloudCharm._check_storage_encryption(stub), stub
+
+    def test_default_is_no_problem(self):
+        problem, stub = self._check({"storage-encryption": "none", "storage-encrypt": False})
+        assert problem is None
+        assert stub._stored.storage_encrypt_warned is False
+
+    def test_deprecated_option_is_logged_once(self, caplog):
+        config = {"storage-encryption": "none", "storage-encrypt": True}
+
+        problem, stub = self._check(config)
+        assert problem is None
+        assert stub._stored.storage_encrypt_warned is True
+        assert "storage-encrypt is deprecated" in caplog.text
+
+        caplog.clear()
+        self._check(config, warned=True)
+        assert "storage-encrypt is deprecated" not in caplog.text
+
+    def test_deprecated_option_with_a_mode_blocks(self):
+        problem, _ = self._check({"storage-encryption": "microceph", "storage-encrypt": True})
+        assert problem == "storage-encrypt is deprecated; unset it"
+
+    def test_unknown_mode_blocks(self):
+        problem, _ = self._check({"storage-encryption": "luks", "storage-encrypt": False})
+        assert problem == "storage-encryption must be one of none, microceph, not 'luks'"
 
 
 class TestStorageProblem:
@@ -1351,6 +1387,17 @@ class TestJoinSessions:
 
         [entry] = start.call_args.args[1]
         assert (entry.name, entry.storage_wipe, entry.storage_encrypt) == ("node1", True, True)
+
+    def test_initiator_maps_storage_encryption_to_encrypt(self):
+        node1 = self._system("node1", "10.0.0.2")
+        sessions = self._leader(systems=[node1])
+        sessions._config = {"session-timeout": 300, "storage-encryption": "microceph"}
+        sessions._preseed_inputs = MagicMock(side_effect=lambda *args: args[2])
+
+        _, start, _ = self._lead(sessions, initialized=True, pending=[node1])
+
+        [entry] = start.call_args.args[1]
+        assert entry.storage_encrypt is True
 
     def test_leader_still_reports_forming_once_it_has_joined(self):
         """The leader is clustered well before the joiners it lists have finished."""
