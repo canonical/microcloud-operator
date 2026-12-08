@@ -153,6 +153,8 @@ class MicroCloudCharm(ops.CharmBase):
             transient_since=0.0,
             dpu_agent_address="",
             storage_encrypt_warned=False,
+            # Set from connecting microceph:dm-crypt until MicroCeph restarts.
+            microceph_restart_pending=False,
         )
         # Set while a hook reports a transient problem; see _reconcile.
         self._transient_seen = False
@@ -796,6 +798,10 @@ class MicroCloudCharm(ops.CharmBase):
         except snap.SnapError as exc:
             return f"Snap install: {exc}", None
 
+        problem = self._ensure_ceph_encryption(channels)
+        if problem:
+            return problem, None
+
         if not microcloud.waitready(timeout=60):
             self._hold_status(ops.WaitingStatus("Waiting for microcloud daemon"))
             return None, None
@@ -1147,6 +1153,10 @@ class MicroCloudCharm(ops.CharmBase):
             except snap.SnapError as exc:
                 return f"Snap install: {exc}"
 
+            problem = self._ensure_ceph_encryption(channels)
+            if problem:
+                return problem
+
         if not microcloud.waitready(timeout=60):
             self._hold_status(ops.WaitingStatus("Waiting for microcloud daemon"))
             return None
@@ -1223,6 +1233,30 @@ class MicroCloudCharm(ops.CharmBase):
                 source = own.get(cidr)
                 if source and not loopback.reachable(source, target):
                     return f"Waiting for {system.name} to answer on {target}"
+        return None
+
+    def _ensure_ceph_encryption(self, channels: dict[str, str]) -> str | None:
+        """Let MicroCeph encrypt disks, before any is added, when it is asked to.
+
+        "microceph disk add --encrypt" needs the dm-crypt interface, which the
+        snap does not connect on its own. Only called before the unit joins,
+        since the daemon restarts to pick the interface up.
+        """
+        if not channels.get("microceph") or not encryption.encrypts_ceph(self.config):
+            return None
+        try:
+            if not snap.plug_connected("microceph:dm-crypt"):
+                snap.connect("microceph:dm-crypt")
+                # Kept until the restart succeeds: a later hook finds the plug
+                # connected, and must still restart the daemon.
+                self._stored.microceph_restart_pending = True
+            if self._stored.microceph_restart_pending:
+                snap.restart("microceph.daemon")
+                self._stored.microceph_restart_pending = False
+                if not snap.wait_for_daemon("microceph", timeout=60):
+                    return Transient("Waiting for MicroCeph to restart")
+        except snap.SnapError as exc:
+            return f"Snap connect: {exc}"
         return None
 
     def _check_storage_encryption(self) -> str | None:

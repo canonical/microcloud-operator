@@ -16,6 +16,7 @@ import json
 import logging
 import socket
 import subprocess
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -177,6 +178,27 @@ def install_file(name: str, channel: str, path: Path) -> None:
     _run(["snap", "install", "--dangerous", str(path)])
 
 
+def plug_connected(plug: str) -> bool:
+    """Return whether ``plug`` ("<snap>:<plug>") is connected."""
+    name = plug.split(":", 1)[0]
+    # Columns: Interface, Plug, Slot, Notes. An unconnected plug's slot is "-".
+    for line in _run(["snap", "connections", name]).splitlines()[1:]:
+        fields = line.split()
+        if len(fields) >= 3 and fields[1] == plug:
+            return fields[2] != "-"
+    return False
+
+
+def connect(plug: str) -> None:
+    """Connect ``plug`` ("<snap>:<plug>") to its default slot."""
+    _run(["snap", "connect", plug])
+
+
+def restart(service: str) -> None:
+    """Restart the snap service ``service`` ("<snap>.<app>")."""
+    _run(["snap", "restart", service])
+
+
 def hold(name: str) -> None:
     """Hold refreshes for the named snap. Best-effort; logs on failure."""
     try:
@@ -227,6 +249,19 @@ def _microcluster_version(name: str) -> str:
         raise SnapError(f"Cannot read the {name} version: {exc}") from exc
     metadata = body.get("metadata") if isinstance(body, dict) else None
     return str(metadata.get("version", "")) if isinstance(metadata, dict) else ""
+
+
+def wait_for_daemon(name: str, timeout: float = 60, interval: float = 2) -> bool:
+    """Wait until the microcluster daemon ``name`` answers. Returns whether it did."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            _microcluster_version(name)
+            return True
+        except SnapError:
+            if time.monotonic() >= deadline:
+                return False
+        time.sleep(interval)
 
 
 def service_version(name: str) -> str:

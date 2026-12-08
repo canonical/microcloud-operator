@@ -38,6 +38,7 @@ def _charm_stub():
         stub, problem
     )
     stub._check_storage_encryption.return_value = None
+    stub._ensure_ceph_encryption.return_value = None
     return stub
 
 
@@ -254,6 +255,102 @@ class TestPreseed:
         )
 
         assert doc["systems"][0]["storage"] == {"local": {"path": "/dev/sdc"}}
+
+
+class TestEnsureCephEncryption:
+    def _ensure(self, config, channels=None, connected=False, error=None, stored=None, ready=True):
+        from charm import MicroCloudCharm
+
+        stub = MagicMock(spec=MicroCloudCharm)
+        stub.config = config
+        stub._stored = (
+            stored if stored is not None else SimpleNamespace(microceph_restart_pending=False)
+        )
+        with (
+            patch("charm.snap.plug_connected", return_value=connected) as plug_connected,
+            patch("charm.snap.connect") as connect,
+            patch("charm.snap.restart") as restart,
+            patch("charm.snap.wait_for_daemon", return_value=ready),
+        ):
+            if error:
+                connect.side_effect = error
+            problem = MicroCloudCharm._ensure_ceph_encryption(
+                stub, channels if channels is not None else {"microceph": "tentacle/stable"}
+            )
+        return problem, plug_connected, connect, restart
+
+    def test_a_failed_restart_is_retried_once_the_plug_is_connected(self):
+        import snap
+
+        stored = SimpleNamespace(microceph_restart_pending=False)
+        with (
+            patch("charm.snap.plug_connected", return_value=False),
+            patch("charm.snap.connect"),
+            patch("charm.snap.restart", side_effect=snap.SnapError("timeout")),
+        ):
+            from charm import MicroCloudCharm
+
+            stub = MagicMock(spec=MicroCloudCharm)
+            stub.config = {"storage-encryption": "microceph"}
+            stub._stored = stored
+            assert MicroCloudCharm._ensure_ceph_encryption(
+                stub, {"microceph": "tentacle/stable"}
+            ) == ("Snap connect: timeout")
+        assert stored.microceph_restart_pending
+
+        problem, _, connect, restart = self._ensure(
+            {"storage-encryption": "microceph"}, connected=True, stored=stored
+        )
+        assert problem is None
+        connect.assert_not_called()
+        restart.assert_called_once_with("microceph.daemon")
+        assert not stored.microceph_restart_pending
+
+    def test_waits_for_microceph_after_the_restart(self):
+        from problems import Transient
+
+        problem, *_ = self._ensure({"storage-encryption": "microceph"}, ready=False)
+        assert problem == "Waiting for MicroCeph to restart"
+        assert isinstance(problem, Transient)
+
+    def test_connects_and_restarts_in_microceph_mode(self):
+        problem, _, connect, restart = self._ensure({"storage-encryption": "microceph"})
+        assert problem is None
+        connect.assert_called_once_with("microceph:dm-crypt")
+        restart.assert_called_once_with("microceph.daemon")
+
+    def test_deprecated_option_also_connects(self):
+        _, _, connect, _ = self._ensure({"storage-encrypt": True})
+        connect.assert_called_once_with("microceph:dm-crypt")
+
+    def test_leaves_a_connected_plug_alone(self):
+        problem, _, connect, restart = self._ensure(
+            {"storage-encryption": "microceph"}, connected=True
+        )
+        assert problem is None
+        connect.assert_not_called()
+        restart.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("config", "channels"),
+        [
+            ({"storage-encryption": "none"}, None),
+            ({"storage-encryption": "microceph"}, {"microceph": ""}),
+        ],
+    )
+    def test_does_nothing_without_microceph_encryption(self, config, channels):
+        _, plug_connected, connect, _ = self._ensure(config, channels)
+        plug_connected.assert_not_called()
+        connect.assert_not_called()
+
+    def test_reports_a_failed_connection(self):
+        import snap
+
+        problem, _, _, restart = self._ensure(
+            {"storage-encryption": "microceph"}, error=snap.SnapError("no slot")
+        )
+        assert problem == "Snap connect: no slot"
+        restart.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
