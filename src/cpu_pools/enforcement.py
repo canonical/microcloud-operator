@@ -598,10 +598,11 @@ def _check_lxd_safe_for_setup() -> None:
         raise CPUPoolError("Existing LXD snap cpus option is not owned by this setup")
     if _lxd_server()["environment"]["cpu_pool"]:
         raise CPUPoolError("LXD is already running with a CPU pool")
-    _check_lxd_no_workloads()
+    check_lxd_no_workloads()
 
 
-def _check_lxd_no_workloads() -> None:
+def check_lxd_no_workloads() -> None:
+    """Require an unclustered LXD with no instances before restarting it."""
     cluster = _local_lxd_query("/1.0/cluster")
     if not isinstance(cluster, dict) or type(cluster.get("enabled")) is not bool:
         raise CPUPoolError("Cannot establish whether LXD is clustered")
@@ -1561,7 +1562,7 @@ def _recover_interrupted_setup(*, allow_rollback: bool) -> None:
             active = state in ("active", "activating")
         if active:
             _run(["lxd", "waitready", "--timeout=120"], timeout=150)
-            _check_lxd_no_workloads()
+            check_lxd_no_workloads()
         if not data["lxd_stopping"]:
             data["lxd_stopping"] = True
             _write_transaction(data)

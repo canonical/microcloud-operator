@@ -39,7 +39,7 @@ def test_host_checks_query_local_unix_socket(tmp_path, monkeypatch):
     monkeypatch.setattr(enforcement.snap, "_get_json", get_json)
     monkeypatch.setattr(enforcement, "_run", lambda *args, **kwargs: pytest.fail("used lxc"))
     environment = enforcement._lxd_server()["environment"]
-    enforcement._check_lxd_no_workloads()
+    enforcement.check_lxd_no_workloads()
     assert enforcement._local_lxd_instances(environment) == []
     assert [path for _, path in calls] == [
         "/1.0",

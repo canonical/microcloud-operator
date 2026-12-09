@@ -101,6 +101,7 @@ from control_plane import ControlPlane
 from cpu_pools import enforcement as cpu_pool
 from cpu_pools import monitor as cpu_pool_monitor
 from cpu_pools import planner as cpu_planner
+from cpu_pools import refresh as cpu_pool_refresh
 from failure_domains import FailureDomains
 from network import UnitNetwork
 from observability import ALERT_RULES_DIR, DASHBOARD_DIRS, Observability
@@ -239,6 +240,7 @@ class MicroCloudCharm(ops.CharmBase):
         # Actions
         self.framework.observe(self.on.status_action, self._on_status_action)
         self.framework.observe(self.on["apply-cpu-plan"].action, self._on_apply_cpu_plan)
+        self.framework.observe(self.on["recover-cpu-refresh"].action, self._on_recover_cpu_refresh)
         self.framework.observe(self.on.dump_metrics_config_action, self._on_dump_metrics_config)
         self.framework.observe(self.on.add_control_plane_role_action, self._on_add_control_plane)
         self.framework.observe(
@@ -485,6 +487,7 @@ class MicroCloudCharm(ops.CharmBase):
                         self._stored.cpu_setup_complete = True
                         self._stored.cpu_clustered = True
                         cpu_pool.ensure_monitor(self.unit.name, self.charm_dir)
+                        self._verify_cpu_after_refresh(channels, system)
                         cpu_pool_monitor.verify_status(
                             cpu_pool_monitor.DEFAULT_PLAN_PATH,
                             cpu_pool_monitor.DEFAULT_STATUS_PATH,
@@ -871,6 +874,11 @@ class MicroCloudCharm(ops.CharmBase):
         if problem or waiting:
             return problem, None
 
+        try:
+            self._verify_cpu_after_refresh(channels, system)
+        except (cpu_pool.CPUPoolError, cpu_planner.CPUPlannerError, snap.SnapError) as exc:
+            return f"Host CPU setup: {exc}", None
+
         problem = self._member_storage_problem(system, facts.storage)
         if problem:
             return problem, None
@@ -924,9 +932,14 @@ class MicroCloudCharm(ops.CharmBase):
         refresh = [name for name in mismatches if name in own and channels.get(name)]
         if refresh:
             try:
-                for name in refresh:
-                    snap.install(name, channels[name])
-                    snap.hold(name)
+                if self._stored.cpu_setup_complete is True:
+                    cpu_pool_refresh.refresh(refresh, channels)
+                else:
+                    for name in refresh:
+                        snap.install(name, channels[name])
+                        snap.hold(name)
+            except cpu_pool.CPUPoolError as exc:
+                return f"Host CPU setup: {exc}", False
             except snap.SnapError as exc:
                 return f"Snap refresh: {exc}", False
             own = snap.service_versions(names)
@@ -1190,6 +1203,7 @@ class MicroCloudCharm(ops.CharmBase):
         self._expect_cpu_monitor()
         cpu_pool.ensure_monitor(self.unit.name, self.charm_dir)
         cpu_pool.recover_initial_setup()
+        self._verify_cpu_after_refresh(channels, system)
         components, osds, ovn_nics, network_nics = self._host_cpu_inputs(channels, system)
         if cpu_pool.verify_recorded_setup(components, osds, ovn_nics, network_nics):
             cpu_pool.clear_component_installs()
@@ -1276,6 +1290,21 @@ class MicroCloudCharm(ops.CharmBase):
             cpu_pool_monitor.DEFAULT_PLAN_PATH,
             cpu_pool_monitor.DEFAULT_STATUS_PATH,
             verified_at,
+        )
+
+    def _verify_cpu_after_refresh(self, channels: dict[str, str], system: dict[str, Any]) -> None:
+        """Require enforcement and a new monitor check after a snap refresh."""
+        cpu_pool_refresh.verify_pending(lambda: self._verify_cpu_refresh(channels, system))
+
+    def _verify_cpu_refresh(self, channels: dict[str, str], system: dict[str, Any]) -> None:
+        verified_after = datetime.now(timezone.utc)
+        components, osds, ovn_nics, network_nics = self._host_cpu_inputs(channels, system)
+        if not cpu_pool.verify_recorded_setup(components, osds, ovn_nics, network_nics):
+            raise cpu_pool.CPUPoolError("The verified CPU pool plan is missing")
+        cpu_pool_monitor.verify_status(
+            cpu_pool_monitor.DEFAULT_PLAN_PATH,
+            cpu_pool_monitor.DEFAULT_STATUS_PATH,
+            verified_after,
         )
 
     def _reconcile_deploy(self, initialized: bool, pending: list[PeerSystem]) -> str | None:
@@ -1676,6 +1705,37 @@ class MicroCloudCharm(ops.CharmBase):
                 "socket-start-required": socket_start_required,
             }
         )
+
+    def _on_recover_cpu_refresh(self, event: ops.ActionEvent) -> None:
+        if self._stored.cpu_clustered is True or microcloud.is_initialized():
+            event.fail("CPU-managed snap refresh recovery requires an unclustered unit")
+            return
+        try:
+            cpu_pool_refresh.require_pending()
+        except cpu_pool.CPUPoolError as exc:
+            event.fail(str(exc))
+            return
+        self._coordinator.withdraw_ready()
+        self._relations.publish_member({}, ready=False)
+        self.unit.status = ops.BlockedStatus("CPU-managed snap refresh recovery is in progress")
+        try:
+            event.log("Checking that LXD is unclustered and has no instances")
+            cpu_pool.check_lxd_no_workloads()
+            interface, problem = self._network.ovn_uplink_interface()
+            if problem:
+                raise cpu_pool.CPUPoolError(problem)
+            osds, problem = self._storage_ceph_paths()
+            if problem:
+                raise cpu_pool.CPUPoolError(problem)
+            system = {"ovn_uplink_interface": interface, "storage_ceph_paths": osds}
+            cpu_pool.ensure_monitor(self.unit.name, self.charm_dir)
+            event.log("Recovering the snap refresh and verifying CPU enforcement")
+            cpu_pool_refresh.recover(lambda channels: self._verify_cpu_refresh(channels, system))
+        except (cpu_pool.CPUPoolError, cpu_planner.CPUPlannerError, snap.SnapError) as exc:
+            logger.error("Cannot recover CPU-managed snap refresh: %s", exc)
+            event.fail(str(exc))
+            return
+        event.set_results({"state": "verified-awaiting-reconciliation"})
 
     def _on_dump_metrics_config(self, event: ops.ActionEvent) -> None:
         configs = self._scrape_configs()

@@ -65,6 +65,330 @@ def _no_member_relations():
     return relations
 
 
+def test_cpu_refresh_lock_survives_interrupted_parent(monkeypatch):
+    import os
+    import subprocess
+
+    from cpu_pools import enforcement as cpu_pool
+    from cpu_pools import refresh as cpu_pool_refresh
+
+    memory_fd = os.memfd_create("cpu-refresh-lock")
+    lock_path = f"/proc/self/fd/{memory_fd}"
+    path = MagicMock()
+    path.open.side_effect = lambda *args: os.fdopen(os.open(lock_path, os.O_RDWR), "a")
+    monkeypatch.setattr(cpu_pool_refresh, "_LOCK", path)
+    child = None
+    try:
+        with cpu_pool_refresh._lock() as lock_fd:
+            child = subprocess.Popen(
+                [sys.executable, "-c", "print('ready', flush=True); input()"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+                pass_fds=(lock_fd,),
+            )
+            assert child.stdout.readline().strip() == "ready"
+
+        with pytest.raises(cpu_pool.CPUPoolError, match="still running"):
+            with cpu_pool_refresh._lock():
+                pass
+        child.stdin.write("\n")
+        child.stdin.flush()
+        assert child.wait(timeout=10) == 0
+        with cpu_pool_refresh._lock():
+            pass
+    finally:
+        if child is not None:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+            child.stdin.close()
+            child.stdout.close()
+        os.close(memory_fd)
+
+
+@pytest.fixture
+def interrupted_cpu_refresh(tmp_path, monkeypatch):
+    from cpu_pools import refresh
+
+    marker = tmp_path / "refresh-pending"
+    boot = tmp_path / "boot-id"
+    boot.write_text("11111111-1111-4111-8111-111111111111\n")
+    monkeypatch.setattr(refresh, "_MARKER", marker)
+    monkeypatch.setattr(refresh, "_LOCK", tmp_path / "refresh.lock")
+    monkeypatch.setattr(refresh, "_BOOT_ID", boot)
+    state = refresh._RefreshState(
+        boot.read_text().strip(),
+        ("lxd",),
+        {"lxd": "6/stable", "microcloud": "3/stable"},
+        "pending",
+    )
+    refresh._write_state(state, create=True)
+    return refresh, marker, boot
+
+
+def test_cpu_refresh_recovery_requires_reboot_and_verifies_before_removal(
+    interrupted_cpu_refresh, monkeypatch
+):
+    from cpu_pools.common import CPUPoolError
+
+    refresh, marker, boot = interrupted_cpu_refresh
+
+    def run_command(command, **kwargs):
+        if command[2] == "lxd":
+            state = refresh._state()
+            assert state.phase == "pending"
+            assert state.boot_id == boot.read_text().strip()
+
+    run = MagicMock(side_effect=run_command)
+    monkeypatch.setattr(refresh.subprocess, "run", run)
+    hold = MagicMock()
+    monkeypatch.setattr(refresh.snap, "hold", hold)
+    monkeypatch.setattr(refresh, "_snapd_changes_pending", lambda: False)
+    verify = MagicMock()
+
+    with pytest.raises(CPUPoolError, match="Reboot the host"):
+        refresh.recover(verify)
+    run.assert_not_called()
+    assert refresh._state().phase == "pending"
+
+    boot.write_text("22222222-2222-4222-8222-222222222222\n")
+
+    def check_verification(channels):
+        assert channels == {"lxd": "6/stable", "microcloud": "3/stable"}
+        assert refresh._state().phase == "completed"
+        assert run.call_args_list[0].args[0] == ["snap", "refresh", "--hold", "lxd", "microcloud"]
+        assert run.call_args_list[1].args[0] == [
+            "snap",
+            "refresh",
+            "lxd",
+            "--channel",
+            "6/stable",
+            "--cohort=+",
+        ]
+
+    refresh.recover(check_verification)
+    assert not marker.exists()
+    assert all(call.kwargs["pass_fds"] for call in run.call_args_list)
+    hold.assert_called_once_with("lxd")
+
+
+def test_cpu_refresh_recovery_waits_for_snapd_changes(interrupted_cpu_refresh, monkeypatch):
+    from cpu_pools.common import CPUPoolError
+
+    refresh, marker, boot = interrupted_cpu_refresh
+    boot.write_text("22222222-2222-4222-8222-222222222222\n")
+    monkeypatch.setattr(refresh.subprocess, "run", MagicMock())
+    monkeypatch.setattr(refresh, "_snapd_changes_pending", lambda: True)
+    with pytest.raises(CPUPoolError, match="snapd change is still running"):
+        refresh.recover(MagicMock())
+    assert marker.exists()
+    assert refresh._state().boot_id == "11111111-1111-4111-8111-111111111111"
+
+
+def test_cpu_refresh_recovery_hold_failure_preserves_transaction(
+    interrupted_cpu_refresh, monkeypatch
+):
+    import subprocess
+
+    import snap
+
+    refresh, marker, boot = interrupted_cpu_refresh
+    boot.write_text("22222222-2222-4222-8222-222222222222\n")
+    monkeypatch.setattr(
+        refresh.subprocess,
+        "run",
+        MagicMock(side_effect=subprocess.CalledProcessError(1, "snap refresh --hold")),
+    )
+    with pytest.raises(snap.SnapError, match="Cannot hold managed snap refreshes"):
+        refresh.recover(MagicMock())
+    assert marker.exists()
+    assert refresh._state().boot_id == "11111111-1111-4111-8111-111111111111"
+
+
+def test_cpu_refresh_recovery_requires_another_reboot_after_interrupted_retry(
+    interrupted_cpu_refresh, monkeypatch
+):
+    import subprocess
+
+    import snap
+    from cpu_pools.common import CPUPoolError
+
+    refresh, marker, boot = interrupted_cpu_refresh
+    boot.write_text("22222222-2222-4222-8222-222222222222\n")
+    run = MagicMock(side_effect=[None, subprocess.TimeoutExpired("snap", 600)])
+    monkeypatch.setattr(refresh.subprocess, "run", run)
+    monkeypatch.setattr(refresh, "_snapd_changes_pending", lambda: False)
+    with pytest.raises(snap.SnapError, match="Cannot refresh lxd"):
+        refresh.recover(MagicMock())
+    assert refresh._state().boot_id == boot.read_text().strip()
+    assert refresh._state().phase == "pending"
+    with pytest.raises(CPUPoolError, match="Reboot the host"):
+        refresh.recover(MagicMock())
+    assert marker.exists()
+
+
+def test_cpu_refresh_recovery_retries_verification_without_refreshing_again(
+    interrupted_cpu_refresh, monkeypatch
+):
+    from cpu_pools.common import CPUPoolError
+
+    refresh, marker, boot = interrupted_cpu_refresh
+    boot.write_text("22222222-2222-4222-8222-222222222222\n")
+    run = MagicMock()
+    monkeypatch.setattr(refresh.subprocess, "run", run)
+    monkeypatch.setattr(refresh.snap, "hold", MagicMock())
+    monkeypatch.setattr(refresh, "_snapd_changes_pending", lambda: False)
+    with pytest.raises(CPUPoolError, match="CPU verification failed"):
+        refresh.recover(MagicMock(side_effect=CPUPoolError("CPU verification failed")))
+    assert refresh._state().phase == "completed"
+    run.reset_mock()
+    refresh.recover(MagicMock())
+    run.assert_not_called()
+    assert not marker.exists()
+
+
+def test_cpu_refresh_recovery_rejects_invalid_marker(interrupted_cpu_refresh, monkeypatch):
+    from cpu_pools.common import CPUPoolError
+
+    refresh, marker, _ = interrupted_cpu_refresh
+    marker.write_text('{"schema_version": 1, "phase": "pending"}')
+    run = MagicMock()
+    monkeypatch.setattr(refresh.subprocess, "run", run)
+    with pytest.raises(CPUPoolError, match="Invalid CPU-managed snap refresh state"):
+        refresh.recover(MagicMock())
+    run.assert_not_called()
+    assert marker.exists()
+
+
+def test_cpu_refresh_recovery_rejects_symlink_and_missing_marker(
+    interrupted_cpu_refresh, monkeypatch
+):
+    from cpu_pools.common import CPUPoolError
+
+    refresh, marker, _ = interrupted_cpu_refresh
+    marker.unlink()
+    with pytest.raises(CPUPoolError, match="No CPU-managed snap refresh"):
+        refresh.recover(MagicMock())
+    marker.symlink_to(marker.parent / "other")
+    with pytest.raises(CPUPoolError, match="Invalid CPU-managed snap refresh marker"):
+        refresh.recover(MagicMock())
+
+
+def test_cpu_refresh_recovery_fails_closed_when_boot_id_unavailable(
+    interrupted_cpu_refresh, monkeypatch
+):
+    from cpu_pools.common import CPUPoolError
+
+    refresh, marker, boot = interrupted_cpu_refresh
+    boot.unlink()
+    run = MagicMock()
+    monkeypatch.setattr(refresh.subprocess, "run", run)
+    with pytest.raises(CPUPoolError, match="Cannot read boot ID"):
+        refresh.recover(MagicMock())
+    run.assert_not_called()
+    assert marker.exists()
+
+
+@pytest.mark.parametrize("setup_complete", [True, False])
+def test_recover_cpu_refresh_action_verifies_unclustered_host(monkeypatch, setup_complete):
+    import ops.testing
+
+    from charm import MicroCloudCharm
+    from cpu_pools import enforcement as cpu_pool
+    from cpu_pools import refresh
+
+    monkeypatch.setattr("charm.microcloud.is_initialized", lambda: False)
+    check = MagicMock()
+    monkeypatch.setattr(cpu_pool, "check_lxd_no_workloads", check)
+    monkeypatch.setattr(cpu_pool, "ensure_monitor", MagicMock())
+    monkeypatch.setattr(UnitNetwork, "ovn_uplink_interface", lambda self: ("", None))
+    monkeypatch.setattr(MicroCloudCharm, "_storage_ceph_paths", lambda self: ([], None))
+    verify = MagicMock()
+    monkeypatch.setattr(MicroCloudCharm, "_verify_cpu_refresh", verify)
+    monkeypatch.setattr(refresh, "require_pending", MagicMock())
+    monkeypatch.setattr(refresh, "recover", lambda callback: callback({"lxd": "6/stable"}))
+    ctx = ops.testing.Context(MicroCloudCharm)
+    state = ops.testing.State(
+        stored_states=[
+            ops.testing.StoredState(
+                owner_path=MicroCloudCharm.handle_kind,
+                content={"cpu_setup_complete": setup_complete, "cpu_clustered": False},
+            )
+        ]
+    )
+    result = ctx.run(ctx.on.action("recover-cpu-refresh"), state)
+    check.assert_called_once()
+    verify.assert_called_once()
+    assert ctx.action_results["state"] == "verified-awaiting-reconciliation"
+    assert isinstance(result.unit_status, ops.testing.BlockedStatus)
+
+
+@pytest.mark.parametrize("clustered,initialized", [(True, False), (False, True)])
+def test_recover_cpu_refresh_action_refuses_clustered_units(monkeypatch, clustered, initialized):
+    import ops.testing
+
+    from charm import MicroCloudCharm
+    from cpu_pools import refresh
+
+    monkeypatch.setattr("charm.microcloud.is_initialized", lambda: initialized)
+    recover = MagicMock()
+    monkeypatch.setattr(refresh, "recover", recover)
+    ctx = ops.testing.Context(MicroCloudCharm)
+    state = ops.testing.State(
+        stored_states=[
+            ops.testing.StoredState(
+                owner_path=MicroCloudCharm.handle_kind,
+                content={"cpu_setup_complete": True, "cpu_clustered": clustered},
+            )
+        ]
+    )
+    with pytest.raises(ops.testing.ActionFailed, match="requires an unclustered unit"):
+        ctx.run(ctx.on.action("recover-cpu-refresh"), state)
+    recover.assert_not_called()
+
+
+def test_recover_cpu_refresh_action_reports_recovery_failure(monkeypatch):
+    import ops.testing
+
+    from charm import MicroCloudCharm
+    from cpu_pools import enforcement as cpu_pool
+    from cpu_pools import refresh
+
+    monkeypatch.setattr("charm.microcloud.is_initialized", lambda: False)
+    monkeypatch.setattr(cpu_pool, "check_lxd_no_workloads", MagicMock())
+    monkeypatch.setattr(cpu_pool, "ensure_monitor", MagicMock())
+    monkeypatch.setattr(UnitNetwork, "ovn_uplink_interface", lambda self: ("", None))
+    monkeypatch.setattr(MicroCloudCharm, "_storage_ceph_paths", lambda self: ([], None))
+    monkeypatch.setattr(refresh, "require_pending", MagicMock())
+    monkeypatch.setattr(
+        refresh, "recover", MagicMock(side_effect=cpu_pool.CPUPoolError("Reboot the host"))
+    )
+    ctx = ops.testing.Context(MicroCloudCharm)
+    with pytest.raises(ops.testing.ActionFailed, match="Reboot the host"):
+        ctx.run(ctx.on.action("recover-cpu-refresh"), ops.testing.State())
+    assert not ctx.action_results
+
+
+def test_recover_cpu_refresh_action_without_transaction_does_not_change_host(
+    monkeypatch, tmp_path
+):
+    import ops.testing
+
+    from charm import MicroCloudCharm
+    from cpu_pools import enforcement as cpu_pool
+    from cpu_pools import refresh
+
+    monkeypatch.setattr("charm.microcloud.is_initialized", lambda: False)
+    monkeypatch.setattr(refresh, "_MARKER", tmp_path / "missing")
+    ensure_monitor = MagicMock()
+    monkeypatch.setattr(cpu_pool, "ensure_monitor", ensure_monitor)
+    ctx = ops.testing.Context(MicroCloudCharm)
+    with pytest.raises(ops.testing.ActionFailed, match="No CPU-managed snap refresh"):
+        ctx.run(ctx.on.action("recover-cpu-refresh"), ops.testing.State())
+    ensure_monitor.assert_not_called()
+
+
 def test_cpu_monitor_upgrade_and_removal_events(monkeypatch):
     import ops.testing
 
@@ -4436,6 +4760,166 @@ class TestMemberReconcile:
             problem == "service versions differ from the orchestrator: lxd 6.10 (orchestrator 6.9)"
         )
         stub._sessions.join_member.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "refresh_result", ["success", "error", "timeout", "interrupted", "completed_interrupted"]
+    )
+    def test_refresh_rechecks_cpu_enforcement_and_waits_for_a_new_monitor_result(
+        self, refresh_result
+    ):
+        from contextlib import nullcontext
+        from datetime import datetime, timezone
+        from subprocess import CalledProcessError, TimeoutExpired
+
+        from charm import MicroCloudCharm
+        from cpu_pools import enforcement as cpu_pool
+
+        stub = self._stub()
+        stub._stored = SimpleNamespace(cpu_setup_complete=True, cpu_setup_owned_snaps={})
+        stub._host_cpu_inputs.return_value = (frozenset({"lxd"}), (), (), ())
+        stub._prepare_host_cpu_setup.side_effect = lambda *args: (
+            MicroCloudCharm._ensure_host_cpu_setup(stub, *args)
+        )
+        stub._verify_cpu_after_refresh.side_effect = lambda *args: (
+            MicroCloudCharm._verify_cpu_after_refresh(stub, *args)
+        )
+        stub._verify_cpu_refresh.side_effect = lambda *args: MicroCloudCharm._verify_cpu_refresh(
+            stub, *args
+        )
+        state = {
+            "drift": False,
+            "fresh": False,
+            "version": "6.10",
+            "marker": None,
+            "client_running": False,
+        }
+        refresh_finished = []
+
+        def lock():
+            if state["client_running"]:
+                raise cpu_pool.CPUPoolError("A CPU-managed snap refresh is still running")
+            return nullcontext(42)
+
+        def refresh(*args, **kwargs):
+            assert state["marker"].phase == "pending"
+            assert kwargs["pass_fds"] == (42,)
+            assert kwargs["timeout"] == 600
+            state["drift"] = True
+            state["version"] = "6.9"
+            refresh_finished.append(datetime.now(timezone.utc))
+            if refresh_result == "error":
+                raise CalledProcessError(1, args[0])
+            if refresh_result == "interrupted":
+                raise KeyboardInterrupt
+            if refresh_result == "timeout":
+                raise TimeoutExpired(args[0], kwargs["timeout"])
+
+        def write_marker(marker, *, create=False):
+            state["marker"] = marker
+            if marker.phase == "completed" and refresh_result == "completed_interrupted":
+                raise KeyboardInterrupt
+
+        def verify_setup(*args):
+            if state["drift"]:
+                raise cpu_pool.CPUPoolError("service cgroup changed")
+            return True
+
+        def verify_monitor(*args):
+            if len(args) == 3:
+                assert args[2] >= refresh_finished[0]
+                if not state["fresh"]:
+                    raise cpu_pool.CPUPoolError("monitor has not checked since refresh")
+
+        with (
+            patch("charm.cpu_pool.ensure_monitor"),
+            patch("charm.cpu_pool.recover_initial_setup"),
+            patch("charm.cpu_pool.clear_component_installs"),
+            patch("charm.cpu_pool.verify_recorded_setup", side_effect=verify_setup),
+            patch("charm.cpu_pool_monitor.verify_status", side_effect=verify_monitor),
+            patch("charm.cpu_pool_refresh._lock", side_effect=lock),
+            patch("charm.cpu_pool_refresh._write_state", side_effect=write_marker),
+            patch("charm.cpu_pool_refresh._state", side_effect=lambda: state["marker"]),
+            patch("charm.cpu_pool_refresh._boot_id", return_value="test-boot"),
+            patch("charm.cpu_pool_refresh.TransactionStore") as store,
+            patch(
+                "charm.snap._get_json", return_value={"status-code": 200, "result": []}
+            ) as changes,
+            patch("charm.snap.ensure_installed"),
+            patch(
+                "charm.snap.service_versions",
+                side_effect=lambda names: {"lxd": state["version"], "microcloud": "3.2"},
+            ),
+            patch("charm.cpu_pool_refresh.subprocess.run", side_effect=refresh),
+            patch("charm.snap.hold"),
+            patch("charm.microcloud.waitready", return_value=True),
+        ):
+            store.return_value.remove.side_effect = lambda: state.update(marker=None)
+            if refresh_result in ("interrupted", "completed_interrupted"):
+                with pytest.raises(KeyboardInterrupt):
+                    MicroCloudCharm._reconcile_member(stub, False, self._SYSTEM)
+                # Juju rolls back StoredState on a failed hook, but not the marker.
+                stub._stored = SimpleNamespace(cpu_setup_complete=True, cpu_setup_owned_snaps={})
+            else:
+                problem = MicroCloudCharm._reconcile_member(stub, False, self._SYSTEM)
+                if refresh_result in ("error", "timeout"):
+                    assert problem.startswith("Snap refresh: Cannot refresh lxd:")
+                else:
+                    assert problem == "Host CPU setup: service cgroup changed"
+                stub._relations.publish_member.assert_any_call({}, ready=False)
+            stub._sessions.join_member.assert_not_called()
+
+            if refresh_result != "success":
+                state["client_running"] = True
+                problem = MicroCloudCharm._reconcile_member(stub, False, self._SYSTEM)
+                assert problem == "Host CPU setup: A CPU-managed snap refresh is still running"
+                assert state["marker"] is not None
+                state["client_running"] = False
+                problem = MicroCloudCharm._reconcile_member(stub, False, self._SYSTEM)
+                if refresh_result in ("error", "timeout", "interrupted"):
+                    assert problem.startswith("Host CPU setup: Snap refresh completion is unknown")
+                    state["drift"] = False
+                    state["fresh"] = True
+                    changes.return_value = {"status-code": 200, "result": []}
+                    problem = MicroCloudCharm._reconcile_member(stub, False, self._SYSTEM)
+                    assert problem.startswith("Host CPU setup: Snap refresh completion is unknown")
+                    assert state["marker"].phase == "pending"
+                    stub._sessions.join_member.assert_not_called()
+                    store.return_value.remove.assert_not_called()
+                    return
+                assert problem == "Host CPU setup: service cgroup changed"
+                stub._sessions.join_member.assert_not_called()
+
+            state["drift"] = False
+            changes.return_value = {"status-code": 200, "result": [{"kind": "refresh-snap"}]}
+            problem = MicroCloudCharm._reconcile_member(stub, False, self._SYSTEM)
+            assert problem == "Host CPU setup: A snapd change is still running"
+            assert state["marker"]
+            stub._sessions.join_member.assert_not_called()
+
+            changes.return_value = {"status-code": 200, "result": []}
+            problem = MicroCloudCharm._reconcile_member(stub, False, self._SYSTEM)
+            assert problem == "Host CPU setup: monitor has not checked since refresh"
+            stub._sessions.join_member.assert_not_called()
+
+            state["fresh"] = True
+            assert MicroCloudCharm._reconcile_member(stub, False, self._SYSTEM) is None
+            assert state["marker"] is None
+            stub._relations.publish_member.assert_any_call({}, ready=True)
+            stub._sessions.join_member.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "response",
+        [{}, {"status-code": 500, "result": []}, {"status-code": 200, "result": [None]}],
+    )
+    def test_invalid_snapd_changes_response_blocks_verification(self, response):
+        from cpu_pools import enforcement as cpu_pool
+        from cpu_pools.refresh import _snapd_changes_pending
+
+        with (
+            patch("charm.snap._get_json", return_value=response),
+            pytest.raises(cpu_pool.CPUPoolError, match="invalid response"),
+        ):
+            _snapd_changes_pending()
 
     def test_waits_for_a_daemon_that_has_not_reported_a_version(self):
         """A daemon that does not answer yet is waited for, not refreshed."""

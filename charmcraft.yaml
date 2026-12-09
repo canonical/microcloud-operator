@@ -423,6 +423,16 @@ config:
         Port on which the ovn-exporter snap listens on loopback.
 
 actions:
+  recover-cpu-refresh:
+    description: >
+      Recover an interrupted CPU-managed snap refresh before the unit joins.
+      Keep the unit out of service. If the refresh completion is unknown,
+      reboot the host first to ensure no old client request can arrive later.
+      The action requires unclustered LXD with no instances, retries the
+      recorded refreshes, and verifies CPU enforcement. Wait for the unit to
+      reconcile and match the cluster versions before returning it to service.
+      The action can take several minutes; allow sufficient time when running it.
+
   apply-cpu-plan:
     description: >
       Reconcile charm-owned CPU pool controls for this unit during host

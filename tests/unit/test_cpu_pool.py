@@ -901,7 +901,7 @@ def test_interrupted_initial_setup_recovers(tmp_path, monkeypatch, interrupt):
     monkeypatch.setattr(cpu_pool, "_PLAN_PATH", tmp_path / "plan.json")
     monkeypatch.setattr(cpu_pool, "_SYSTEMD_UNIT_DIR", tmp_path / "systemd")
     monkeypatch.setattr(cpu_pool, "check_initial_controls", lambda plan: None)
-    monkeypatch.setattr(cpu_pool, "_check_lxd_no_workloads", lambda: None)
+    monkeypatch.setattr(cpu_pool, "check_lxd_no_workloads", lambda: None)
     monkeypatch.setattr(cpu_pool, "_check_lxd_safe_for_setup", lambda: None)
     monkeypatch.setattr(cpu_pool, "verify", lambda plan: None)
     monkeypatch.setattr(cpu_pool, "_verify_quota_groups", lambda plan: None)
@@ -1624,7 +1624,7 @@ def test_recovery_rechecks_running_lxd_after_interrupted_rollback(tmp_path, monk
         raise cpu_pool.CPUPoolError("LXD has instances")
 
     monkeypatch.setattr(cpu_pool, "_run", run)
-    monkeypatch.setattr(cpu_pool, "_check_lxd_no_workloads", refuse)
+    monkeypatch.setattr(cpu_pool, "check_lxd_no_workloads", refuse)
     with pytest.raises(cpu_pool.CPUPoolError, match="LXD has instances"):
         cpu_pool.recover_initial_setup()
     assert cpu_pool._journal_path().exists()
@@ -1682,7 +1682,7 @@ def test_interrupted_setup_preserves_conflicting_controls(tmp_path, monkeypatch,
     cpu_pool._write_transaction(transaction, create=True)
     commands = []
     monkeypatch.setattr(cpu_pool, "_lxd_option", lambda: "")
-    monkeypatch.setattr(cpu_pool, "_check_lxd_no_workloads", lambda: None)
+    monkeypatch.setattr(cpu_pool, "check_lxd_no_workloads", lambda: None)
     monkeypatch.setattr(cpu_pool, "_run", lambda command, **kwargs: commands.append(command) or "")
 
     with pytest.raises(cpu_pool.CPUPoolError):
