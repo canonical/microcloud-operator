@@ -41,6 +41,7 @@ def _charm_stub():
     stub._check_storage_encryption.return_value = None
     stub._ensure_ceph_encryption.return_value = None
     stub._reconcile_vault.return_value = None
+    stub._encrypted_ceph_paths.side_effect = lambda paths, initialized: (paths, None)
     return stub
 
 
@@ -260,10 +261,12 @@ class TestPreseed:
 
 
 class TestStorageEncryptionNotes:
-    def _notes(self, config, local="", enrolled=""):
+    def _notes(self, config, local="", enrolled="", related=True):
         from charm import MicroCloudCharm
 
         stub = MagicMock(spec=MicroCloudCharm)
+        stub._vault = MagicMock()
+        stub._vault.relation.return_value = MagicMock() if related else None
         stub.config = config
         stub._storage_local_path.return_value = local
         stub._stored.storage_encryption_mode = enrolled
@@ -282,6 +285,10 @@ class TestStorageEncryptionNotes:
     def test_a_changed_mode_applies_to_new_units_only(self):
         notes = self._notes({"storage-encryption": "microceph"}, enrolled="none")
         assert notes == ["storage encryption change applies to new units only"]
+
+    def test_a_removed_vault_relation_is_reported(self):
+        stub_notes = self._notes({"storage-encryption": "vault"}, enrolled="vault", related=False)
+        assert stub_notes == ["Vault relation removed, boot unlock still configured"]
 
     def test_an_unchanged_mode_is_not_reported(self):
         assert self._notes({"storage-encrypt": True}, enrolled="microceph") == []
@@ -356,6 +363,136 @@ class TestReconcileVault:
 
         stub._network.binding_network.return_value = None
         assert MicroCloudCharm._vault_egress_subnets(stub) == []
+
+
+class TestEncryptedCephPaths:
+    PATHS = ["/dev/sdc", "/dev/sdd"]
+
+    def _stub(self, config=None, *, local="", related=True, credentials=True, enrolled=""):
+        import vault
+        from charm import MicroCloudCharm
+
+        stub = MagicMock(spec=MicroCloudCharm)
+        stub.config = {
+            "storage-encryption": "vault",
+            "snap-channel-microceph": "tentacle/stable",
+            "storage-wipe": True,
+            **(config or {}),
+        }
+        stub.unit.name = "microcloud/0"
+        stub._stored.storage_encryption_mode = enrolled
+        stub._storage_local_path.return_value = local
+        stub._vault = MagicMock()
+        stub._vault_notes = []
+        stub._vault.relation.return_value = MagicMock() if related else None
+        stub._vault.credentials.return_value = (
+            vault.Credentials("https://vault:8200", "ca", "mount", "role", "secret")
+            if credentials
+            else None
+        )
+        stub._opened_ceph_paths.side_effect = lambda paths: MicroCloudCharm._opened_ceph_paths(
+            stub, paths
+        )
+        return stub
+
+    def _run(self, stub, initialized=False, enroll=(["u1", "u2"], None), login_error=None):
+        from charm import MicroCloudCharm
+
+        with (
+            patch("charm.shutil.which", return_value="/usr/sbin/cryptsetup"),
+            patch("charm.vault_client.VaultClient") as client,
+            patch("charm.storage_unlock") as unlock,
+            patch("charm.luks.protect_memory"),
+            patch("charm.devices.stable_path", side_effect=lambda p: f"/dev/disk/by-id/{p[5:]}"),
+            patch("charm.ceph_encryption.enroll", return_value=enroll) as enrolled,
+        ):
+            unlock.StorageUnlockError = Exception
+            if login_error:
+                client.return_value.login.side_effect = login_error
+            result = MicroCloudCharm._encrypted_ceph_paths(stub, list(self.PATHS), initialized)
+        return result, enrolled, unlock
+
+    @pytest.mark.parametrize(
+        "config",
+        [{"storage-encryption": "none"}, {"storage-encryption": "microceph"}],
+    )
+    def test_other_modes_pass_the_disks_through(self, config):
+        (paths, problem), enrolled, _ = self._run(self._stub(config))
+        assert (paths, problem) == (self.PATHS, None)
+        enrolled.assert_not_called()
+
+    def test_without_microceph_there_is_nothing_to_encrypt(self):
+        (paths, problem), enrolled, _ = self._run(self._stub({"snap-channel-microceph": ""}))
+        assert (paths, problem) == (self.PATHS, None)
+        enrolled.assert_not_called()
+
+    def test_enrolls_and_publishes_the_mappers(self):
+        (paths, problem), enrolled, unlock = self._run(self._stub())
+        assert problem is None
+        assert paths == ["/dev/mapper/crypt-u1", "/dev/mapper/crypt-u2"]
+        assert enrolled.call_args.args[0] == ["/dev/disk/by-id/sdc", "/dev/disk/by-id/sdd"]
+        assert enrolled.call_args.args[2:] == ("mount", "microcloud-0")
+        assert enrolled.call_args.kwargs["wipe"] is True
+        unlock.install.assert_called_once_with()
+        unlock.write_manifest.assert_called_once_with(["u1", "u2"])
+
+    def test_an_enrollment_problem_publishes_nothing(self):
+        (paths, problem), _, unlock = self._run(self._stub(), enroll=([], "Cannot encrypt x"))
+        assert (paths, problem) == ([], "Cannot encrypt x")
+        unlock.write_manifest.assert_not_called()
+
+    def test_local_storage_blocks(self):
+        (paths, problem), enrolled, _ = self._run(self._stub(local="/dev/sdb"))
+        assert paths == []
+        assert problem == "storage-encryption=vault cannot encrypt local storage yet; detach it"
+        enrolled.assert_not_called()
+
+    def test_the_relation_is_required(self):
+        (_, problem), _, _ = self._run(self._stub(related=False))
+        assert problem == "storage-encryption=vault requires the vault-kv relation"
+
+    def test_waits_for_credentials(self):
+        from problems import Transient
+
+        (_, problem), enrolled, _ = self._run(self._stub(credentials=False))
+        assert problem == "Waiting for Vault credentials"
+        assert isinstance(problem, Transient)
+        enrolled.assert_not_called()
+
+    def test_an_unreachable_vault_is_transient(self):
+        import vault_client
+        from problems import Transient
+
+        error = vault_client.VaultError("connection refused")
+        (_, problem), enrolled, _ = self._run(self._stub(), login_error=error)
+        assert problem == "Cannot reach Vault: connection refused"
+        assert isinstance(problem, Transient)
+        enrolled.assert_not_called()
+
+    def test_a_joined_unit_reads_its_mappers_without_vault(self):
+        stub = self._stub(enrolled="vault")
+        with patch("charm.luks.luks_uuid", side_effect=["u1", "u2"]):
+            (paths, problem), enrolled, unlock = self._run(stub, initialized=True)
+        assert (paths, problem) == (["/dev/mapper/crypt-u1", "/dev/mapper/crypt-u2"], None)
+        enrolled.assert_not_called()
+        stub._vault.credentials.assert_not_called()
+
+    def test_a_joined_unit_starts_the_unlock_service_for_a_closed_disk(self):
+        stub = self._stub(enrolled="vault")
+        with (
+            patch("charm.luks.luks_uuid", side_effect=["u1", "u2"]),
+            patch("charm.storage_unlock") as unlock,
+        ):
+            unlock.locked.return_value = ["u2"]
+            from charm import MicroCloudCharm
+
+            MicroCloudCharm._opened_ceph_paths(stub, list(self.PATHS))
+        unlock.start.assert_called_once_with()
+        assert stub._vault_notes == ["waiting for storage unlock"]
+
+    def test_a_unit_joined_in_another_mode_is_left_alone(self):
+        (paths, _), _, _ = self._run(self._stub(enrolled="none"), initialized=True)
+        assert paths == self.PATHS
 
 
 class TestEnsureCephEncryption:
@@ -894,7 +1031,7 @@ class TestCheckStorageEncryption:
 
     def test_unknown_mode_blocks(self):
         problem, _ = self._check({"storage-encryption": "luks", "storage-encrypt": False})
-        assert problem == "storage-encryption must be one of none, microceph, not 'luks'"
+        assert problem == "storage-encryption must be one of none, microceph, vault, not 'luks'"
 
 
 class TestStorageProblem:

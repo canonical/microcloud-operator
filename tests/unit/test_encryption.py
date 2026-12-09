@@ -20,9 +20,10 @@ import encryption
             {"storage-encryption": "microceph", "storage-encrypt": True},
             ("microceph", "storage-encrypt is deprecated; unset it"),
         ),
+        ({"storage-encryption": "vault"}, ("vault", None)),
         (
-            {"storage-encryption": "vault"},
-            ("none", "storage-encryption must be one of none, microceph, not 'vault'"),
+            {"storage-encryption": "luks"},
+            ("none", "storage-encryption must be one of none, microceph, vault, not 'luks'"),
         ),
     ],
 )
@@ -38,8 +39,23 @@ def test_resolve_mode(config, expected):
         ({"storage-encrypt": True}, True),
         # A unit blocked on its options enrolls nothing.
         ({"storage-encryption": "microceph", "storage-encrypt": True}, False),
+        # The charm encrypts in vault mode, not MicroCeph.
         ({"storage-encryption": "vault"}, False),
     ],
 )
 def test_encrypts_ceph(config, expected):
     assert encryption.encrypts_ceph(config) is expected
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        ({}, False),
+        ({"storage-encryption": "microceph"}, True),
+        ({"storage-encryption": "vault"}, True),
+        ({"storage-encrypt": True}, True),
+        ({"storage-encryption": "luks"}, False),
+    ],
+)
+def test_needs_dm_crypt(config, expected):
+    assert encryption.needs_dm_crypt(config) is expected

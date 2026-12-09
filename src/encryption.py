@@ -8,6 +8,8 @@
 - "none": not encrypted.
 - "microceph": MicroCeph encrypts Ceph disks itself. Local storage is not
   encrypted, because MicroCloud does not encrypt it.
+- "vault": the charm encrypts Ceph disks with LUKS2 and keeps their keys in
+  Vault, over the "vault-kv" relation. Local storage is not supported yet.
 
 It replaces the boolean "storage-encrypt", which only ever encrypted Ceph
 disks. "storage-encrypt=true" still works as "microceph" while
@@ -21,7 +23,8 @@ from typing import Any
 
 MODE_NONE = "none"
 MODE_MICROCEPH = "microceph"
-MODES = (MODE_NONE, MODE_MICROCEPH)
+MODE_VAULT = "vault"
+MODES = (MODE_NONE, MODE_MICROCEPH, MODE_VAULT)
 
 
 def uses_deprecated_option(config: Mapping[str, Any]) -> bool:
@@ -44,6 +47,12 @@ def resolve_mode(config: Mapping[str, Any]) -> tuple[str, str | None]:
         return MODE_MICROCEPH, None
 
     return mode, None
+
+
+def needs_dm_crypt(config: Mapping[str, Any]) -> bool:
+    """Return whether MicroCeph must reach device-mapper crypt devices."""
+    mode, problem = resolve_mode(config)
+    return problem is None and mode in (MODE_MICROCEPH, MODE_VAULT)
 
 
 def encrypts_ceph(config: Mapping[str, Any]) -> bool:

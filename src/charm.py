@@ -75,6 +75,7 @@ logging-relation-broken
 import json
 import logging
 import platform
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -83,8 +84,11 @@ import ops
 from charms.grafana_agent.v0.cos_agent import COSAgentProvider
 from charms.loki_k8s.v1.loki_push_api import LokiPushApiConsumer
 
+import ceph_encryption
+import devices
 import encryption
 import loopback
+import luks
 import lxd_cluster
 import lxd_proxy
 import microcloud
@@ -92,7 +96,9 @@ import ovn_access
 import session
 import snap
 import storage_health
+import storage_unlock
 import vault
+import vault_client
 from cluster import (
     MODE_MEMBER,
     MODE_ORCHESTRATOR,
@@ -437,6 +443,12 @@ class MicroCloudCharm(ops.CharmBase):
             return
 
         storage_ceph_paths, problem = self._storage_ceph_paths()
+        if problem:
+            self.unit.status = self._problem_status(problem)
+            return
+
+        # In vault mode, the LUKS mappers stand in for the disks.
+        storage_ceph_paths, problem = self._encrypted_ceph_paths(storage_ceph_paths, initialized)
         if problem:
             self.unit.status = self._problem_status(problem)
             return
@@ -1308,7 +1320,94 @@ class MicroCloudCharm(ops.CharmBase):
         enrolled = self._stored.storage_encryption_mode
         if enrolled and enrolled != mode:
             notes.append("storage encryption change applies to new units only")
+        if enrolled == encryption.MODE_VAULT and self._vault.relation() is None:
+            notes.append("Vault relation removed, boot unlock still configured")
         return notes
+
+    def _encrypted_ceph_paths(
+        self, paths: list[str], initialized: bool
+    ) -> tuple[list[str], str | None]:
+        """Return the paths to give MicroCloud for the Ceph disks in ``paths``.
+
+        In vault mode these are the LUKS mappers. Before the unit joins, this
+        encrypts and opens each disk. Once it has joined, it only reads each
+        disk's LUKS UUID, and starts the unlock service if a disk is closed.
+        Returns (paths, problem).
+        """
+        if not paths or not snap.channel(self.config, "microceph"):
+            return paths, None
+        if initialized:
+            if self._stored.storage_encryption_mode != encryption.MODE_VAULT:
+                return paths, None
+            return self._opened_ceph_paths(paths), None
+
+        mode, _ = encryption.resolve_mode(self.config)
+        if mode != encryption.MODE_VAULT:
+            return paths, None
+        if self._storage_local_path():
+            return [], "storage-encryption=vault cannot encrypt local storage yet; detach it"
+        if self._vault.relation() is None:
+            return [], "storage-encryption=vault requires the vault-kv relation"
+        if not shutil.which("cryptsetup"):
+            return [], "storage-encryption=vault requires cryptsetup"
+
+        credentials = self._vault.credentials()
+        if credentials is None:
+            return [], Transient("Waiting for Vault credentials")
+        client = vault_client.VaultClient(credentials.url, credentials.ca_certificate)
+        try:
+            client.login(credentials.role_id, credentials.secret_id)
+        except vault_client.VaultError as exc:
+            return [], Transient(f"Cannot reach Vault: {exc}")
+
+        try:
+            storage_unlock.install()
+            luks.protect_memory()
+        except storage_unlock.StorageUnlockError as exc:
+            return [], str(exc)
+        except OSError as exc:
+            logger.warning("Cannot lock memory before handling keys: %s", exc)
+
+        def formatting(path: str) -> None:
+            self.unit.status = ops.MaintenanceStatus(f"Encrypting {path}")
+
+        uuids, problem = ceph_encryption.enroll(
+            [devices.stable_path(path) for path in paths],
+            client,
+            credentials.mount,
+            vault.key_prefix(self.unit.name),
+            wipe=bool(self.config.get("storage-wipe", True)),
+            formatting=formatting,
+        )
+        if problem:
+            return [], problem
+
+        # Before the mappers are published: the unit never offers a disk that
+        # its unlock service would not open at boot.
+        try:
+            storage_unlock.write_manifest(uuids)
+        except storage_unlock.StorageUnlockError as exc:
+            return [], str(exc)
+        return [luks.mapper_path(uuid) for uuid in uuids], None
+
+    def _opened_ceph_paths(self, paths: list[str]) -> list[str]:
+        """Return the mapper of each enrolled disk in ``paths``, starting unlock if needed."""
+        mappers = []
+        for path in paths:
+            try:
+                uuid = luks.luks_uuid(path)
+            except luks.LUKSError as exc:
+                logger.warning("Cannot read the LUKS header of %s: %s", path, exc)
+                uuid = None
+            mappers.append(luks.mapper_path(uuid) if uuid else path)
+
+        if storage_unlock.locked():
+            self._vault_notes.append("waiting for storage unlock")
+            try:
+                storage_unlock.start()
+            except storage_unlock.StorageUnlockError as exc:
+                logger.error("Cannot start the storage unlock service: %s", exc)
+        return mappers
 
     def _ensure_ceph_encryption(self, channels: dict[str, str]) -> str | None:
         """Let MicroCeph encrypt disks, before any is added, when it is asked to.
@@ -1317,7 +1416,7 @@ class MicroCloudCharm(ops.CharmBase):
         snap does not connect on its own. Only called before the unit joins,
         since the daemon restarts to pick the interface up.
         """
-        if not channels.get("microceph") or not encryption.encrypts_ceph(self.config):
+        if not channels.get("microceph") or not encryption.needs_dm_crypt(self.config):
             return None
         try:
             if not snap.plug_connected("microceph:dm-crypt"):

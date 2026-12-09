@@ -195,3 +195,11 @@ juju integrate microcloud:vault-kv vault:vault-kv
 Each unit asks Vault for an AppRole on the application's KV version 2 mount, `charm-<app>-storage`, bound to the egress subnets of its `vault-kv` binding. Bind `vault-kv` to a space from which the unit reaches Vault, and behind NAT set the model's `egress-subnets` to the address Vault sees. Each application relates on its own, including member applications.
 
 Each unit writes the role ID, secret ID, Vault's URL and mount to `/var/lib/microcloud/storage-unlock/config.json`, and Vault's CA to `vault-ca.pem` beside it. Both files are readable by root only. They stay when the relation is removed. Until Vault has sent the credentials, the unit adds `waiting for Vault credentials` to its status.
+
+With `storage-encryption=vault`, each unit encrypts its Ceph disks with LUKS2 before it joins the cluster, and MicroCloud gets the mappers, `/dev/mapper/crypt-<luks-uuid>`, in their place:
+
+* The unit stores a random 128-byte key for each disk at `<mount>/<unit>/luks/<luks-uuid>`, with the unit name dashed (`microcloud-0`), before it formats the disk. It never replaces a key.
+* It checks every disk before it erases any: a disk that is mounted, swap, held by anything else or under the root filesystem blocks the unit. Without `storage-wipe`, so does a disk with a signature or with a LUKS header whose key is not in the mount. A header whose key is in the mount is reopened, never reformatted.
+* `microcloud-storage-unlock.service` opens the disks at boot with their keys from Vault, and retries until Vault answers. Nothing waits for it, so MicroCeph starts each OSD once its disk opens. A unit with a closed disk adds `waiting for storage unlock` to its status and starts the service again.
+* A unit with local storage blocks: the charm cannot encrypt it yet.
+* MicroCeph must accept an opened LUKS mapper as an OSD, which needs a channel with canonical/microceph#929.
