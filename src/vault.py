@@ -57,7 +57,7 @@ def key_prefix(unit_name: str) -> str:
     return unit_name.replace("/", "-")
 
 
-def _write(path: Path, content: str) -> bool:
+def write_private(path: Path, content: str) -> bool:
     """Replace ``path`` with ``content``, readable by root only. True if it changed."""
     try:
         if path.read_text() == content:
@@ -91,8 +91,10 @@ def write_config(credentials: Credentials, unit_name: str) -> bool:
         "unit": key_prefix(unit_name),
     }
     # The CA first: the config names a server the CA must already verify.
-    changed = _write(CA_FILE, credentials.ca_certificate)
-    return _write(CONFIG_FILE, json.dumps(config, indent=2, sort_keys=True) + "\n") or changed
+    changed = write_private(CA_FILE, credentials.ca_certificate)
+    return (
+        write_private(CONFIG_FILE, json.dumps(config, indent=2, sort_keys=True) + "\n") or changed
+    )
 
 
 class VaultKv:
