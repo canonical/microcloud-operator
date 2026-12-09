@@ -376,6 +376,64 @@ run "rejects_an_in_model_cos_endpoint" {
   expect_failures = [var.cos]
 }
 
+run "rejects_creating_a_model_with_a_uuid" {
+  command = plan
+
+  variables {
+    model = {
+      uuid   = "00000000-0000-0000-0000-000000000000"
+      create = true
+    }
+  }
+
+  expect_failures = [var.model]
+}
+
+run "rejects_an_existing_model_without_a_uuid" {
+  command = plan
+
+  variables {
+    model = { create = false }
+  }
+
+  expect_failures = [var.model]
+}
+
+run "rejects_model_settings_for_an_existing_model" {
+  command = plan
+
+  variables {
+    model = {
+      uuid   = "00000000-0000-0000-0000-000000000000"
+      create = false
+      name   = "staging"
+    }
+  }
+
+  expect_failures = [var.model]
+}
+
+run "plans_with_a_model_uuid_known_only_after_apply" {
+  command = plan
+
+  module {
+    source = "./tests/model_in_same_root"
+  }
+}
+
+run "deploys_into_a_model_created_in_the_same_apply" {
+  command = apply
+
+  module {
+    source = "./tests/model_in_same_root"
+  }
+
+  assert {
+    condition     = output.model_uuid == output.shared_model_uuid
+    error_message = "MicroCloud should be deployed into the model the root created"
+  }
+}
+
 run "plans_with_cos_offers_known_only_after_apply" {
   command = plan
 
