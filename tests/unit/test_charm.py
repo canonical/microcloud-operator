@@ -40,6 +40,7 @@ def _charm_stub():
     )
     stub._check_storage_encryption.return_value = None
     stub._ensure_ceph_encryption.return_value = None
+    stub._reconcile_vault.return_value = None
     return stub
 
 
@@ -284,6 +285,77 @@ class TestStorageEncryptionNotes:
 
     def test_an_unchanged_mode_is_not_reported(self):
         assert self._notes({"storage-encrypt": True}, enrolled="microceph") == []
+
+
+class TestReconcileVault:
+    def _reconcile(self, *, related=True, subnets=("10.0.0.5/32",), credentials=None, error=None):
+        import vault
+        from charm import MicroCloudCharm
+
+        stub = MagicMock(spec=MicroCloudCharm)
+        stub.unit.name = "microcloud/0"
+        stub._vault = MagicMock()
+        stub._vault_notes = []
+        stub._vault.relation.return_value = MagicMock() if related else None
+        stub._vault.credentials.return_value = credentials
+        stub._vault_egress_subnets.return_value = list(subnets)
+        with patch("charm.vault.write_config", return_value=True) as write:
+            if error:
+                write.side_effect = vault.VaultConfigError(error)
+            problem = MicroCloudCharm._reconcile_vault(stub)
+        return problem, stub, write
+
+    def _credentials(self):
+        import vault
+
+        return vault.Credentials("https://vault:8200", "ca", "mount", "role", "secret")
+
+    def test_nothing_without_the_relation(self):
+        problem, stub, write = self._reconcile(related=False)
+        assert problem is None
+        assert stub._vault_notes == []
+        stub._vault.request.assert_not_called()
+        write.assert_not_called()
+
+    def test_waits_for_credentials_without_blocking(self):
+        problem, stub, write = self._reconcile()
+        assert problem is None
+        stub._vault.request.assert_called_once_with(["10.0.0.5/32"])
+        assert stub._vault_notes == ["waiting for Vault credentials"]
+        write.assert_not_called()
+
+    def test_no_egress_subnet(self):
+        problem, stub, _ = self._reconcile(subnets=())
+        assert problem is None
+        stub._vault.request.assert_not_called()
+        assert stub._vault_notes == ["no egress subnet for vault-kv"]
+
+    def test_writes_the_unlock_settings(self):
+        credentials = self._credentials()
+        problem, stub, write = self._reconcile(credentials=credentials)
+        assert problem is None
+        assert stub._vault_notes == []
+        write.assert_called_once_with(credentials, "microcloud/0")
+
+    def test_blocks_when_the_settings_cannot_be_written(self):
+        problem, _, _ = self._reconcile(credentials=self._credentials(), error="Cannot write x")
+        assert problem == "Cannot write x"
+
+    def test_egress_subnets_come_from_the_binding(self):
+        import ipaddress
+
+        from charm import MicroCloudCharm
+
+        stub = MagicMock(spec=MicroCloudCharm)
+        stub._network = MagicMock()
+        stub._network.binding_network.return_value.egress_subnets = [
+            ipaddress.ip_network("10.0.0.5/32")
+        ]
+        assert MicroCloudCharm._vault_egress_subnets(stub) == ["10.0.0.5/32"]
+        stub._network.binding_network.assert_called_once_with("vault-kv")
+
+        stub._network.binding_network.return_value = None
+        assert MicroCloudCharm._vault_egress_subnets(stub) == []
 
 
 class TestEnsureCephEncryption:

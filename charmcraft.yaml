@@ -152,6 +152,10 @@ requires:
     interface: loki_push_api
     limit: 1
     optional: true
+  vault-kv:
+    interface: vault-kv
+    limit: 1
+    optional: true
 
 storage:
   local:
