@@ -14,7 +14,7 @@ import json
 import os
 import subprocess
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 NETPLAN_FILE = Path("/etc/netplan/90-microcloud-lo.yaml")
@@ -35,15 +35,47 @@ def _run(*command: str) -> str:
         raise LoopbackError(f"{' '.join(command)}: {exc}") from exc
 
 
-def host_addresses() -> dict[str, set[ipaddress.IPv6Address]]:
-    """Return this machine's global IPv6 addresses, by interface."""
+def _links() -> list[dict]:
+    """Read global IPv6 addresses, including their interfaces and prefix lengths."""
     try:
-        links = json.loads(_run("ip", "-json", "-6", "address", "show", "scope", "global"))
+        return json.loads(_run("ip", "-json", "-6", "address", "show", "scope", "global"))
     except json.JSONDecodeError as exc:
         raise LoopbackError(f"ip address show: {exc}") from exc
 
+
+def select_provisioned(
+    networks: Iterable[ipaddress.IPv6Network],
+) -> dict[ipaddress.IPv6Network, ipaddress.IPv6Address]:
+    """Select exactly one installed loopback /128 per service subnet."""
+    matches = {network: [] for network in networks}
+    if not matches:
+        return {}
+    for link in _links():
+        for info in link.get("addr_info", []):
+            if info.get("family") != "inet6" or info.get("scope") != "global":
+                continue
+            address = ipaddress.IPv6Address(info["local"])
+            for network, found in matches.items():
+                if address in network:
+                    if link["ifname"] != "lo" or info.get("prefixlen") != 128:
+                        raise LoopbackError(
+                            f"{address} in {network} must be a /128 on lo (found on {link['ifname']})"
+                        )
+                    if info.get("tentative") or info.get("dadfailed"):
+                        raise LoopbackError(f"{address} on lo is not ready")
+                    found.append(address)
+    for network, found in matches.items():
+        if len(found) != 1:
+            raise LoopbackError(
+                f"Expected one provisioned /128 on lo in {network}, found {len(found)}"
+            )
+    return {network: found[0] for network, found in matches.items()}
+
+
+def host_addresses() -> dict[str, set[ipaddress.IPv6Address]]:
+    """Return this machine's global IPv6 addresses, by interface."""
     addresses: dict[str, set[ipaddress.IPv6Address]] = {}
-    for link in links:
+    for link in _links():
         for addr in link.get("addr_info", []):
             # "ip" leaves an empty object for each address the scope filter hides.
             if addr.get("family") != "inet6" or addr.get("scope") != "global":

@@ -105,7 +105,7 @@ provides:
     interface: microcloud_cluster
     optional: true
   # The DPUs in this unit's host, each a microcloud-dpu unit. The DPU agents
-  # accept LXD only from this unit's address on the cluster binding.
+  # accept LXD only from this unit's selected cluster address.
   dpus:
     interface: lxd_dpu
     optional: true
@@ -328,20 +328,33 @@ config:
     # Networks with no interface on the machines: each machine's address
     # in them sits on "lo" and is reached over BGP. Juju cannot place a
     # unit on a machine with no interface in a bound space, so name these
-    # networks here and leave their endpoints out of "--bind". The charm
-    # puts each unit's address on "lo" and in
-    # /etc/netplan/90-microcloud-lo.yaml; advertising it is left to the
-    # machine's routing daemon.
+    # networks here and leave their endpoints out of "--bind".
     # ------------------------------------------------------------------
+    preconfigured-service-addresses:
+      type: boolean
+      default: false
+      description: >
+        Select the existing global /128 on lo in each configured service subnet.
+        Provision these addresses before the charm runs. OAM may be IPv4 or IPv6.
+        When false, keep the existing IPv6 address derivation and Netplan management.
+
+    microcloud-internal-network:
+      type: string
+      default: ""
+      description: >
+        IPv6 /64 containing the provisioned MicroCloud internal /128 on lo.
+        Use it for peer identity and unicast bootstrap and join. When empty,
+        use the cluster binding. Requires preconfigured-service-addresses.
+
     ceph-public-network:
       type: string
       default: ""
       description: >
         IPv6 /64 of the Ceph public network, e.g. "fd00:3::/64", or a /56
         pool, e.g. "fd00:400::/56", whose first /64 (slot 0) is used. When
-        set, it replaces the "ceph-public" binding. Each unit's address in
-        it is that /64 with the host part of the unit's cluster address. A
-        unit blocks if its machine holds another address in that /64.
+        set, it replaces the "ceph-public" binding. With preconfigured-service-addresses,
+        the charm selects the provisioned loopback /128. Otherwise it uses the
+        host part of the unit's IPv6 cluster address.
 
     ceph-internal-network:
       type: string
@@ -356,8 +369,8 @@ config:
       default: ""
       description: >
         IPv6 /64 of the OVN underlay network. When set, it replaces the
-        "ovn-underlay" binding: each unit's underlay address is this /64
-        with the host part of the unit's cluster address.
+        "ovn-underlay" binding. The charm uses the same address selection
+        mode as for "ceph-public-network".
 
     bgp-uplinks:
       type: string

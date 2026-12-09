@@ -14,6 +14,31 @@ Run `juju deploy <charm> --config orchestrator=true`.
 
 The application with `orchestrator=true` starts the MicroCloud cluster. Without it, units wait for an `orchestrator` relation and never form a cluster of their own.
 
+## Provisioned service addresses
+
+When provisioning configures service addresses on loopback, set
+`preconfigured-service-addresses=true` and pass the service subnets in the
+application config. Each unit looks for one global IPv6 /128 on `lo` in each
+configured subnet. IPv4 and IPv6 management bindings both work. Provisioning
+owns the choice of address, Netplan and, on hosts where it configures BIRD,
+route advertisement. Leave `bgp-uplinks` empty on those hosts.
+
+For example, a host with one subnet each for MicroCloud, Ceph replication,
+and Ceph clients can use the following configuration.
+
+```yaml
+preconfigured-service-addresses: true
+microcloud-internal-network: "fd00:0:0:101::/64"
+ceph-internal-network: "fd00:0:0:300::/64"
+ceph-public-network: "fd00:0:0:400::/64"
+```
+
+`microcloud-internal-network` selects the address for MicroCloud peer
+sessions. The Ceph options supply networks to the preseed. A Ceph /56
+selects its first /64 for host address discovery. A host with a provisioned
+OVN underlay can also set `ovn-underlay-network`. A missing or ambiguous
+address blocks the unit before bootstrap.
+
 ## Orchestrator and member applications
 
 A Juju application has one architecture and one hardware profile. To add machines of another architecture or profile to the same MicroCloud, deploy them as a *member* application and relate it to the *orchestrator* application:
@@ -86,7 +111,7 @@ Replace a failure domain's last member before removing it. The leader only check
 
 ## DPUs
 
-The [`microcloud-dpu`](https://github.com/canonical/microcloud-dpu-operator) charm runs the LXD DPU agent on each BlueField DPU of a host. Relate it on the `dpus` endpoint. The DPUs pair over the network of the `cluster` binding: LXD gives each DPU the unit's cluster address in its join token, and the agent accepts LXD from that address only. Bind the DPU charm to the same space:
+The [`microcloud-dpu`](https://github.com/canonical/microcloud-dpu-operator) charm runs the LXD DPU agent on each BlueField DPU of a host. Relate it on the `dpus` endpoint. LXD gives each DPU the host's cluster address in its join token, and the agent accepts LXD from that address only. The host uses the provisioned address selected by `microcloud-internal-network` when configured. With Juju-managed networks, bind both charms to the internal space as shown below.
 
 ```sh
 juju deploy <charm> microcloud ... --bind cluster=internal
@@ -106,4 +131,4 @@ DPU problems never block the unit. It adds them to its status instead, for examp
 * `DPU name <name> is taken`: LXD already has a constituent or a pending token with that name that this unit didn't issue. Remove it, or wait for the token to expire.
 * `cannot pair DPU <name>` or `cannot pair DPUs; see juju debug-log`: the LXD call failed.
 
-The `lxd_dpu` interface has no application data. Each unit publishes `member` (its LXD member name), `cluster-address` (its `cluster` binding address, which LXD advertises in join tokens and the only source the DPU agents accept) and `tokens` (the secret ID per DPU unit waiting to join). Each DPU unit publishes `name`, `host`, `address` and, once joined, `joined`. The `microcloud-dpu` README describes both sides.
+The `lxd_dpu` interface has no application data. Each unit publishes `member` (its LXD member name), `cluster-address` (the host's selected cluster address, which LXD advertises in join tokens and the only source the DPU agents accept) and `tokens` (the secret ID per DPU unit waiting to join). Each DPU unit publishes `name`, `host`, `address` and, once joined, `joined`. The `microcloud-dpu` README describes both sides.
