@@ -16,12 +16,13 @@ The application with `orchestrator=true` starts the MicroCloud cluster. Without 
 
 ## Provisioned service addresses
 
-When provisioning configures service addresses on loopback, set
-`preconfigured-service-addresses=true` and pass the service subnets in the
-application config. Each unit looks for one global IPv6 /128 on `lo` in each
-configured subnet. IPv4 and IPv6 management bindings both work. Provisioning
-owns the choice of address, Netplan and route advertisement: the charm
-configures no routing daemon.
+A service network with no interface on the machines is named in the
+application config instead of being bound to a space. Each unit looks for one
+global IPv6 /128 on `lo` in each configured subnet. IPv4 and IPv6 management
+bindings both work. Provisioning owns the choice of address, Netplan and route
+advertisement: the charm puts no address on `lo` and configures no routing
+daemon. `preconfigured-service-addresses` is deprecated and ignored: this is
+the only mode.
 
 MicroCloud adds MicroOVN to the cluster whenever that snap's daemon runs on
 the machines, whatever `snap-channel-microovn` says. Provisioning that installs
@@ -32,7 +33,6 @@ For example, a host with one subnet each for MicroCloud, Ceph replication,
 and Ceph clients can use the following configuration.
 
 ```yaml
-preconfigured-service-addresses: true
 microcloud-internal-network: "fd00:0:0:101::/64"
 ceph-internal-network: "fd00:0:0:300::/64"
 ceph-public-network: "fd00:0:0:400::/64"
