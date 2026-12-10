@@ -639,16 +639,15 @@ class TestStorageProblem:
 
 
 # ---------------------------------------------------------------------------
-# Status (loopback handling — left intact for PR #135)
+# Provisioned service addresses
 # ---------------------------------------------------------------------------
 
 
-class TestHeldStatus:
-    def test_preconfigured_addresses_pass_to_peers_without_writing_loopback(self):
+class TestProvisionedServiceAddresses:
+    def test_provisioned_addresses_pass_to_peers(self):
         from charm import MicroCloudCharm
 
         stub = _charm_stub()
-        stub.config = {"preconfigured-service-addresses": True}
         stub._network = MagicMock(spec=UnitNetwork)
         stub._coordinator = MagicMock()
         stub._network.ovn_uplink_interface.return_value = ("", None)
@@ -657,32 +656,11 @@ class TestHeldStatus:
         stub._network.bind_address.return_value = "fd00:101::cafe"
         stub._storage_ceph_paths.return_value = ([], None)
         stub._check_cluster_mode.return_value = "Awaiting cluster"
-        with (
-            patch("charm.loopback.ensure") as ensure,
-            patch("charm.microcloud.is_initialized", return_value=False),
-        ):
+        with patch("charm.microcloud.is_initialized", return_value=False):
             MicroCloudCharm._reconcile(stub)
-        ensure.assert_not_called()
         published = stub._coordinator.publish_identity.call_args.kwargs
         assert published["loopback_addresses"] == {"fd00:101::/64": "fd00:101::cafe"}
         assert published["address"] == "fd00:101::cafe"
-
-    def test_a_loopback_problem_blocks(self):
-        import ops
-
-        from charm import MicroCloudCharm
-
-        stub = _charm_stub()
-        stub._network = MagicMock(spec=UnitNetwork)
-        stub._network.ovn_uplink_interface.return_value = ("", None)
-        stub._network.resolve_service_networks.return_value = None
-        stub._coordinator = MagicMock()
-
-        with patch("charm.loopback.ensure", return_value="Cannot put addresses on lo: boom"):
-            MicroCloudCharm._reconcile(stub)
-
-        assert stub.unit.status == ops.BlockedStatus("Cannot put addresses on lo: boom")
-        stub._coordinator.publish_identity.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -2419,10 +2397,7 @@ class TestDPUs:
         model.get_binding.return_value.network.bind_address = "10.0.0.1"
         stub._network = UnitNetwork(
             model,
-            {
-                "preconfigured-service-addresses": True,
-                "microcloud-internal-network": "fd00:101::/64",
-            },
+            {"microcloud-internal-network": "fd00:101::/64"},
         )
         address = "fd00:101::cafe"
         lo = {

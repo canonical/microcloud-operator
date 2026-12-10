@@ -382,14 +382,7 @@ class MicroCloudCharm(ops.CharmBase):
             self.unit.status = self._problem_status(problem)
             return
 
-        # Before anything names these addresses: MicroCloud looks for them on
-        # the host when it reads the preseed.
         addresses = self._network.service_addresses()
-        if not self.config.get("preconfigured-service-addresses", False):
-            problem = loopback.ensure(addresses)
-            if problem:
-                self.unit.status = self._problem_status(problem)
-                return
 
         storage_ceph_paths, problem = self._storage_ceph_paths()
         if problem:
@@ -1072,7 +1065,7 @@ class MicroCloudCharm(ops.CharmBase):
             return None
 
         # A unit that is not clustered yet waits until its peers answer on
-        # their derived addresses: until those are advertised both ways, a
+        # their service addresses: until those are advertised both ways, a
         # join session would start Ceph or OVN on addresses nothing can reach.
         if not initialized and not self._coordinator.published_ready():
             waiting = self._unreachable_peer()
@@ -1103,10 +1096,10 @@ class MicroCloudCharm(ops.CharmBase):
         return None
 
     def _unreachable_peer(self) -> str | None:
-        """Return which peer does not answer on a derived address yet, or None.
+        """Return which peer does not answer on a service address yet, or None.
 
         Each peer is pinged on its address in every network this unit has a
-        derived address in, from that address.
+        service address in, from that address.
         """
         own = {
             str(network): str(address)
