@@ -326,9 +326,11 @@ config:
 
     # ------------------------------------------------------------------
     # Networks with no interface on the machines: each machine's address
-    # in them sits on "lo" and is reached over BGP. Juju cannot place a
-    # unit on a machine with no interface in a bound space, so name these
-    # networks here and leave their endpoints out of "--bind".
+    # in them sits on "lo" and is reached over BGP. The charm configures no
+    # routing: advertising these addresses is up to whatever provisions the
+    # machines. Juju cannot place a unit on a machine with no interface in a
+    # bound space, so name these networks here and leave their endpoints out
+    # of "--bind".
     # ------------------------------------------------------------------
     preconfigured-service-addresses:
       type: boolean
@@ -371,19 +373,6 @@ config:
         IPv6 /64 of the OVN underlay network. When set, it replaces the
         "ovn-underlay" binding. The charm uses the same address selection
         mode as for "ceph-public-network".
-
-    bgp-uplinks:
-      type: string
-      default: ""
-      description: >
-        Comma-separated interfaces that link the machine to a routed fabric,
-        e.g. "eth1,eth2". When set, the charm advertises each unit's
-        addresses in the networks above over BGP on these interfaces, with
-        BIRD from the MicroOVN snap, and runs nothing else from that snap:
-        MicroOVN is not added to the cluster. Each interface peers with the
-        router it finds from Router Advertisements. Needs
-        "snap-channel-microovn" for the snap, and at least one of the
-        network options above.
 
     # ------------------------------------------------------------------
     # Observability options (used only when cos-agent is related)
