@@ -10,7 +10,7 @@ import ops
 import cluster_relation
 import lxd_cluster
 import snap
-from cluster import ClusterCoordinator
+from cluster import MODE_MEMBER, ClusterCoordinator
 from dpu_relation import DPURelation, active_dpu_names, ovn_sources
 from problems import Transient
 
@@ -20,6 +20,7 @@ CLEAR_CHANNEL = "DPUs run OVN; clear snap-channel-microovn"
 STOP_SERVICES = "DPUs run OVN; stop MicroOVN's services other than bird"
 HOST_CONFLICT = "OVN from both the hosts and the DPUs"
 DPU_CONFLICT = "OVN from more than one DPU application"
+MEMBER_SOURCE = "Relate the DPU OVN provider to the MicroCloud orchestrator"
 WAITING_CONSTITUENTS = "Waiting for DPU constituents to be removed before clearing OVN access"
 
 _MICROOVN_SNAP = "microovn"
@@ -106,6 +107,10 @@ class OVNAccess:
                 if applied:
                     return Transient("Waiting for DPU OVN access data")
                 return None
+            if self._coordinator.cluster_mode() == MODE_MEMBER:
+                # The LXD settings are shared even when the Juju applications
+                # have different leaders. Only the orchestrator owns them.
+                return MEMBER_SOURCE
 
             source = sources[0]
             problem = self._check_hosts(
