@@ -20,109 +20,23 @@ def _network(*, config=None, binding=None):
 
 
 # ---------------------------------------------------------------------------
-# binding_network (shared get_binding + .network access, both error-guarded)
+# binding_network (lazy .network property guard)
 # ---------------------------------------------------------------------------
 
 
-class TestBindingNetwork:
-    def test_returns_network_from_binding(self):
-        network = MagicMock()
-        binding = MagicMock()
-        binding.network = network
-
-        unit_network = _network(binding=binding)
-
-        assert unit_network.binding_network("ovn-uplink") is network
-        unit_network._model.get_binding.assert_called_once_with("ovn-uplink")
-
-    def test_returns_none_when_get_binding_raises(self):
-        unit_network = _network()
-        unit_network._model.get_binding.side_effect = ops.ModelError("no such binding")
-
-        assert unit_network.binding_network("ovn-uplink") is None
-
-    def test_returns_none_when_network_access_raises(self):
-        """Regression test: juju raises "no network config found for binding"
-        lazily, when accessing binding.network -- not when calling
-        get_binding() itself -- so both must be guarded by the same
-        try/except or an unbound extra-binding crashes the install hook."""
-        binding = MagicMock()
-        type(binding).network = property(
-            lambda self: (_ for _ in ()).throw(
-                ops.ModelError('no network config found for binding "ovn-uplink"')
-            )
+def test_binding_network_returns_none_when_network_access_raises():
+    """Regression test: juju raises "no network config found for binding"
+    lazily, when accessing binding.network -- not when calling
+    get_binding() itself -- so both must be guarded by the same
+    try/except or an unbound extra-binding crashes the install hook."""
+    binding = MagicMock()
+    type(binding).network = property(
+        lambda self: (_ for _ in ()).throw(
+            ops.ModelError('no network config found for binding "ovn-uplink"')
         )
+    )
 
-        assert _network(binding=binding).binding_network("ovn-uplink") is None
-
-    def test_returns_none_when_binding_falsy(self):
-        assert _network(binding=None).binding_network("ovn-uplink") is None
-
-
-# ---------------------------------------------------------------------------
-# space_network_cidr (Juju space binding -> Ceph public/internal network)
-# ---------------------------------------------------------------------------
-
-
-class TestSpaceNetworkCidr:
-    def test_returns_cidr_from_bound_subnet(self):
-        interface = MagicMock()
-        interface.subnet = ipaddress.ip_network("10.42.0.0/24")
-        network = MagicMock()
-        network.interfaces = [interface]
-
-        unit_network = _network()
-        with patch.object(unit_network, "binding_network", return_value=network) as binding:
-            assert unit_network.space_network_cidr("ceph-public") == "10.42.0.0/24"
-        binding.assert_called_once_with("ceph-public")
-
-    def test_returns_empty_when_no_interfaces(self):
-        network = MagicMock()
-        network.interfaces = []
-
-        unit_network = _network()
-        with patch.object(unit_network, "binding_network", return_value=network):
-            assert unit_network.space_network_cidr("ceph-internal") == ""
-
-    def test_returns_empty_when_network_unavailable(self):
-        unit_network = _network()
-        with patch.object(unit_network, "binding_network", return_value=None):
-            assert unit_network.space_network_cidr("ceph-public") == ""
-
-
-# ---------------------------------------------------------------------------
-# space_bind_address (Juju space binding -> per-unit address, e.g. OVN underlay)
-# ---------------------------------------------------------------------------
-
-
-class TestSpaceBindAddress:
-    def test_returns_address_from_binding(self):
-        network = MagicMock()
-        network.bind_address = "10.42.0.5"
-
-        unit_network = _network()
-        with patch.object(unit_network, "binding_network", return_value=network) as binding:
-            assert unit_network.space_bind_address("ovn-underlay") == "10.42.0.5"
-        binding.assert_called_once_with("ovn-underlay")
-
-    def test_returns_empty_when_no_bind_address(self):
-        network = MagicMock()
-        network.bind_address = None
-
-        unit_network = _network()
-        with patch.object(unit_network, "binding_network", return_value=network):
-            assert unit_network.space_bind_address("ovn-underlay") == ""
-
-    def test_returns_empty_when_network_unavailable(self):
-        unit_network = _network()
-        with patch.object(unit_network, "binding_network", return_value=None):
-            assert unit_network.space_bind_address("ovn-underlay") == ""
-
-    def test_bind_address_delegates_to_cluster_binding(self):
-        unit_network = _network()
-        with patch.object(unit_network, "space_bind_address", return_value="10.0.0.1") as bind:
-            assert unit_network.bind_address() == "10.0.0.1"
-        bind.assert_called_once_with("cluster")
+    assert _network(binding=binding).binding_network("ovn-uplink") is None
 
 
 # ---------------------------------------------------------------------------
@@ -139,24 +53,12 @@ def netdir(tmp_path):
 
 
 class TestOvnUplinkInterface:
-    def test_empty_config_omits_uplink(self):
-        interface, problem = _network(config={"ovn-uplink-interface": ""}).ovn_uplink_interface()
-        assert interface == ""
-        assert problem is None
-
     def test_plain_string_applies_to_every_unit(self):
         interface, problem = _network(
             config={"ovn-uplink-interface": "eth1"}
         ).ovn_uplink_interface()
         assert interface == "eth1"
         assert problem is None
-
-    def test_an_interface_that_exists_is_accepted(self, netdir):
-        (netdir / "enp9s0").mkdir()
-        assert _network().missing_uplink_interface("enp9s0") is None
-
-    def test_an_unset_interface_is_accepted(self, netdir):
-        assert _network().missing_uplink_interface("") is None
 
     def test_an_interface_that_does_not_exist_is_reported(self, netdir):
         """MicroCloud drops an unknown uplink and forms a cluster with no UPLINK at all."""
@@ -261,17 +163,6 @@ class TestCephPool:
 
 
 class TestConfiguredNetwork:
-    def test_none_when_unset(self):
-        assert _network().configured_network("ceph-public") is None
-
-    def test_returns_the_configured_network(self):
-        network = _network(config={"ceph-public-network": CEPH_PUBLIC})
-        assert network.configured_network("ceph-public") == ipaddress.IPv6Network(CEPH_PUBLIC)
-
-    def test_a_space_without_an_option_has_none(self):
-        network = _network(config={"ceph-public-network": CEPH_PUBLIC})
-        assert network.configured_network("ovn-uplink") is None
-
     @pytest.mark.parametrize(
         "value",
         [

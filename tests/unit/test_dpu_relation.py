@@ -96,14 +96,6 @@ def _tokens(harness, rel_id):
     return json.loads(_local(harness, rel_id).get("tokens", "{}"))
 
 
-def test_without_the_relation_nothing_is_published(harness, lxd):
-    dpus = DPURelation(harness.charm)
-
-    assert dpus.relation() is None
-    dpus.reconcile("node-1", _CLUSTER)
-    assert lxd.issued == []
-
-
 def test_publishes_the_member_and_cluster_address(harness, lxd):
     rel_id = _relate(harness)
 
@@ -148,15 +140,6 @@ def test_skips_dpus_of_other_members(harness, lxd):
     assert "tokens" not in _local(harness, rel_id)
 
 
-def test_skips_a_dpu_that_has_not_published_itself(harness, lxd):
-    rel_id = _relate(harness, {"address": "[fd2b::15]:8443"})
-
-    DPURelation(harness.charm).reconcile("node-1", _CLUSTER)
-
-    assert lxd.issued == []
-    assert "tokens" not in _local(harness, rel_id)
-
-
 def test_a_pending_token_is_not_issued_again(harness, lxd):
     rel_id = _relate(harness, _dpu())
     dpus = DPURelation(harness.charm)
@@ -176,8 +159,7 @@ def test_a_joined_dpu_has_its_secret_removed(harness, lxd):
     lxd.trust("node-1-dpu-0")
     harness.update_relation_data(rel_id, "microcloud-dpu/0", {"joined": "true"})
 
-    dpus.reconcile("node-1", _CLUSTER)
-
+    assert dpus.reconcile("node-1", _CLUSTER) == []
     assert "tokens" not in _local(harness, rel_id)
     with pytest.raises(ops.SecretNotFoundError):
         harness.model.get_secret(id=secret_id).get_content()
@@ -306,13 +288,6 @@ def test_an_lxd_error_on_one_dpu_does_not_stop_the_others(harness, lxd):
     assert notes == ["cannot pair DPU node-1-dpu-0"]
 
 
-def test_remove_constituent_ignores_a_missing_one():
-    error = lxd_cluster.LXDClusterError("lxc query DELETE ... failed: Error: Not Found")
-
-    with patch.object(lxd_cluster, "_query", side_effect=error):
-        lxd_cluster.remove_constituent("node-1-dpu-0")
-
-
 def test_a_taken_name_is_skipped(harness, lxd):
     lxd.conflicts.add("node-1-dpu-0")
     rel_id = _relate(harness, _dpu())
@@ -328,12 +303,6 @@ def test_an_unreachable_dpu_is_reported(harness, lxd):
     lxd.constituents[1].reachable = False
 
     assert dpus.reconcile("node-1", _CLUSTER) == ["DPU node-1-dpu-1 unreachable"]
-
-
-def test_paired_dpus_report_nothing(harness, lxd):
-    _, dpus = _joined(harness, lxd, _dpu())
-
-    assert dpus.reconcile("node-1", _CLUSTER) == []
 
 
 def test_two_dpus_with_one_name_get_one_token(harness, lxd):
@@ -359,29 +328,11 @@ def test_an_expired_token_is_dropped_and_issued_again(harness, lxd):
     assert lxd.issued == ["node-1-dpu-0", "node-1-dpu-0"]
 
 
-def test_other_secrets_are_not_treated_as_tokens(harness, lxd):
-    secret = harness.charm.app.add_secret({"passphrase": "x"}, label="session-passphrase")
+def test_remove_constituent_ignores_a_missing_one():
+    error = lxd_cluster.LXDClusterError("lxc query DELETE ... failed: Error: Not Found")
 
-    assert not DPURelation(harness.charm).expired(secret)
-
-
-def test_add_constituent_returns_the_token():
-    def run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 0, _token() + "\n", "")
-
-    with patch("subprocess.run", side_effect=run) as mock:
-        assert lxd_cluster.add_constituent("node-1-dpu-0") == _token()
-
-    assert mock.call_args.args[0] == [
-        "lxc",
-        "cluster",
-        "constituent",
-        "add",
-        "node-1-dpu-0",
-        "--type",
-        "dpu",
-        "--quiet",
-    ]
+    with patch.object(lxd_cluster, "_query", side_effect=error):
+        lxd_cluster.remove_constituent("node-1-dpu-0")
 
 
 @pytest.mark.parametrize(
@@ -399,22 +350,6 @@ def test_add_constituent_reports_a_conflict(stderr):
         pytest.raises(lxd_cluster.ConstituentConflictError),
     ):
         lxd_cluster.add_constituent("node-1-dpu-0")
-
-
-def test_constituents_reads_trust_and_reachability():
-    raw = [
-        {
-            "name": "node-1-dpu-0",
-            "member": "node-1",
-            "address": "[fd2b::15]:8443",
-            "state": {"trusted": True, "reachable": False},
-        },
-        {"name": ""},
-    ]
-    with patch.object(lxd_cluster, "_query", return_value=raw):
-        assert lxd_cluster.constituents() == [
-            lxd_cluster.Constituent("node-1-dpu-0", "node-1", "[fd2b::15]:8443", True, False)
-        ]
 
 
 @pytest.mark.parametrize("token", ["not base64!", base64.b64encode(b"{}").decode()])

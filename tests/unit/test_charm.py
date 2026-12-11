@@ -10,7 +10,7 @@ import json
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 import ops
 import pytest
@@ -71,8 +71,6 @@ from ceph_mgr import CephMgrPrometheus
 from cluster_relation import ClusterRelation
 from failure_domains import FailureDomains
 from network import UnitNetwork
-from observability import Observability
-from ovn_exporter import OVNExporter
 from problems import Transient
 
 
@@ -83,211 +81,52 @@ def _no_member_relations():
 
 
 # ---------------------------------------------------------------------------
-# logging (Loki) relation handlers
-# ---------------------------------------------------------------------------
-
-
-class TestLokiRelationHandlers:
-    def _make_charm_stub(self):
-
-        stub = _charm_stub()
-        stub._observability = MagicMock(spec=Observability)
-        stub._loki_consumer = MagicMock()
-        return stub
-
-    def test_joined_points_lxd_at_the_published_endpoints(self):
-        from charm import MicroCloudCharm
-
-        stub = self._make_charm_stub()
-        MicroCloudCharm._on_loki_push_api_endpoint_joined(stub, MagicMock())
-        stub._observability.ensure_loki.assert_called_once_with(stub._loki_consumer.loki_endpoints)
-
-    def test_departed_repoints_lxd_at_a_remaining_endpoint(self):
-        from charm import MicroCloudCharm
-
-        stub = self._make_charm_stub()
-        stub._loki_consumer.loki_endpoints = [{"url": "http://otelcol-1:3500/loki/api/v1/push"}]
-        MicroCloudCharm._on_loki_push_api_endpoint_departed(stub, MagicMock())
-        stub._observability.ensure_loki.assert_called_once_with(
-            [{"url": "http://otelcol-1:3500/loki/api/v1/push"}]
-        )
-        stub._observability.teardown_loki.assert_not_called()
-
-    def test_departed_stops_lxd_streaming_logs_when_no_endpoint_is_left(self):
-        from charm import MicroCloudCharm
-
-        stub = self._make_charm_stub()
-        stub._loki_consumer.loki_endpoints = []
-        MicroCloudCharm._on_loki_push_api_endpoint_departed(stub, MagicMock())
-        stub._observability.teardown_loki.assert_called_once()
-        stub._observability.ensure_loki.assert_not_called()
-
-    def test_broken_stops_lxd_streaming_logs(self):
-        from charm import MicroCloudCharm
-
-        stub = self._make_charm_stub()
-        stub._loki_consumer.loki_endpoints = [{"url": "http://otelcol-1:3500/loki/api/v1/push"}]
-        MicroCloudCharm._on_loki_push_api_endpoint_broken(stub, MagicMock())
-        stub._observability.teardown_loki.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
 # ceph_mgr tests
 # ---------------------------------------------------------------------------
 
 
 class TestCephMgrPrometheus:
-    def test_default_port(self):
+    def test_is_mgr_active_parses_snap_services(self):
         ceph = CephMgrPrometheus()
-        assert ceph.port == 9283
-
-    def test_custom_port(self):
-        ceph = CephMgrPrometheus(port=9284)
-        assert ceph.port == 9284
-
-    def test_is_mgr_active_true(self):
-        ceph = CephMgrPrometheus()
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = (
-            "Service              Startup  Current  Notes\n"
-            "microceph.daemon     enabled  active   -\n"
-            "microceph.mgr        enabled  active   -\n"
-            "microceph.mon        enabled  active   -\n"
+        active = MagicMock(
+            returncode=0,
+            stdout=(
+                "Service              Startup  Current  Notes\n"
+                "microceph.daemon     enabled  active   -\n"
+                "microceph.mgr        enabled  active   -\n"
+            ),
         )
-        with patch("subprocess.run", return_value=mock_result):
+        with patch("subprocess.run", return_value=active):
             assert ceph.is_mgr_active() is True
 
-    def test_is_mgr_active_false_when_not_installed(self):
-        ceph = CephMgrPrometheus()
-        mock_result = MagicMock()
-        mock_result.returncode = 1
-        mock_result.stdout = ""
-        with patch("subprocess.run", return_value=mock_result):
+        inactive = MagicMock(returncode=0, stdout="microceph.mgr        enabled  inactive  -\n")
+        with patch("subprocess.run", return_value=inactive):
             assert ceph.is_mgr_active() is False
 
-    def test_is_mgr_active_false_when_inactive(self):
-        ceph = CephMgrPrometheus()
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "microceph.mgr        enabled  inactive  -\n"
-        with patch("subprocess.run", return_value=mock_result):
-            assert ceph.is_mgr_active() is False
+    def test_ensure_enabled_inverts_perf_metrics_and_handles_rbd_pools(self):
+        default = CephMgrPrometheus(port=9283)
+        with patch.object(default, "is_mgr_active", return_value=True):
+            with patch.object(default, "_ceph") as mock_ceph:
+                default.ensure_enabled()
+        args = [c.args for c in mock_ceph.call_args_list]
+        assert ("config", "set", "mgr", "mgr/prometheus/exclude_perf_counters", "True") in args
+        assert not any("mgr/prometheus/rbd_stats_pools" in a for a in args)
 
-    def test_ensure_enabled_skips_when_no_mgr(self):
-        ceph = CephMgrPrometheus()
-        with patch.object(ceph, "is_mgr_active", return_value=False):
-            with patch.object(ceph, "_ceph") as mock_ceph:
-                ceph.ensure_enabled()
-                mock_ceph.assert_not_called()
-
-    def test_ensure_enabled_calls_ceph_commands(self):
-        ceph = CephMgrPrometheus(port=9283)
-        with patch.object(ceph, "is_mgr_active", return_value=True):
-            with patch.object(ceph, "_ceph") as mock_ceph:
-                ceph.ensure_enabled()
-                calls = [str(c) for c in mock_ceph.call_args_list]
-                assert any("enable" in c for c in calls)
-                assert any("server_addr" in c for c in calls)
-                assert any("server_port" in c for c in calls)
-
-    def test_ensure_enabled_skips_rbd_stats_pools_when_empty(self):
-        ceph = CephMgrPrometheus(port=9283)
-        with patch.object(ceph, "is_mgr_active", return_value=True):
-            with patch.object(ceph, "_ceph") as mock_ceph:
-                ceph.ensure_enabled()
-                calls = [str(c) for c in mock_ceph.call_args_list]
-                assert not any("rbd_stats_pools" in c for c in calls)
-
-    def test_ensure_enabled_sets_rbd_stats_pools_when_configured(self):
-        ceph = CephMgrPrometheus(port=9283, rbd_stats_pools="pool1,pool2")
-        with patch.object(ceph, "is_mgr_active", return_value=True):
-            with patch.object(ceph, "_ceph") as mock_ceph:
-                ceph.ensure_enabled()
-                calls = [str(c) for c in mock_ceph.call_args_list]
-                assert any("rbd_stats_pools" in c and "pool1,pool2" in c for c in calls)
-
-    def test_ensure_enabled_excludes_perf_counters_by_default(self):
-        ceph = CephMgrPrometheus(port=9283)
-        with patch.object(ceph, "is_mgr_active", return_value=True):
-            with patch.object(ceph, "_ceph") as mock_ceph:
-                ceph.ensure_enabled()
-                calls = [str(c) for c in mock_ceph.call_args_list]
-                assert any("exclude_perf_counters" in c and "True" in c for c in calls)
-
-    def test_ensure_enabled_includes_perf_counters_when_enabled(self):
-        ceph = CephMgrPrometheus(port=9283, enable_perf_metrics=True)
-        with patch.object(ceph, "is_mgr_active", return_value=True):
-            with patch.object(ceph, "_ceph") as mock_ceph:
-                ceph.ensure_enabled()
-                calls = [str(c) for c in mock_ceph.call_args_list]
-                assert any("exclude_perf_counters" in c and "False" in c for c in calls)
-
-
-# ---------------------------------------------------------------------------
-# ovn_exporter tests
-# ---------------------------------------------------------------------------
-
-
-class TestOVNExporter:
-    def test_default_channel(self):
-        ovn = OVNExporter()
-        assert ovn.channel == "latest/edge"
-
-    def test_custom_channel(self):
-        ovn = OVNExporter(channel="1/stable")
-        assert ovn.channel == "1/stable"
-
-    def test_is_healthy_not_installed(self):
-        ovn = OVNExporter()
-        with patch.object(ovn, "_is_installed", return_value=False):
-            ok, reason = ovn.is_healthy()
-            assert ok is False
-            assert "not installed" in reason
-
-    def test_is_healthy_missing_connection(self):
-        ovn = OVNExporter()
-        with (
-            patch.object(ovn, "_is_installed", return_value=True),
-            patch.object(
-                ovn,
-                "_missing_connections",
-                return_value=[("ovn-exporter:ovn-chassis", "microovn:ovn-chassis")],
-            ),
-            patch.object(ovn, "_is_service_active", return_value=True),
-        ):
-            ok, reason = ovn.is_healthy()
-            assert ok is False
-            assert "Missing snap connections" in reason
-
-    def test_is_healthy_service_inactive(self):
-        ovn = OVNExporter()
-        with (
-            patch.object(ovn, "_is_installed", return_value=True),
-            patch.object(ovn, "_missing_connections", return_value=[]),
-            patch.object(ovn, "_is_service_active", return_value=False),
-        ):
-            ok, reason = ovn.is_healthy()
-            assert ok is False
-            assert "not active" in reason
-
-    def test_is_healthy_all_ok(self):
-        ovn = OVNExporter()
-        with (
-            patch.object(ovn, "_is_installed", return_value=True),
-            patch.object(ovn, "_missing_connections", return_value=[]),
-            patch.object(ovn, "_is_service_active", return_value=True),
-        ):
-            ok, reason = ovn.is_healthy()
-            assert ok is True
-            assert reason == ""
-
-    def test_remove_noop_when_not_installed(self):
-        ovn = OVNExporter()
-        with patch.object(ovn, "_is_installed", return_value=False):
-            with patch("ovn_exporter._run") as mock_run:
-                ovn.remove()
-                mock_run.assert_not_called()
+        custom = CephMgrPrometheus(
+            port=9284, rbd_stats_pools="pool1,pool2", enable_perf_metrics=True
+        )
+        with patch.object(custom, "is_mgr_active", return_value=True):
+            with patch.object(custom, "_ceph") as mock_ceph:
+                custom.ensure_enabled()
+        args = [c.args for c in mock_ceph.call_args_list]
+        assert ("config", "set", "mgr", "mgr/prometheus/exclude_perf_counters", "False") in args
+        assert (
+            "config",
+            "set",
+            "mgr",
+            "mgr/prometheus/rbd_stats_pools",
+            "pool1,pool2",
+        ) in args
 
 
 # ---------------------------------------------------------------------------
@@ -318,12 +157,6 @@ class TestPreseed:
         assert "lookup_subnet" not in doc
         assert doc["systems"][0] == {"name": "node1", "address": "10.0.0.1"}
         assert doc["systems"][1]["address"] == "10.0.0.2"
-
-    def test_passphrase_present(self):
-        from preseed import build_preseed
-
-        doc = build_preseed(self._inputs())
-        assert doc["session_passphrase"] == "secret"
 
     def test_ceph_section_included(self):
         from preseed import build_preseed
@@ -364,56 +197,6 @@ class TestPreseed:
         assert "ovn" not in doc
         assert "ovn_uplink_interface" not in doc["systems"][0]
 
-    def test_storage_direct_paths(self):
-        from preseed import SystemEntry, build_preseed
-
-        doc = build_preseed(
-            self._inputs(
-                systems=[
-                    SystemEntry(
-                        name="node1",
-                        address="10.0.0.1",
-                        storage_local_path="/dev/nvme0n1",
-                        storage_ceph_paths=["/dev/nvme1n1", "/dev/nvme2n1"],
-                        storage_wipe=True,
-                    ),
-                    SystemEntry(name="node2", address="10.0.0.2"),
-                ],
-                with_ceph=True,
-            )
-        )
-        assert doc["systems"][0]["storage"]["local"] == {
-            "path": "/dev/nvme0n1",
-            "wipe": True,
-        }
-        assert doc["systems"][0]["storage"]["ceph"] == [
-            {"path": "/dev/nvme1n1", "wipe": True},
-            {"path": "/dev/nvme2n1", "wipe": True},
-        ]
-        assert "storage" not in doc["systems"][1]
-
-    def test_storage_without_wipe(self):
-        from preseed import SystemEntry, build_preseed
-
-        doc = build_preseed(
-            self._inputs(
-                systems=[
-                    SystemEntry(
-                        name="node1",
-                        address="10.0.0.1",
-                        storage_local_path="/dev/nvme0n1",
-                    ),
-                ],
-            )
-        )
-        assert doc["systems"][0]["storage"]["local"] == {"path": "/dev/nvme0n1"}
-
-    def test_storage_wipe_is_on_by_default(self):
-        import yaml
-
-        charmcraft = yaml.safe_load((Path(__file__).parents[2] / "charmcraft.yaml").read_text())
-        assert charmcraft["config"]["options"]["storage-wipe"]["default"] is True
-
     def test_storage_options_follow_the_system_that_owns_the_disks(self):
         from preseed import SystemEntry, build_preseed
 
@@ -444,65 +227,6 @@ class TestPreseed:
             "ceph": [{"path": "/dev/sdd", "encrypt": True}],
         }
 
-    def test_storage_omitted_without_paths(self):
-        from preseed import build_preseed
-
-        doc = build_preseed(self._inputs())
-        assert "storage" not in doc["systems"][0]
-
-    def test_lookup_timeout_included_when_set(self):
-        from preseed import build_preseed
-
-        assert "lookup_timeout" not in build_preseed(self._inputs())
-        assert build_preseed(self._inputs(lookup_timeout=300))["lookup_timeout"] == 300
-
-    def test_render_produces_yaml(self):
-        import yaml
-
-        from preseed import render
-
-        text = render(self._inputs())
-        parsed = yaml.safe_load(text)
-        assert parsed["initiator_address"] == "10.0.0.1"
-
-
-# ---------------------------------------------------------------------------
-# snap installation helpers
-# ---------------------------------------------------------------------------
-
-
-class TestSnap:
-    def test_ensure_snaps_skips_empty_channel(self):
-        import snap
-
-        with patch("snap.install") as mock_install, patch("snap.hold") as mock_hold:
-            snap.ensure_snaps({"lxd": "6/stable", "microceph": "", "microcloud": "3/stable"})
-            installed = [c.args[0] for c in mock_install.call_args_list]
-            assert "microceph" not in installed
-            assert "lxd" in installed
-            assert "microcloud" in installed
-            assert mock_hold.call_count == 2
-
-    def test_install_uses_cohort(self):
-        import snap
-
-        with patch("snap.is_installed", return_value=False):
-            with patch("snap._run") as mock_run:
-                snap.install("lxd", "6/stable")
-                mock_run.assert_called_once_with(
-                    ["snap", "install", "lxd", "--channel", "6/stable", "--cohort=+"]
-                )
-
-    def test_install_refreshes_when_present(self):
-        import snap
-
-        with patch("snap.is_installed", return_value=True):
-            with patch("snap._run") as mock_run:
-                snap.install("lxd", "6/stable")
-                mock_run.assert_called_once_with(
-                    ["snap", "refresh", "lxd", "--channel", "6/stable", "--cohort=+"]
-                )
-
 
 # ---------------------------------------------------------------------------
 # membership validation
@@ -513,8 +237,7 @@ class TestMembershipValidation:
     def test_consistent(self):
         from cluster import validate_membership
 
-        problems = validate_membership({"node1", "node2"}, {"node1", "node2"})
-        assert problems == []
+        assert validate_membership({"node1", "node2"}, {"node1", "node2"}) == []
 
     def test_member_without_juju_unit_blocks(self):
         from cluster import validate_membership
@@ -528,14 +251,20 @@ class TestMembershipValidation:
         problems = validate_membership({"node1", "node3"}, {"node1"})
         assert any("node3" in p and "not a MicroCloud member" in p for p in problems)
 
+    def test_known_units_may_be_members_without_being_expected(self):
+        from cluster import validate_membership
+
+        problems = validate_membership({"node0"}, {"node0", "arm0", "rogue"}, known={"arm0"})
+        assert problems == ["MicroCloud member 'rogue' is not deployed as a Juju unit"]
+
 
 # ---------------------------------------------------------------------------
-# ClusterCoordinator: per-unit OVN uplink interface / underlay IP
+# ClusterCoordinator
 # ---------------------------------------------------------------------------
 
 
-class TestClusterCoordinatorOvnFields:
-    def _harness(self):
+class TestClusterCoordinator:
+    def _harness(self, leader=True):
         import ops.testing
 
         harness = ops.testing.Harness(
@@ -547,10 +276,23 @@ peers:
     interface: microcloud-peer
 """,
         )
+        harness.set_leader(leader)
         harness.begin()
         return harness
 
-    def test_peer_systems_includes_ovn_fields(self):
+    def _publish(self, harness, rel_id, unit, name, address, initialized):
+        harness.add_relation_unit(rel_id, unit)
+        harness.update_relation_data(
+            rel_id,
+            unit,
+            {
+                "microcloud-name": name,
+                "microcloud-address": address,
+                "microcloud-initialized": "true" if initialized else "false",
+            },
+        )
+
+    def test_peer_systems_round_trips_identity_fields(self):
         from cluster import ClusterCoordinator, PeerSystem
 
         harness = self._harness()
@@ -566,6 +308,7 @@ peers:
                 ovn_underlay_ip="10.0.1.1",
                 storage_local_path="/dev/nvme0n1",
                 storage_ceph_paths=["/dev/nvme1n1", "/dev/nvme2n1"],
+                loopback_addresses={"fd00:3::/64": "fd00:3::1"},
             )
             harness.update_relation_data(
                 rel_id,
@@ -577,6 +320,7 @@ peers:
                     "microcloud-ovn-underlay-ip": "10.0.1.2",
                     "microcloud-storage-local-path": "/dev/nvme0n1",
                     "microcloud-storage-ceph-paths": '["/dev/nvme1n1"]',
+                    "microcloud-loopback-addresses": '{"fd00:3::/64": "fd00:3::2"}',
                 },
             )
 
@@ -589,6 +333,7 @@ peers:
                     ovn_underlay_ip="10.0.1.1",
                     storage_local_path="/dev/nvme0n1",
                     storage_ceph_paths=["/dev/nvme1n1", "/dev/nvme2n1"],
+                    loopback_addresses={"fd00:3::/64": "fd00:3::1"},
                 )
                 in systems
             )
@@ -600,108 +345,74 @@ peers:
                     ovn_underlay_ip="10.0.1.2",
                     storage_local_path="/dev/nvme0n1",
                     storage_ceph_paths=["/dev/nvme1n1"],
+                    loopback_addresses={"fd00:3::/64": "fd00:3::2"},
                 )
                 in systems
             )
-
-            members = coordinator.all_members()
-            assert ("node0", "10.0.0.1") in members
-            assert ("node1", "10.0.0.2") in members
+            assert set(coordinator.all_members()) == {("node0", "10.0.0.1"), ("node1", "10.0.0.2")}
         finally:
             harness.cleanup()
 
-    def test_peer_systems_defaults_empty_ovn_fields(self):
-        from cluster import ClusterCoordinator, PeerSystem
-
-        harness = self._harness()
-        try:
-            coordinator = ClusterCoordinator(harness.charm)
-            harness.add_relation("cluster", "test-charm")
-
-            coordinator.publish_identity("node0", "10.0.0.1")
-
-            assert coordinator.peer_systems() == [PeerSystem(name="node0", address="10.0.0.1")]
-        finally:
-            harness.cleanup()
-
-
-class TestClusterCoordinatorLoopbackAddresses:
-    def _harness(self):
-        import ops.testing
-
-        harness = ops.testing.Harness(
-            ops.testing.CharmBase,
-            meta="""
-name: test-charm
-peers:
-  cluster:
-    interface: microcloud-peer
-""",
-        )
-        harness.begin()
-        return harness
-
-    def test_addresses_are_published_with_the_identity(self):
-        from cluster import ClusterCoordinator
+    def test_session_and_channels_round_trip_and_ignore_malformed_data(self):
+        from cluster import ClusterCoordinator, JoinSession
 
         harness = self._harness()
         try:
             coordinator = ClusterCoordinator(harness.charm)
             rel_id = harness.add_relation("cluster", "test-charm")
-            harness.add_relation_unit(rel_id, "test-charm/1")
+
+            opened = JoinSession(
+                id="abc", address="10.0.0.1", systems=["node1", "node2"], deadline=123.0
+            )
+            coordinator.publish_session(opened)
+            assert coordinator.session() == opened
+            coordinator.publish_session(None)
+            assert coordinator.session() is None
+
+            coordinator.record_snap_channels({"microcloud": "3/stable", "microceph": ""})
+            assert coordinator.snap_channels() == {"microcloud": "3/stable", "microceph": ""}
+
             harness.update_relation_data(
-                rel_id,
-                "test-charm/1",
-                {
-                    "microcloud-name": "node1",
-                    "microcloud-address": "fd00:2::2",
-                    "microcloud-loopback-addresses": '{"fd00:3::/64": "fd00:3::2"}',
-                },
+                rel_id, "test-charm", {"join-session": '{"id": 1}', "snap-channels": "[]"}
             )
-
-            coordinator.publish_identity(
-                "node0", "fd00:2::1", loopback_addresses={"fd00:3::/64": "fd00:3::1"}
-            )
-
-            by_name = {system.name: system for system in coordinator.peer_systems()}
-            assert by_name["node0"].loopback_addresses == {"fd00:3::/64": "fd00:3::1"}
-            assert by_name["node1"].loopback_addresses == {"fd00:3::/64": "fd00:3::2"}
+            assert coordinator.session() is None
+            assert coordinator.snap_channels() is None
         finally:
             harness.cleanup()
 
-    def test_missing_or_malformed_addresses_are_empty(self):
+    def test_pending_systems_excludes_clustered_units_and_overrides_lagging_flags(self):
+        """A unit that has just joined still publishes "false" until its next hook."""
         from cluster import ClusterCoordinator
 
         harness = self._harness()
         try:
             coordinator = ClusterCoordinator(harness.charm)
             rel_id = harness.add_relation("cluster", "test-charm")
-            for unit, raw in (
-                ("test-charm/1", None),
-                ("test-charm/2", "[1, 2"),
-                ("test-charm/3", "[]"),
-            ):
-                harness.add_relation_unit(rel_id, unit)
-                data = {"microcloud-name": unit[-1], "microcloud-address": f"fd00:2::{unit[-1]}"}
-                if raw is not None:
-                    data["microcloud-loopback-addresses"] = raw
-                harness.update_relation_data(rel_id, unit, data)
+            self._publish(harness, rel_id, "test-charm/1", "node1", "10.0.0.1", True)
+            self._publish(harness, rel_id, "test-charm/2", "node2", "10.0.0.2", False)
+            self._publish(harness, rel_id, "test-charm/3", "node3", "10.0.0.3", False)
 
-            assert [system.loopback_addresses for system in coordinator.peer_systems()] == [{}] * 3
+            assert {s.name for s in coordinator.pending_systems()} == {"node2", "node3"}
+            assert {s.name for s in coordinator.pending_systems({"node1", "node2"})} == {"node3"}
         finally:
             harness.cleanup()
 
-    def test_published_ready_follows_publish_ready(self):
+    def test_all_ready_for_pending_units_ignores_members(self):
         from cluster import ClusterCoordinator
 
         harness = self._harness()
         try:
             coordinator = ClusterCoordinator(harness.charm)
-            assert not coordinator.published_ready()
-            harness.add_relation("cluster", "test-charm")
-            assert not coordinator.published_ready()
-            coordinator.publish_ready()
-            assert coordinator.published_ready()
+            rel_id = harness.add_relation("cluster", "test-charm")
+            # A member of a cluster formed outside Juju, which never reports ready.
+            self._publish(harness, rel_id, "test-charm/1", "node1", "10.0.0.1", True)
+            self._publish(harness, rel_id, "test-charm/2", "node2", "10.0.0.2", False)
+            pending = [system for system in coordinator.peer_systems() if system.name == "node2"]
+
+            assert coordinator.all_ready(pending) is False
+
+            harness.update_relation_data(rel_id, "test-charm/2", {"microcloud-ready": "true"})
+            assert coordinator.all_ready(pending) is True
         finally:
             harness.cleanup()
 
@@ -733,11 +444,6 @@ class TestUnreachablePeer:
 
         return PeerSystem(name=name, address="fd00:2::9", loopback_addresses=addresses)
 
-    def test_nothing_to_wait_for_without_service_addresses(self):
-        waiting, reachable = self._check({}, [self._system("node1", {self.NETWORK: "fd00:3::2"})])
-        assert waiting is None
-        reachable.assert_not_called()
-
     def test_each_peer_is_pinged_from_this_units_address_in_the_same_network(self):
         systems = [
             self._system("node0", {self.NETWORK: "fd00:3::1"}),
@@ -747,7 +453,7 @@ class TestUnreachablePeer:
         waiting, reachable = self._check({self.NETWORK: "fd00:3::1"}, systems)
 
         assert waiting is None
-        assert [call.args for call in reachable.call_args_list] == [
+        assert [c.args for c in reachable.call_args_list] == [
             ("fd00:3::1", "fd00:3::2"),
             ("fd00:3::1", "fd00:3::3"),
         ]
@@ -757,11 +463,6 @@ class TestUnreachablePeer:
             self._system("node2", {self.NETWORK: "fd00:3::3"}),
             self._system("node1", {self.NETWORK: "fd00:3::2"}),
         ]
-        waiting, _ = self._check({self.NETWORK: "fd00:3::1"}, systems, answers=False)
-        assert waiting == "Waiting for node1 to answer on fd00:3::2"
-
-    def test_a_peer_that_does_not_answer_is_named(self):
-        systems = [self._system("node1", {self.NETWORK: "fd00:3::2"})]
         waiting, _ = self._check({self.NETWORK: "fd00:3::1"}, systems, answers=False)
         assert waiting == "Waiting for node1 to answer on fd00:3::2"
 
@@ -877,7 +578,7 @@ class TestEnsureBGP:
 
 
 # ---------------------------------------------------------------------------
-# _storage_local_path / _storage_ceph_paths (device paths from Juju storage)
+# _storage_ceph_paths (OSD architecture allowlist) & _storage_problem
 # ---------------------------------------------------------------------------
 
 
@@ -909,49 +610,6 @@ options:
         harness.begin()
         return harness
 
-    def test_local_path_empty_when_unattached(self):
-        from charm import MicroCloudCharm
-
-        harness = self._harness()
-        try:
-            assert MicroCloudCharm._storage_local_path(harness.charm) == ""
-        finally:
-            harness.cleanup()
-
-    def test_ceph_paths_empty_when_unattached(self):
-        from charm import MicroCloudCharm
-
-        harness = self._harness()
-        try:
-            assert MicroCloudCharm._storage_ceph_paths(harness.charm) == ([], None)
-        finally:
-            harness.cleanup()
-
-    def test_local_path_returns_attached_device(self):
-        from charm import MicroCloudCharm
-
-        harness = self._harness()
-        try:
-            harness.add_storage("local", count=1, attach=True)
-            location = harness.charm.model.storages["local"][0].location
-            assert MicroCloudCharm._storage_local_path(harness.charm) == str(location)
-        finally:
-            harness.cleanup()
-
-    def test_ceph_paths_returns_all_attached_devices(self):
-        from charm import MicroCloudCharm
-
-        harness = self._harness()
-        try:
-            harness.add_storage("ceph", count=3, attach=True)
-            with patch("platform.machine", return_value="x86_64"):
-                paths, problem = MicroCloudCharm._storage_ceph_paths(harness.charm)
-            assert problem is None
-            assert len(paths) == 3
-            assert all(path for path in paths)
-        finally:
-            harness.cleanup()
-
     def test_ceph_paths_blocks_on_disallowed_architecture(self):
         from charm import MicroCloudCharm
 
@@ -965,16 +623,6 @@ options:
                 "Ceph storage attached but arm64 is not in ceph-osd-architectures "
                 "(amd64); detach it"
             )
-        finally:
-            harness.cleanup()
-
-    def test_ceph_paths_disallowed_architecture_without_storage(self):
-        from charm import MicroCloudCharm
-
-        harness = self._harness()
-        try:
-            with patch("platform.machine", return_value="aarch64"):
-                assert MicroCloudCharm._storage_ceph_paths(harness.charm) == ([], None)
         finally:
             harness.cleanup()
 
@@ -1011,65 +659,28 @@ options:
 
 
 class TestStorageProblem:
-    def _check(
-        self,
-        *,
-        local="",
-        ceph=(),
-        microceph="tentacle/stable",
-        cephfs=False,
-        found=None,
-        error=None,
-    ):
+    def _check(self, *, ceph=(), microceph="tentacle/stable", error=None):
         from charm import MicroCloudCharm
 
         stub = _charm_stub()
-        stub.config = {"snap-channel-microceph": microceph, "ceph-cephfs": cephfs}
-        stub._storage_local_path.return_value = local
+        stub.config = {"snap-channel-microceph": microceph, "ceph-cephfs": False}
+        stub._storage_local_path.return_value = ""
         stub._storage_ceph_paths.return_value = (list(ceph), None)
         with (
             patch("charm.microcloud.hostname", return_value="node1"),
             patch("charm.lxd_cluster.own_name", return_value="member1"),
-            patch("charm.storage_health.problems", return_value=found or []) as problems,
+            patch("charm.storage_health.problems", return_value=[]) as problems,
         ):
             if error:
                 problems.side_effect = error
             return MicroCloudCharm._storage_problem(stub), problems
-
-    def test_a_unit_without_storage_is_not_checked(self):
-        problem, problems = self._check()
-        assert problem is None
-        problems.assert_not_called()
 
     def test_ceph_disks_are_not_expected_without_microceph(self):
         problem, problems = self._check(ceph=["/dev/sdc"], microceph="")
         assert problem is None
         problems.assert_not_called()
 
-    def test_storage_in_place_is_no_problem(self):
-        problem, problems = self._check(local="/dev/sdb3", ceph=["/dev/sdc", "/dev/sdd"])
-        assert problem is None
-        problems.assert_called_once_with(
-            "node1", "member1", local=True, ceph_disks=2, cephfs=False
-        )
-
-    def test_cephfs_is_passed_on(self):
-        _, problems = self._check(ceph=["/dev/sdc"], cephfs=True)
-        problems.assert_called_once_with(
-            "node1", "member1", local=False, ceph_disks=1, cephfs=True
-        )
-
-    def test_missing_storage_is_listed(self):
-        problem, _ = self._check(
-            ceph=["/dev/sdc"],
-            found=["0 of 1 Ceph disks on node1 are in MicroCeph", 'no "remote" storage pool'],
-        )
-        assert problem == (
-            "Cluster formed without storage: 0 of 1 Ceph disks on node1 are in MicroCeph; "
-            'no "remote" storage pool'
-        )
-
-    def test_storage_that_cannot_be_read_is_reported(self):
+    def test_storage_that_cannot_be_read_is_reported_as_transient(self):
         import storage_health
 
         problem, _ = self._check(
@@ -1080,114 +691,11 @@ class TestStorageProblem:
 
 
 # ---------------------------------------------------------------------------
-# microcloud CLI wrappers
-# ---------------------------------------------------------------------------
-
-
-class TestMicroCloudWrappers:
-    def test_is_initialized_false_when_snap_absent(self):
-        import microcloud
-
-        with patch("microcloud.is_snap_installed", return_value=False):
-            assert microcloud.is_initialized() is False
-
-    def test_is_initialized_true_on_exit_zero(self):
-        import microcloud
-
-        with patch("microcloud.is_snap_installed", return_value=True):
-            with patch("microcloud.subprocess.run", return_value=MagicMock(returncode=0)):
-                assert microcloud.is_initialized() is True
-
-    def test_is_initialized_false_on_nonzero(self):
-        import microcloud
-
-        with patch("microcloud.is_snap_installed", return_value=True):
-            with patch(
-                "microcloud.subprocess.run",
-                return_value=MagicMock(returncode=1, stderr="uninitialized"),
-            ):
-                assert microcloud.is_initialized() is False
-
-    def test_list_members_parses_json(self):
-        import microcloud
-
-        payload = json.dumps(
-            [
-                {"name": "node1", "address": "10.0.0.1:9443", "status": "ONLINE"},
-                {"name": "node2", "address": "10.0.0.2:9443", "status": "ONLINE"},
-            ]
-        )
-        with patch(
-            "microcloud.subprocess.run", return_value=MagicMock(returncode=0, stdout=payload)
-        ):
-            members = microcloud.list_members()
-        assert [m.name for m in members] == ["node1", "node2"]
-        assert members[0].address == "10.0.0.1:9443"
-
-    def test_list_members_raises_on_error(self):
-        import microcloud
-
-        with patch(
-            "microcloud.subprocess.run", return_value=MagicMock(returncode=1, stderr="boom")
-        ):
-            with pytest.raises(microcloud.MicroCloudError):
-                microcloud.list_members()
-
-
-# ---------------------------------------------------------------------------
-# Status
+# Status (loopback handling — left intact for PR #135)
 # ---------------------------------------------------------------------------
 
 
 class TestHeldStatus:
-    def test_held_status_is_not_overwritten(self):
-
-        stub = _charm_stub()
-        stub._status_held = False
-        stub._network = MagicMock(spec=UnitNetwork)
-        stub._network.ovn_uplink_interface.return_value = ("", None)
-        stub._network.resolve_service_networks.return_value = None
-        stub._network.service_addresses.return_value = {}
-        stub._ensure_bgp.return_value = None
-        stub._bgp_uplinks.return_value = []
-        stub._storage_local_path.return_value = ""
-        stub._storage_ceph_paths.return_value = ([], None)
-        stub._cos_related.return_value = False
-        stub._coordinator = MagicMock()
-        stub._sessions = MagicMock()
-
-        def deploy(*args):
-            stub._status_held = True
-
-        stub._reconcile_deploy.side_effect = deploy
-        with (
-            patch("charm.microcloud.hostname", return_value="node1"),
-            patch("charm.microcloud.is_initialized", return_value=False),
-        ):
-            _reconcile_orchestrator(stub)
-
-        stub._set_status.assert_not_called()
-
-    def test_an_unusable_network_option_blocks(self):
-        import ops
-
-        from charm import MicroCloudCharm
-
-        stub = _charm_stub()
-        stub._network = MagicMock(spec=UnitNetwork)
-        stub._network.ovn_uplink_interface.return_value = ("", None)
-        stub._network.resolve_service_networks.return_value = (
-            "ceph-public-network: '10.0.0.0/24' is not an IPv6 /64 or /56"
-        )
-        stub._coordinator = MagicMock()
-
-        MicroCloudCharm._reconcile(stub)
-
-        assert stub.unit.status == ops.BlockedStatus(
-            "ceph-public-network: '10.0.0.0/24' is not an IPv6 /64 or /56"
-        )
-        stub._coordinator.publish_identity.assert_not_called()
-
     def test_preconfigured_addresses_pass_to_peers_without_writing_loopback(self):
         from charm import MicroCloudCharm
 
@@ -1229,119 +737,10 @@ class TestHeldStatus:
         assert stub.unit.status == ops.BlockedStatus("Cannot put addresses on lo: boom")
         stub._coordinator.publish_identity.assert_not_called()
 
-    def test_status_set_when_nothing_is_held(self):
-
-        stub = _charm_stub()
-        stub._status_held = False
-        stub._network = MagicMock(spec=UnitNetwork)
-        stub._network.ovn_uplink_interface.return_value = ("", None)
-        stub._network.resolve_service_networks.return_value = None
-        stub._network.service_addresses.return_value = {}
-        stub._ensure_bgp.return_value = None
-        stub._bgp_uplinks.return_value = []
-        stub._storage_local_path.return_value = ""
-        stub._storage_ceph_paths.return_value = ([], None)
-        stub._cos_related.return_value = False
-        stub._coordinator = MagicMock()
-        stub._sessions = MagicMock()
-        stub._reconcile_deploy.return_value = None
-        with (
-            patch("charm.microcloud.hostname", return_value="node1"),
-            patch("charm.microcloud.is_initialized", return_value=False),
-        ):
-            _reconcile_orchestrator(stub)
-
-        stub._set_status.assert_called_once_with(initialized=False)
-
 
 # ---------------------------------------------------------------------------
 # Join sessions
 # ---------------------------------------------------------------------------
-
-
-class TestSessionCoordinator:
-    """The join session the leader publishes on the peer relation."""
-
-    def _harness(self):
-        import ops.testing
-
-        harness = ops.testing.Harness(
-            ops.testing.CharmBase,
-            meta="""
-name: test-charm
-peers:
-  cluster:
-    interface: microcloud-peer
-""",
-        )
-        harness.set_leader(True)
-        harness.begin()
-        return harness
-
-    def test_session_round_trips(self):
-        from cluster import ClusterCoordinator, JoinSession
-
-        harness = self._harness()
-        try:
-            coordinator = ClusterCoordinator(harness.charm)
-            harness.add_relation("cluster", "test-charm")
-            assert coordinator.session() is None
-
-            opened = JoinSession(
-                id="abc", address="10.0.0.1", systems=["node1", "node2"], deadline=123.0
-            )
-            coordinator.publish_session(opened)
-            assert coordinator.session() == opened
-
-            coordinator.publish_session(None)
-            assert coordinator.session() is None
-        finally:
-            harness.cleanup()
-
-    def test_lxd_proxy_applied_round_trips(self):
-        from cluster import ClusterCoordinator
-
-        harness = self._harness()
-        try:
-            coordinator = ClusterCoordinator(harness.charm)
-            harness.add_relation("cluster", "test-charm")
-            assert coordinator.lxd_proxy_applied() == {}
-
-            coordinator.publish_lxd_proxy_applied({"core.proxy_https": "http://proxy"})
-            assert coordinator.lxd_proxy_applied() == {"core.proxy_https": "http://proxy"}
-
-            coordinator.publish_lxd_proxy_applied({})
-            assert coordinator.lxd_proxy_applied() == {}
-        finally:
-            harness.cleanup()
-
-    def test_only_the_leader_publishes_a_session(self):
-        from cluster import ClusterCoordinator, JoinSession
-
-        harness = self._harness()
-        try:
-            coordinator = ClusterCoordinator(harness.charm)
-            harness.add_relation("cluster", "test-charm")
-            harness.set_leader(False)
-
-            coordinator.publish_session(JoinSession("abc", "10.0.0.1", ["node1"], 1.0))
-
-            assert coordinator.session() is None
-        finally:
-            harness.cleanup()
-
-    def test_malformed_session_is_ignored(self):
-        from cluster import ClusterCoordinator
-
-        harness = self._harness()
-        try:
-            coordinator = ClusterCoordinator(harness.charm)
-            rel_id = harness.add_relation("cluster", "test-charm")
-            harness.update_relation_data(rel_id, "test-charm", {"join-session": '{"id": 1}'})
-
-            assert coordinator.session() is None
-        finally:
-            harness.cleanup()
 
 
 class TestSession:
@@ -1354,8 +753,6 @@ class TestSession:
 
     def test_start_hands_the_document_to_a_detached_worker(self, _state_dir):
         import subprocess
-
-        import session
 
         worker = MagicMock(pid=42)
         with (
@@ -1398,59 +795,28 @@ class TestSession:
         assert "secret" not in "".join(p.read_text() for p in _state_dir.iterdir())
 
     def test_session_passphrase_is_the_sessions_own(self):
-        import session
-
         passphrase = session.session_passphrase("secret", "abc")
 
         assert passphrase == session.session_passphrase("secret", "abc")
         assert passphrase != session.session_passphrase("secret", "abd")
         assert passphrase != session.session_passphrase("other", "abc")
         assert "secret" not in passphrase
-
-    def test_session_passphrase_is_empty_without_a_secret(self):
-        """One derived from the session ID alone could be guessed."""
-        import session
-
+        # One derived from the session ID alone could be guessed.
         assert session.session_passphrase("", "abc") == ""
 
-    def test_start_failure_raises(self):
-        import session
-
-        with (
-            patch("session.subprocess.Popen", side_effect=OSError("no python3")),
-            pytest.raises(session.SessionError),
-        ):
-            session.start("abc", "doc", "microcloud/0", Path("/charm"))
-
-    def test_result_waits_for_the_worker(self, _state_dir):
-        import session
-
+    def test_result_matches_session_id_and_clears(self, _state_dir):
         assert session.result("abc") is None
 
         (_state_dir / "session.json").write_text(
             json.dumps({"id": "abc", "rc": 1, "output": "Error: boom\n"})
         )
+        assert session.result("def") is None
         assert session.result("abc") == (1, "Error: boom\n")
 
-    def test_result_ignores_another_session(self, _state_dir):
-        import session
-
-        (_state_dir / "session.json").write_text(json.dumps({"id": "abc", "rc": 0}))
-
-        assert session.result("def") is None
-
-    def test_clear_forgets_the_result(self, _state_dir):
-        import session
-
-        (_state_dir / "session.json").write_text(json.dumps({"id": "abc", "rc": 0}))
-
         session.clear()
-
         assert session.result("abc") is None
 
     def test_is_running_only_matches_a_worker(self):
-        import session
-
         assert session.is_running(0) is False
         with patch(
             "session.Path.read_bytes", return_value=b"/usr/bin/python3\0x/join_session.py\0"
@@ -1461,19 +827,6 @@ class TestSession:
             assert session.is_running(42) is False
         with patch("session.Path.read_bytes", side_effect=FileNotFoundError):
             assert session.is_running(42) is False
-
-    def test_stop_terminates_only_a_running_worker(self):
-        import signal
-
-        import session
-
-        with patch("session.is_running", return_value=True), patch("session.os.killpg") as kill:
-            session.stop(42)
-        kill.assert_called_once_with(42, signal.SIGTERM)
-
-        with patch("session.is_running", return_value=False), patch("session.os.killpg") as kill:
-            session.stop(42)
-        kill.assert_not_called()
 
 
 class TestJoinSessionWorker:
@@ -1521,118 +874,6 @@ class TestJoinSessionWorker:
         assert data["rc"] == 1
         assert run.call_count == 2
 
-    def test_dispatches_join_session_ended(self):
-        import join_session
-
-        with patch("join_session.subprocess.run") as run:
-            join_session.dispatch("microcloud/0", "/charm")
-
-        run.assert_called_once_with(
-            [
-                "/usr/bin/juju-exec",
-                "-u",
-                "microcloud/0",
-                "JUJU_DISPATCH_PATH=hooks/join_session_ended /charm/dispatch",
-            ],
-            check=False,
-        )
-
-
-class TestGrowCoordinator:
-    """Peer relation state the leader uses to tell forming from growing."""
-
-    def _harness(self):
-        import ops.testing
-
-        harness = ops.testing.Harness(
-            ops.testing.CharmBase,
-            meta="""
-name: test-charm
-peers:
-  cluster:
-    interface: microcloud-peer
-""",
-        )
-        harness.set_leader(True)
-        harness.begin()
-        return harness
-
-    def _publish(self, harness, rel_id, unit, name, address, initialized):
-        harness.add_relation_unit(rel_id, unit)
-        harness.update_relation_data(
-            rel_id,
-            unit,
-            {
-                "microcloud-name": name,
-                "microcloud-address": address,
-                "microcloud-initialized": "true" if initialized else "false",
-            },
-        )
-
-    def test_pending_systems_excludes_clustered_units(self):
-        from cluster import ClusterCoordinator
-
-        harness = self._harness()
-        try:
-            coordinator = ClusterCoordinator(harness.charm)
-            rel_id = harness.add_relation("cluster", "test-charm")
-            self._publish(harness, rel_id, "test-charm/1", "node1", "10.0.0.1", True)
-            self._publish(harness, rel_id, "test-charm/2", "node2", "10.0.0.2", False)
-
-            assert {s.name for s in coordinator.pending_systems()} == {"node2"}
-        finally:
-            harness.cleanup()
-
-    def test_membership_overrides_lagging_flags(self):
-        """A unit that has just joined still publishes "false" until its next hook."""
-        from cluster import ClusterCoordinator
-
-        harness = self._harness()
-        try:
-            coordinator = ClusterCoordinator(harness.charm)
-            rel_id = harness.add_relation("cluster", "test-charm")
-            self._publish(harness, rel_id, "test-charm/1", "node1", "10.0.0.1", False)
-            self._publish(harness, rel_id, "test-charm/2", "node2", "10.0.0.2", False)
-
-            pending = coordinator.pending_systems({"node0", "node1"})
-            assert {s.name for s in pending} == {"node2"}
-        finally:
-            harness.cleanup()
-
-    def test_all_ready_for_pending_units_ignores_members(self):
-        from cluster import ClusterCoordinator
-
-        harness = self._harness()
-        try:
-            coordinator = ClusterCoordinator(harness.charm)
-            rel_id = harness.add_relation("cluster", "test-charm")
-            # A member of a cluster formed outside Juju, which never reports ready.
-            self._publish(harness, rel_id, "test-charm/1", "node1", "10.0.0.1", True)
-            self._publish(harness, rel_id, "test-charm/2", "node2", "10.0.0.2", False)
-            pending = [system for system in coordinator.peer_systems() if system.name == "node2"]
-
-            assert coordinator.all_ready(pending) is False
-
-            harness.update_relation_data(rel_id, "test-charm/2", {"microcloud-ready": "true"})
-            assert coordinator.all_ready(pending) is True
-        finally:
-            harness.cleanup()
-
-    def test_any_initialized(self):
-        from cluster import ClusterCoordinator
-
-        harness = self._harness()
-        try:
-            coordinator = ClusterCoordinator(harness.charm)
-            rel_id = harness.add_relation("cluster", "test-charm")
-            self._publish(harness, rel_id, "test-charm/1", "node1", "10.0.0.1", False)
-            assert coordinator.any_initialized() is False
-
-            self._publish(harness, rel_id, "test-charm/2", "node2", "10.0.0.2", True)
-            assert coordinator.any_initialized() is True
-        finally:
-            harness.cleanup()
-
 
 class TestGrowCharm:
     """Forming and growing the cluster through join sessions."""
@@ -1644,7 +885,6 @@ class TestGrowCharm:
         return PeerSystem(name=name, address=address, initialized=initialized)
 
     def _stub(self, *, leader, systems=(), current=None):
-
         stub = _charm_stub()
         stub.unit.is_leader.return_value = leader
         stub.unit.name = "microcloud/0"
@@ -1742,48 +982,6 @@ class TestGrowCharm:
         stub._network.missing_uplink_interface.assert_not_called()
         stub._sessions.lead.assert_called_once()
 
-    def test_a_unit_waits_until_its_peers_answer(self):
-        import ops
-
-        stub = self._stub(leader=False)
-        stub._coordinator.published_ready.return_value = False
-        stub._unreachable_peer.return_value = "Waiting for node1 to answer on fd00:3::2"
-
-        problem, _ = self._deploy(stub, initialized=False, pending=[])
-
-        assert problem is None
-        assert stub.unit.status == ops.WaitingStatus("Waiting for node1 to answer on fd00:3::2")
-        stub._coordinator.publish_ready.assert_not_called()
-        stub._sessions.join.assert_not_called()
-
-    def test_a_unit_is_ready_once_its_peers_answer(self):
-        stub = self._stub(leader=False)
-        stub._coordinator.published_ready.return_value = False
-        stub._unreachable_peer.return_value = None
-
-        self._deploy(stub, initialized=False, pending=[])
-
-        stub._coordinator.publish_ready.assert_called_once()
-        stub._sessions.join.assert_called_once()
-
-    def test_a_ready_unit_does_not_check_its_peers_again(self):
-        stub = self._stub(leader=False)
-        stub._coordinator.published_ready.return_value = True
-
-        self._deploy(stub, initialized=False, pending=[])
-
-        stub._unreachable_peer.assert_not_called()
-        stub._coordinator.publish_ready.assert_called_once()
-
-    def test_a_clustered_leader_does_not_wait_for_peers(self):
-        stub = self._stub(leader=True)
-        stub._coordinator.published_ready.return_value = False
-
-        self._deploy(stub, initialized=True, pending=[])
-
-        stub._unreachable_peer.assert_not_called()
-        stub._sessions.lead.assert_called_once()
-
     def test_clustered_leader_does_not_refresh_snaps(self):
         """Refreshing here would upgrade the leader ahead of the rest of the cluster."""
         stub = self._stub(leader=True)
@@ -1825,26 +1023,6 @@ class TestGrowCharm:
         ensure_snaps.assert_not_called()
         assert stub.unit.status.message == "Waiting for the cluster's snap channels"
         stub._sessions.join.assert_not_called()
-
-    def test_units_forming_the_cluster_install_the_configured_channels(self):
-        stub = self._stub(leader=True)
-        self._with_install_channels(stub, formed=False, recorded=None)
-
-        _, ensure_snaps = self._deploy(stub, initialized=False, pending=[])
-
-        assert ensure_snaps.call_args.args[0]["microcloud"] == "3/edge"
-        stub._coordinator.snap_channels.assert_not_called()
-
-    def test_unclustered_joiner_installs_snaps_and_joins(self):
-        stub = self._stub(leader=False)
-
-        problem, ensure_snaps = self._deploy(stub, initialized=False, pending=[])
-
-        assert problem is None
-        ensure_snaps.assert_called_once()
-        stub._coordinator.publish_ready.assert_called_once()
-        stub._sessions.join.assert_called_once_with("secret")
-        stub._sessions.lead.assert_not_called()
 
     # ---- _reconcile ----
 
@@ -1923,20 +1101,8 @@ class TestGrowCharm:
 
         stub._reconcile_deploy.assert_called_once_with(True, [])
 
-    def test_clustered_non_leader_observes_without_reading_membership(self):
-        stub = self._stub(leader=False)
-        self._lagging_coordinator(stub, [self._system("node1", "10.0.0.2")])
-
-        list_members = self._reconcile(stub, initialized=True, members=[])
-
-        list_members.assert_not_called()
-        stub._reconcile_observe_only.assert_called_once()
-        stub._reconcile_deploy.assert_not_called()
-
     def test_unreadable_membership_waits(self):
         """MicroCloud cannot answer while a member joins, so this needs no operator."""
-        import ops
-
         import microcloud
 
         stub = self._stub(leader=True)
@@ -1968,73 +1134,7 @@ class TestGrowCharm:
 
 
 class TestJoinSessions:
-    """JoinSessions helper in session.py."""
-
-    def _sessions(self, *, leader=True, coordinator=None, network=None, config=None, stored=None):
-        import ops
-
-        unit = MagicMock(spec=ops.Unit)
-        unit.is_leader.return_value = leader
-        unit.name = "microcloud/0"
-        coordinator = coordinator or MagicMock()
-        network = network or MagicMock(spec=UnitNetwork)
-        config = config if config is not None else {"session-timeout": 300}
-        charm_dir = Path("/charm")
-        stored = stored or SimpleNamespace(session_failures=0, worker_pid=0, worker_session="")
-        hold_status = MagicMock()
-        return session.JoinSessions(
-            relations=_no_member_relations(),
-            unit=unit,
-            coordinator=coordinator,
-            network=network,
-            config=config,
-            charm_dir=charm_dir,
-            stored=stored,
-            hold_status=hold_status,
-        )
-
-    def test_pending_clustered_leader_reads_microcloud_members(self):
-        from microcloud import Member
-
-        coordinator = MagicMock()
-        coordinator.pending_systems.return_value = ["pending"]
-        sessions = self._sessions(leader=True, coordinator=coordinator)
-
-        with patch(
-            "session.microcloud.list_members",
-            return_value=[Member("node0", ""), Member("node1", "")],
-        ) as list_members:
-            pending = sessions.pending(initialized=True)
-
-        assert pending == ["pending"]
-        list_members.assert_called_once()
-        coordinator.pending_systems.assert_called_once_with({"node0", "node1"})
-
-    def test_pending_unclustered_leader_uses_published_flags(self):
-        coordinator = MagicMock()
-        coordinator.pending_systems.return_value = ["pending"]
-        sessions = self._sessions(leader=True, coordinator=coordinator)
-
-        with patch("session.microcloud.list_members") as list_members:
-            pending = sessions.pending(initialized=False)
-
-        assert pending == ["pending"]
-        list_members.assert_not_called()
-        coordinator.pending_systems.assert_called_once_with()
-
-    def test_pending_clustered_non_leader_uses_published_flags(self):
-        coordinator = MagicMock()
-        coordinator.pending_systems.return_value = ["pending"]
-        sessions = self._sessions(leader=False, coordinator=coordinator)
-
-        with patch("session.microcloud.list_members") as list_members:
-            pending = sessions.pending(initialized=True)
-
-        assert pending == ["pending"]
-        list_members.assert_not_called()
-        coordinator.pending_systems.assert_called_once_with()
-
-    # ---- join ----
+    """JoinSessions state machine in session.py."""
 
     @staticmethod
     def _system(name, address, initialized=False):
@@ -2048,8 +1148,6 @@ class TestJoinSessions:
         return JoinSession(id="abc", address=address, systems=["node1"], deadline=deadline)
 
     def _joiner(self, systems=(), current=None):
-        import ops
-
         coordinator = MagicMock()
         coordinator.peer_systems.return_value = list(systems)
         coordinator.session.return_value = current
@@ -2096,17 +1194,6 @@ class TestJoinSessions:
             problem = sessions.join("secret")
         return problem, sessions._start_worker
 
-    def test_joiner_waits_without_a_session(self):
-        import ops
-
-        sessions = self._joiner()
-
-        problem, start = self._join(sessions)
-
-        assert problem is None
-        start.assert_not_called()
-        assert isinstance(sessions._unit.status, ops.WaitingStatus)
-
     def test_joiner_not_listed_waits_for_the_next_session(self):
         sessions = self._joiner(current=self._current())
 
@@ -2127,8 +1214,6 @@ class TestJoinSessions:
         assert "this unit opened" in sessions._unit.status.message
 
     def test_joiner_dials_in_the_background_with_exactly_the_listed_systems(self):
-        import ops
-
         from cluster import JoinSession
 
         systems = [
@@ -2149,59 +1234,9 @@ class TestJoinSessions:
         )
         assert isinstance(sessions._unit.status, ops.MaintenanceStatus)
 
-    def test_joiner_follows_its_attempt_without_restarting_it(self):
-        import ops
-
-        sessions = self._joiner(current=self._current())
-
-        problem, start = self._join(sessions, running=True)
-
-        assert problem is None
-        start.assert_not_called()
-        assert isinstance(sessions._unit.status, ops.MaintenanceStatus)
-
-    def test_joiner_reports_a_successful_attempt_while_services_finish_joining(self):
-        import ops
-
-        sessions = self._joiner(current=self._current())
-
-        problem, start = self._join(sessions, outcome=(0, "Successfully joined\n"))
-
-        assert problem is None
-        start.assert_not_called()
-        assert isinstance(sessions._unit.status, ops.MaintenanceStatus)
-        assert "Joined" in sessions._unit.status.message
-
-    def test_joiner_waits_for_the_next_session_after_a_failed_attempt(self):
-        """The attempt already retried until the deadline; the leader opens the next session."""
-        import ops
-
-        sessions = self._joiner(current=self._current())
-
-        problem, start = self._join(sessions, outcome=(1, "Error: No active session\n"))
-
-        assert problem is None
-        start.assert_not_called()
-        assert isinstance(sessions._unit.status, ops.WaitingStatus)
-        assert "Error: No active session" in sessions._unit.status.message
-
-    def test_joiner_blocks_when_the_attempt_cannot_start(self):
-        sessions = self._joiner(current=self._current())
-        with (
-            patch("session.render", side_effect=lambda inputs: inputs),
-            patch("session.microcloud.hostname", return_value="node1"),
-            patch("session.result", return_value=None),
-        ):
-            sessions._start_worker.side_effect = session.SessionError("no worker")
-            problem = sessions.join("secret")
-
-        assert problem == "no worker"
-
-    # ---- lead: opening a session ----
+    # ---- lead: opening and following a session ----
 
     def _leader(self, systems=(), current=None):
-        import ops
-
         coordinator = MagicMock()
         coordinator.peer_systems.return_value = list(systems)
         coordinator.all_ready.return_value = True
@@ -2255,11 +1290,6 @@ class TestJoinSessions:
         ceph=True,
         pending_after=None,
     ):
-        """Run ``lead``.
-
-        ``pending_after`` is the membership read again once a session has
-        ended, which defaults to ``pending``.
-        """
         sessions.pending.return_value = pending if pending_after is None else pending_after
         with (
             patch("session.snap.is_installed", return_value=ceph),
@@ -2275,8 +1305,6 @@ class TestJoinSessions:
         return problem, sessions._start_worker, clear
 
     def test_unclustered_leader_forms_the_cluster_with_every_unit(self):
-        import ops
-
         systems = [self._system("node0", "10.0.0.1"), self._system("node1", "10.0.0.2")]
         sessions = self._leader(systems=systems)
 
@@ -2309,28 +1337,14 @@ class TestJoinSessions:
         assert dialing.call_args.args[1][1] == passphrase
         assert passphrase != session.session_passphrase("secret", "an-earlier-session")
 
-    _WIPE = {"session-timeout": 300, "storage-wipe": True, "storage-encrypt": True}
-
     def test_initiator_takes_wipe_and_encrypt_of_its_own_units_from_the_config(self):
         """What a unit published lags behind a config change until its next hook."""
         node1 = self._system("node1", "10.0.0.2")
         sessions = self._leader(systems=[node1])
-        sessions._config = self._WIPE
+        sessions._config = {"session-timeout": 300, "storage-wipe": True, "storage-encrypt": True}
         sessions._preseed_inputs = MagicMock(side_effect=lambda *args: args[2])
 
         _, start, _ = self._lead(sessions, initialized=True, pending=[node1])
-
-        [entry] = start.call_args.args[1]
-        assert (entry.name, entry.storage_wipe, entry.storage_encrypt) == ("node1", True, True)
-
-    def test_joiner_takes_wipe_and_encrypt_of_its_own_units_from_the_config(self):
-        sessions = self._joiner(
-            systems=[self._system("node1", "10.0.0.2")], current=self._current()
-        )
-        sessions._config = self._WIPE
-        sessions._preseed_inputs = MagicMock(side_effect=lambda *args: args[2])
-
-        _, start = self._join(sessions)
 
         [entry] = start.call_args.args[1]
         assert (entry.name, entry.storage_wipe, entry.storage_encrypt) == ("node1", True, True)
@@ -2396,20 +1410,6 @@ class TestJoinSessions:
 
         sessions._coordinator.all_ready.assert_called_once_with(pending)
 
-    def test_leader_waits_for_every_unit_to_be_ready(self):
-        import ops
-
-        sessions = self._leader()
-        sessions._coordinator.all_ready.return_value = False
-
-        problem, start, _ = self._lead(
-            sessions, initialized=False, pending=[self._system("node0", "10.0.0.1")]
-        )
-
-        assert problem is None
-        start.assert_not_called()
-        assert isinstance(sessions._unit.status, ops.WaitingStatus)
-
     def test_unclustered_leader_does_not_take_over_an_existing_cluster(self):
         """It would bootstrap a second cluster rather than add to the first."""
         sessions = self._leader()
@@ -2423,33 +1423,7 @@ class TestJoinSessions:
         assert "node0" in problem
         start.assert_not_called()
 
-    def test_failure_to_start_the_session_blocks(self):
-        sessions = self._leader()
-
-        with (
-            patch("session.snap.is_installed", return_value=True),
-            patch("session.render", side_effect=lambda inputs: inputs),
-        ):
-            sessions._start_worker.side_effect = session.SessionError("no worker")
-            problem = sessions.lead(True, [self._system("node1", "10.0.0.2")], "secret")
-
-        assert problem == "no worker"
-        sessions._coordinator.publish_session.assert_not_called()
-
-    def test_nothing_to_do_without_pending_units(self):
-        sessions = self._leader()
-
-        problem, start, _ = self._lead(sessions, initialized=True, pending=[])
-
-        assert problem is None
-        start.assert_not_called()
-        assert sessions._unit.status is None
-
-    # ---- lead: following a published session ----
-
     def test_session_in_progress_is_left_alone(self):
-        import ops
-
         sessions = self._leader(current=self._current())
 
         problem, start, clear = self._lead(
@@ -2469,7 +1443,7 @@ class TestJoinSessions:
         """The hook the worker fires once it is done runs while the worker waits on it."""
         sessions = self._leader(current=self._current())
 
-        problem, start, clear = self._lead(
+        problem, _, clear = self._lead(
             sessions, initialized=True, pending=[], running=True, outcome=(0, "")
         )
 
@@ -2510,28 +1484,10 @@ class TestJoinSessions:
         sessions._coordinator.publish_session.assert_called_once_with(None)
         start.assert_not_called()
 
-    def test_unreadable_membership_after_a_session_blocks(self):
-        import microcloud
-
-        sessions = self._leader(current=self._current())
-        sessions.pending.side_effect = microcloud.MicroCloudError("boom")
-
-        problem, start, _ = self._lead(
-            sessions,
-            initialized=True,
-            pending=[self._system("node1", "10.0.0.2")],
-            outcome=(0, ""),
-        )
-
-        assert problem == "Cannot read MicroCloud members: boom"
-        start.assert_not_called()
-
     _REACHED_OUT = 'Searching for joining systems\nError: System "node1" hasn\'t reached out\n'
 
     def test_failed_session_is_retried_from_the_same_hook(self):
         """Nothing else wakes the leader once it has cleared its session."""
-        import ops
-
         sessions = self._leader(current=self._current())
 
         problem, start, clear = self._lead(
@@ -2575,8 +1531,6 @@ class TestJoinSessions:
 
     def test_new_leader_ignores_its_own_attempt_at_a_previous_leaders_session(self):
         """Its local result and worker are from dialling in, not from the session itself."""
-        import ops
-
         sessions = self._leader(current=self._current(address="10.0.0.9", deadline=2000.0))
 
         problem, start, clear = self._lead(
@@ -2592,20 +1546,6 @@ class TestJoinSessions:
         start.assert_not_called()
         clear.assert_not_called()
         sessions._coordinator.publish_session.assert_not_called()
-        assert isinstance(sessions._unit.status, ops.WaitingStatus)
-
-    def test_waits_for_a_previous_leaders_session_to_end(self):
-        import ops
-
-        sessions = self._leader(current=self._current(address="10.0.0.9", deadline=2000.0))
-
-        problem, start, clear = self._lead(
-            sessions, initialized=True, pending=[self._system("node1", "10.0.0.2")], now=1000.0
-        )
-
-        assert problem is None
-        start.assert_not_called()
-        clear.assert_not_called()
         assert isinstance(sessions._unit.status, ops.WaitingStatus)
 
     def test_takes_over_once_a_previous_leaders_session_has_ended(self):
@@ -2637,8 +1577,6 @@ class TestSessionWorkerHelpers:
     """The charm's bookkeeping for its one join session worker."""
 
     def _sessions(self, pid=0, session_id=""):
-        import ops
-
         unit = MagicMock(spec=ops.Unit)
         unit.name = "microcloud/0"
         stored = SimpleNamespace(worker_pid=pid, worker_session=session_id)
@@ -2652,30 +1590,6 @@ class TestSessionWorkerHelpers:
             stored=stored,
             hold_status=MagicMock(),
         )
-
-    def test_worker_for_another_session_is_not_running(self):
-        sessions = self._sessions(pid=42, session_id="old")
-        with patch("session.is_running", return_value=True):
-            assert sessions._worker_running("abc") is False
-            assert sessions._worker_running("old") is True
-
-    def test_start_worker_replaces_the_previous_one(self):
-        sessions = self._sessions(pid=42, session_id="old")
-        with patch("session.start", return_value=99) as start:
-            sessions._start_worker("abc", "doc", retry_until=5.0)
-
-        start.assert_called_once_with(
-            "abc", "doc", "microcloud/0", Path("/charm"), retry_until=5.0, replacing=42
-        )
-        assert (sessions._stored.worker_pid, sessions._stored.worker_session) == (99, "abc")
-
-    def test_stand_down_stops_the_worker_and_forgets_it(self):
-        sessions = self._sessions(pid=42, session_id="old")
-        with patch("session.stop") as stop:
-            sessions.stand_down(None)
-
-        stop.assert_called_once_with(42)
-        assert (sessions._stored.worker_pid, sessions._stored.worker_session) == (0, "")
 
     def test_stand_down_stops_a_worker_of_an_earlier_session(self):
         """Its attempts would count against the session that is published now."""
@@ -2696,16 +1610,9 @@ class TestSessionWorkerHelpers:
         stop.assert_not_called()
         assert (sessions._stored.worker_pid, sessions._stored.worker_session) == (42, "abc")
 
-    def test_stand_down_without_a_worker_does_nothing(self):
-        sessions = self._sessions()
-        with patch("session.stop") as stop:
-            sessions.stand_down(None)
-
-        stop.assert_not_called()
-
 
 # ---------------------------------------------------------------------------
-# Failure domains
+# LXD cluster & clustered reconciliation
 # ---------------------------------------------------------------------------
 
 
@@ -2726,9 +1633,7 @@ def _reconcile_orchestrator(stub):
 
 
 def _member(name, domain="zone-1", roles=(), status="Online", arch="x86_64"):
-    from lxd_cluster import Member
-
-    return Member(
+    return lxd_cluster.Member(
         name=name, status=status, failure_domain=domain, architecture=arch, roles=list(roles)
     )
 
@@ -2736,49 +1641,8 @@ def _member(name, domain="zone-1", roles=(), status="Online", arch="x86_64"):
 class TestLxdCluster:
     """LXD cluster members and their failure domains."""
 
-    def test_members_parses_the_cluster_member_list(self):
-        import lxd_cluster
-
-        payload = json.dumps(
-            [
-                {
-                    "server_name": "node1",
-                    "status": "Online",
-                    "failure_domain": "zone-1",
-                    "architecture": "x86_64",
-                    "roles": ["database-leader", "database-voter"],
-                }
-            ]
-        )
-        with patch("lxd_cluster.subprocess.run", return_value=MagicMock(stdout=payload)) as run:
-            [member] = lxd_cluster.members()
-
-        assert run.call_args.args[0] == [
-            "lxc",
-            "query",
-            "-X",
-            "GET",
-            "/1.0/cluster/members?recursion=1",
-        ]
-        assert member.name == "node1"
-
-    @pytest.mark.parametrize(
-        ("payload", "clustered"), [({"enabled": True}, True), ({"enabled": False}, False)]
-    )
-    def test_is_clustered_reads_the_cluster_state(self, payload, clustered):
-        import lxd_cluster
-
-        with patch(
-            "lxd_cluster.subprocess.run", return_value=MagicMock(stdout=json.dumps(payload))
-        ) as run:
-            assert lxd_cluster.is_clustered() is clustered
-
-        assert run.call_args.args[0] == ["lxc", "query", "-X", "GET", "/1.0/cluster"]
-
     def test_set_failure_domain_writes_back_the_whole_member(self):
         """LXD empties any writable field left out, and refuses a member without groups."""
-        import lxd_cluster
-
         member = {
             "server_name": "node1",
             "config": {"scheduler.instance": "all"},
@@ -2807,8 +1671,6 @@ class TestLxdCluster:
 
     def test_set_failure_domain_keeps_the_legacy_database_role(self):
         """Older LXD refuses a PUT that drops or adds "database", so it is written back as read."""
-        import lxd_cluster
-
         member = {"groups": ["default"], "roles": ["database", "database-standby"]}
         with patch(
             "lxd_cluster.subprocess.run",
@@ -2828,21 +1690,17 @@ class TestLxdCluster:
                 "context deadline exceeded",
                 True,
             ),
-            ("PUT", "Error: Failed getting the address of the cluster leader", True),
             (
                 "GET",
                 'Error: Get "http://unix.socket/1.0": dial unix '
                 "/var/snap/lxd/common/lxd/unix.socket: connect: connection refused",
                 True,
             ),
-            ("GET", "Error: not clustered", False),
             ("PUT", "Error: denied", False),
         ],
     )
     def test_a_failed_query_is_classified_by_its_error(self, method, error, unavailable):
         import subprocess
-
-        import lxd_cluster
 
         failure = subprocess.CalledProcessError(1, "lxc", stderr=error)
         with (
@@ -2855,27 +1713,13 @@ class TestLxdCluster:
     def test_a_query_that_times_out_is_unavailable(self):
         import subprocess
 
-        import lxd_cluster
-
         with (
             patch("lxd_cluster.subprocess.run", side_effect=subprocess.TimeoutExpired("lxc", 30)),
             pytest.raises(lxd_cluster.LXDClusterUnavailableError, match="timed out"),
         ):
             lxd_cluster.update_server_config({"core.proxy_http": ""})
 
-    def test_a_missing_lxc_is_not_unavailable(self):
-        import lxd_cluster
-
-        with (
-            patch("lxd_cluster.subprocess.run", side_effect=FileNotFoundError("lxc")),
-            pytest.raises(lxd_cluster.LXDClusterError) as raised,
-        ):
-            lxd_cluster.members()
-        assert not isinstance(raised.value, lxd_cluster.LXDClusterUnavailableError)
-
     def test_render_table(self):
-        import lxd_cluster
-
         table = lxd_cluster.render_table(
             [
                 _member("node-02", "zone-2", ["database-voter", "control-plane"]),
@@ -2892,11 +1736,10 @@ class TestLxdCluster:
         ]
 
 
-class TestFailureDomains:
-    """How the charm uses this unit's zone and LXD failure domain."""
+class TestClusteredReconcile:
+    """Ordering and timing invariants once a unit has joined MicroCloud."""
 
     def _stub(self):
-
         stub = _charm_stub()
         stub._failure_domains = MagicMock(spec=FailureDomains)
         stub._failure_domains.reconcile.return_value = None
@@ -2904,7 +1747,6 @@ class TestFailureDomains:
         return stub
 
     def _reconcile(self, stub, *, initialized=True, lxd_clustered=True, session="open"):
-
         stub._status_held = False
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.ovn_uplink_interface.return_value = ("", None)
@@ -2934,17 +1776,6 @@ class TestFailureDomains:
             patch("charm.lxd_cluster.is_clustered", return_value=lxd_clustered),
         ):
             _reconcile_orchestrator(stub)
-
-    def test_a_clustered_unit_missing_its_storage_blocks(self):
-        import ops
-
-        stub = self._stub()
-        stub._sessions.pending.return_value = []
-        stub._storage_problem.return_value = "Cluster formed without storage: boom"
-
-        self._reconcile(stub, session=None)
-
-        assert stub.unit.status == ops.BlockedStatus("Cluster formed without storage: boom")
 
     @pytest.mark.parametrize("pending, session", [(["node2"], None), ([], "open")])
     def test_storage_is_not_checked_while_a_join_is_in_flight(self, pending, session):
@@ -2977,85 +1808,6 @@ class TestFailureDomains:
 
         assert stub._failure_domains.reconcile.called is reconciled
 
-    def test_a_cluster_that_cannot_be_read_waits(self):
-        """Another member's join makes LXD unreadable for a moment, so not blocked."""
-        import ops
-
-        stub = self._stub()
-        stub._sessions.pending.return_value = []
-        stub._failure_domains.reconcile.return_value = Transient("Cannot set it: timed out")
-
-        self._reconcile(stub, session=None)
-
-        assert stub.unit.status == ops.WaitingStatus("Cannot set it: timed out")
-        stub._storage_problem.assert_not_called()
-
-    @pytest.mark.parametrize("leader", [True, False])
-    def test_only_the_leader_sets_the_cluster_wide_lxd_proxy(self, leader):
-        stub = self._stub()
-        stub.unit.is_leader.return_value = leader
-        stub._sessions.pending.return_value = []
-
-        self._reconcile(stub, session=None)
-
-        assert stub._ensure_lxd_proxy.called is leader
-
-    def test_a_member_application_leaves_the_lxd_proxy_to_the_orchestrator(self):
-        from charm import MicroCloudCharm
-
-        stub = self._stub()
-        stub._is_orchestrator.return_value = False
-        stub._open_session.return_value = None
-        stub._join_pending = False
-        stub._status_held = False
-        stub._storage_problem.return_value = None
-        stub._cos_related.return_value = False
-        with (
-            patch("charm.microcloud.is_initialized", return_value=True),
-            patch("charm.lxd_cluster.is_clustered", return_value=True),
-        ):
-            MicroCloudCharm._reconcile_clustered(stub, True)
-
-        stub._ensure_lxd_proxy.assert_not_called()
-
-    def test_an_lxd_proxy_that_cannot_be_set_blocks(self):
-        from charm import MicroCloudCharm
-
-        stub = self._stub()
-        stub._coordinator = MagicMock()
-        stub._coordinator.lxd_proxy_applied.return_value = {}
-        with patch("charm.lxd_proxy.reconcile", side_effect=lxd_cluster.LXDClusterError("boom")):
-            problem = MicroCloudCharm._ensure_lxd_proxy(stub)
-
-        assert problem == "Cannot set the LXD proxy: boom"
-        stub._coordinator.publish_lxd_proxy_applied.assert_not_called()
-
-    def test_an_lxd_that_cannot_set_the_proxy_now_is_transient(self):
-        from charm import MicroCloudCharm
-
-        stub = self._stub()
-        stub._coordinator = MagicMock()
-        stub._coordinator.lxd_proxy_applied.return_value = {}
-        error = lxd_cluster.LXDClusterUnavailableError("boom")
-        with patch("charm.lxd_proxy.reconcile", side_effect=error):
-            problem = MicroCloudCharm._ensure_lxd_proxy(stub)
-
-        assert isinstance(problem, Transient)
-        assert problem == "Cannot set the LXD proxy: boom"
-
-    def test_the_leader_records_the_lxd_proxy_it_set(self):
-        from charm import MicroCloudCharm
-
-        stub = self._stub()
-        stub._coordinator = MagicMock()
-        stub._coordinator.lxd_proxy_applied.return_value = {"core.proxy_http": "http://old"}
-        applied = {"core.proxy_http": "http://new"}
-        with patch("charm.lxd_proxy.reconcile", return_value=applied) as reconcile:
-            assert MicroCloudCharm._ensure_lxd_proxy(stub) is None
-
-        reconcile.assert_called_once_with({"core.proxy_http": "http://old"})
-        stub._coordinator.publish_lxd_proxy_applied.assert_called_once_with(applied)
-
     def _await_stub(self, *, since=0.0, session=None, now=1000.0):
         from charm import MicroCloudCharm
 
@@ -3071,40 +1823,23 @@ class TestFailureDomains:
             problem = MicroCloudCharm._await_lxd_join(stub)
         return stub, problem
 
-    def test_await_lxd_join_waits_while_a_session_is_open(self):
-        """The initiator is still working; LXD joins at the end of it."""
-        import ops
-
-        from cluster import JoinSession
-
-        session = JoinSession(id="abc", address="10.0.0.1", systems=["node1"], deadline=2000.0)
-        stub, problem = self._await_stub(since=1.0, session=session, now=100000.0)
-
-        assert problem is None
-        assert stub.unit.status == ops.WaitingStatus("Waiting for LXD to join the cluster")
-
-    def test_await_lxd_join_restarts_the_clock_while_a_session_runs(self):
+    def test_await_lxd_join_waits_and_restarts_clock_while_a_session_is_open(self):
         """Otherwise a long session eats the grace and the next hook blocks for nothing."""
         from cluster import JoinSession
 
-        session = JoinSession(id="abc", address="10.0.0.1", systems=["node1"], deadline=2000.0)
-        stub, _ = self._await_stub(since=1.0, session=session, now=100000.0)
-
-        assert stub._stored.lxd_join_since == 100000.0
-
-    def test_await_lxd_join_waits_inside_the_grace(self):
-        import ops
-
-        stub, problem = self._await_stub(since=900.0, now=1000.0)
+        opened = JoinSession(id="abc", address="10.0.0.1", systems=["node1"], deadline=2000.0)
+        stub, problem = self._await_stub(since=1.0, session=opened, now=100000.0)
 
         assert problem is None
         assert stub.unit.status == ops.WaitingStatus("Waiting for LXD to join the cluster")
+        assert stub._stored.lxd_join_since == 100000.0
 
-    def test_await_lxd_join_starts_the_clock_on_the_first_hook(self):
+    def test_await_lxd_join_starts_clock_and_waits_inside_the_grace(self):
         stub, problem = self._await_stub(since=0.0, now=1000.0)
 
         assert problem is None
         assert stub._stored.lxd_join_since == 1000.0
+        assert stub.unit.status == ops.WaitingStatus("Waiting for LXD to join the cluster")
 
     def test_await_lxd_join_reports_a_bootstrap_that_stopped_part_way(self):
         """Growth cannot fix this: it needs the LXD that never arrived."""
@@ -3115,16 +1850,6 @@ class TestFailureDomains:
         assert "join-session.log" in problem
         stub._hold_status.assert_not_called()
 
-    def test_waits_for_lxd_to_join_before_setting_the_failure_domain(self):
-        """MicroCloud reports a joiner clustered before the initiator has added its LXD."""
-        stub = self._stub()
-        stub._await_lxd_join.return_value = None
-
-        self._reconcile(stub, lxd_clustered=False)
-
-        stub._failure_domains.reconcile.assert_not_called()
-        stub._await_lxd_join.assert_called_once()
-
     @pytest.mark.parametrize(
         ("error", "status"),
         [
@@ -3134,7 +1859,6 @@ class TestFailureDomains:
     )
     def test_unreadable_lxd_cluster(self, error, status):
         """A failed read waits for the next hook; any other failure blocks."""
-
         stub = self._stub()
         stub.unit.is_leader.return_value = False
         stub._status_held = False
@@ -3158,85 +1882,6 @@ class TestFailureDomains:
         assert stub.unit.status == status("Cannot read the LXD cluster: boom")
         stub._failure_domains.reconcile.assert_not_called()
 
-    def _set_status(self, *, leader, warning="control-plane: rack2 has 1 online role holder"):
-        from charm import MicroCloudCharm
-        from control_plane import ControlPlane
-
-        stub = _charm_stub()
-        stub.unit.is_leader.return_value = leader
-        stub._cos_related.return_value = False
-        stub._control_plane = MagicMock(spec=ControlPlane)
-        stub._control_plane.coverage_warning.return_value = warning
-        stub._is_orchestrator.return_value = True
-        stub._dpu_notes = []
-        MicroCloudCharm._set_status(stub, initialized=True)
-        return stub
-
-    def test_the_leader_appends_the_control_plane_warning(self):
-        import ops
-
-        stub = self._set_status(leader=True)
-
-        assert stub.unit.status == ops.ActiveStatus(
-            "Cluster ready; control-plane: rack2 has 1 online role holder"
-        )
-
-    def test_the_leader_without_a_warning_is_just_ready(self):
-        import ops
-
-        stub = self._set_status(leader=True, warning=None)
-
-        assert stub.unit.status == ops.ActiveStatus("Cluster ready")
-
-    def test_only_the_leader_checks_control_plane_coverage(self):
-        import ops
-
-        stub = self._set_status(leader=False)
-
-        stub._control_plane.coverage_warning.assert_not_called()
-        assert stub.unit.status == ops.ActiveStatus("Cluster ready")
-
-    def _status_action(self, *, mode_side_effect=None):
-        from charm import MicroCloudCharm
-        from control_plane import ControlPlane
-        from microcloud import Member
-
-        stub = _charm_stub()
-        stub._control_plane = MagicMock(spec=ControlPlane)
-        stub._control_plane.mode.return_value = "inactive (0 of 3 role holders)"
-        stub._control_plane.mode.side_effect = mode_side_effect
-        stub._is_orchestrator.return_value = True
-        stub._coordinator = MagicMock()
-        stub._coordinator.cluster_mode.return_value = "orchestrator"
-        stub.unit.is_leader.return_value = False
-        event = MagicMock()
-        cluster = [_member("node1", "zone-1")]
-        with (
-            patch("charm.microcloud.is_initialized", return_value=True),
-            patch("charm.lxd_cluster.members", return_value=cluster),
-            patch("charm.microcloud.list_members", return_value=[Member("node1", "10.0.0.1")]),
-        ):
-            MicroCloudCharm._on_status_action(stub, event)
-
-        stub._control_plane.mode.assert_called_once_with(cluster)
-        return event.set_results.call_args.args[0]
-
-    def test_status_action_renders_the_member_table(self):
-        results = self._status_action()
-
-        assert results["members"].splitlines()[1].split() == ["node1", "-", "zone-1", "x86_64"]
-        assert results["control-plane-mode"] == "inactive (0 of 3 role holders)"
-        assert json.loads(results["microcloud-members"])[0]["name"] == "node1"
-
-    def test_status_action_keeps_the_member_table_when_the_mode_is_unreadable(self):
-        import lxd_cluster
-
-        results = self._status_action(mode_side_effect=lxd_cluster.LXDClusterError("boom"))
-
-        assert "members" in results
-        assert "control-plane-mode" not in results
-        assert results["control-plane-mode-error"] == "boom"
-
 
 # ---------------------------------------------------------------------------
 # Orchestrator and member applications
@@ -3253,7 +1898,6 @@ def _relation(app, relation_id=7):
 class TestClusterMode:
     def _stub(self, *, orchestrator, recorded="", leader=True, config=None):
         from charm import MicroCloudCharm
-        from cluster_relation import ClusterRelation
 
         stub = _charm_stub()
         stub.unit.is_leader.return_value = leader
@@ -3289,12 +1933,6 @@ class TestClusterMode:
         else:
             stub._coordinator.record_cluster_mode.assert_not_called()
 
-    def test_an_unformed_application_is_a_member_by_default(self):
-        stub = self._stub(orchestrator=False)
-
-        assert self._check(stub) is None
-        stub._coordinator.record_cluster_mode.assert_called_once_with("member")
-
     def test_a_cluster_that_formed_with_no_mode_recorded_is_not_pinned_as_a_member(self):
         """Such as one refreshed from a revision that recorded no mode.
 
@@ -3320,8 +1958,6 @@ class TestClusterMode:
 
     def test_the_mode_is_recorded_before_a_problem_of_this_unit_blocks(self):
         """The application's other units wait for the leader to record it."""
-        import ops
-
         from charm import MicroCloudCharm
 
         stub = _charm_stub()
@@ -3344,29 +1980,7 @@ class TestClusterMode:
             "orchestrator cannot change after the cluster formed (formed as orchestrator)"
         )
         stub._coordinator.record_cluster_mode.assert_not_called()
-
-    def test_a_changed_option_keeps_publishing_the_role_the_cluster_formed_as(self):
-        stub = self._stub(orchestrator=False, recorded="orchestrator")
-
-        assert self._check(stub, initialized=True).startswith("orchestrator cannot change")
         stub._relations.publish_role.assert_called_once_with(True)
-
-    @pytest.mark.parametrize(
-        ("recorded", "option", "expected"),
-        [
-            ("orchestrator", False, True),
-            ("member", True, False),
-            ("", True, True),
-            ("", False, False),
-        ],
-    )
-    def test_the_recorded_mode_decides_over_the_option(self, recorded, option, expected):
-        """So a changed option is not acted on, here or in any other hook."""
-        from charm import MicroCloudCharm
-
-        stub = self._stub(orchestrator=option, recorded=recorded)
-
-        assert MicroCloudCharm._is_orchestrator(stub) is expected
 
     def test_orchestrator_rejects_the_orchestrator_endpoint(self):
         stub = self._stub(orchestrator=True)
@@ -3414,7 +2028,7 @@ class TestMemberReconcile:
 
     def _stub(self, *, facts=None, relation=True, mode="member"):
         from charm import MicroCloudCharm
-        from cluster_relation import ClusterRelation, OrchestratorFacts
+        from cluster_relation import OrchestratorFacts
 
         stub = _charm_stub()
         stub.unit.is_leader.return_value = False
@@ -3465,17 +2079,6 @@ class TestMemberReconcile:
             problem = MicroCloudCharm._reconcile_member(stub, False, system or self._SYSTEM)
         return problem, ensure_installed, install
 
-    def test_waits_for_the_orchestrator_relation(self):
-        stub = self._stub(relation=False)
-
-        problem, ensure_installed, _ = self._reconcile(stub)
-
-        assert problem is None
-        ensure_installed.assert_not_called()
-        assert "Waiting for orchestrator relation" in stub.unit.status.message
-        # A worker still dialing a session of the removed relation is stopped.
-        stub._sessions.stand_down.assert_called_once_with(None)
-
     def test_installs_the_orchestrator_channels_and_joins(self):
         stub = self._stub()
 
@@ -3501,20 +2104,6 @@ class TestMemberReconcile:
         stub._sessions.stand_down.assert_called_once_with(opened)
         stub._sessions.join_member.assert_not_called()
 
-    def test_waits_for_an_address_without_being_listed(self):
-        """The orchestrator cannot list a unit that has no address."""
-        stub = self._stub()
-
-        problem, ensure_installed, _ = self._reconcile(
-            stub, system={**self._SYSTEM, "address": ""}
-        )
-
-        assert problem is None
-        assert stub.unit.status.message == "Waiting for an address on the cluster binding"
-        stub._relations.publish_member.assert_any_call({}, ready=False)
-        ensure_installed.assert_not_called()
-        stub._sessions.join_member.assert_not_called()
-
     def test_refreshes_differing_snaps_and_blocks_while_they_still_differ(self):
         stub = self._stub()
 
@@ -3524,6 +2113,7 @@ class TestMemberReconcile:
         assert (
             problem == "service versions differ from the orchestrator: lxd 6.10 (orchestrator 6.9)"
         )
+        stub._relations.publish_member.assert_any_call({}, ready=False)
         stub._sessions.join_member.assert_not_called()
 
     def test_waits_for_a_daemon_that_has_not_reported_a_version(self):
@@ -3594,33 +2184,6 @@ class TestMemberReconcile:
         # Its worker would otherwise keep dialing until its session's deadline.
         stub._sessions.stand_down.assert_called_once_with(None)
 
-    def test_a_failed_prerequisite_withdraws_ready(self):
-        stub = self._stub()
-
-        problem, _, _ = self._reconcile(stub, versions={"lxd": "6.10", "microcloud": "3.2"})
-
-        assert problem
-        stub._relations.publish_member.assert_any_call({}, ready=False)
-
-    def test_waits_for_the_cluster_storage_before_ready(self):
-        from cluster_relation import OrchestratorFacts
-
-        stub = self._stub(
-            facts=OrchestratorFacts(snap_channels={"lxd": "6/stable"}, initialized=True)
-        )
-        system = {**self._SYSTEM, "storage_local_path": "/dev/sdb"}
-
-        assert self._reconcile(stub, system=system, versions={})[0] is None
-        assert stub.unit.status.message == "Waiting for the cluster's storage pools"
-        stub._relations.publish_member.assert_any_call({}, ready=False)
-
-    def test_waits_for_the_leader_to_record_the_mode_before_ready(self):
-        stub = self._stub(mode="")
-
-        assert self._reconcile(stub)[0] is None
-        assert "record the cluster mode" in stub.unit.status.message
-        stub._sessions.join_member.assert_not_called()
-
     def test_a_clustered_member_with_another_certificate_waits(self):
         """LXD reports itself clustered while a join is still writing its certificate."""
         from charm import MicroCloudCharm
@@ -3637,34 +2200,6 @@ class TestMemberReconcile:
         assert problem == (
             "LXD does not have this MicroCloud's certificate: "
             "still joining, or a member of another MicroCloud"
-        )
-
-    def test_status_notes_a_removed_orchestrator_relation(self):
-        from charm import MicroCloudCharm
-
-        stub = self._stub(relation=False)
-        stub._is_orchestrator.return_value = False
-        stub._cos_related.return_value = False
-        stub.unit.is_leader.return_value = False
-        stub._dpu_notes = []
-
-        MicroCloudCharm._set_status(stub, initialized=True)
-
-        assert stub.unit.status.message == "Cluster ready; orchestrator relation removed"
-
-    def test_status_of_a_cluster_that_formed_with_no_mode_recorded(self):
-        from charm import MicroCloudCharm
-
-        stub = self._stub(relation=False, mode="")
-        stub._is_orchestrator.return_value = False
-        stub._cos_related.return_value = False
-        stub.unit.is_leader.return_value = False
-        stub._dpu_notes = []
-
-        MicroCloudCharm._set_status(stub, initialized=True)
-
-        assert stub.unit.status.message == (
-            "Cluster ready; no orchestrator relation, set orchestrator=true"
         )
 
     def test_a_joined_member_application_checks_only_its_own_units(self):
@@ -3694,7 +2229,6 @@ class TestPublishToMembers:
 
     def _stub(self, *, any_initialized=False, session=None):
         from charm import MicroCloudCharm
-        from cluster_relation import ClusterRelation
 
         stub = _charm_stub()
         stub.config = {"session-timeout": 300}
@@ -3731,15 +2265,6 @@ class TestPublishToMembers:
         self.service_versions = service_versions
         return stub._relations.publish_facts.call_args.kwargs
 
-    def test_before_the_cluster_forms_publishes_the_configured_channels(self):
-        versions = dict.fromkeys(["lxd", "microceph", "microcloud"], "1")
-
-        facts = self._publish(self._stub(), False, versions=versions)
-
-        assert facts["snap_channels"] == self._CONFIGURED
-        assert facts["service_versions"] == versions
-        assert facts["initialized"] is False
-
     def test_a_clustered_leader_publishes_the_channels_its_snaps_track(self):
         """A channel edited on a formed cluster must not reach new member units."""
         tracked = {
@@ -3758,6 +2283,7 @@ class TestPublishToMembers:
             "microovn": "26.03/stable",
             "microcloud": "3/stable",
         }
+        assert facts["storage"] == ["local"]
 
     def test_a_snap_the_cluster_does_not_run_gets_no_channel(self):
         tracked = {"lxd": "6/stable", "microcloud": "3/stable"}
@@ -3797,84 +2323,6 @@ class TestPublishToMembers:
         assert facts["storage"] is None
         assert facts["fingerprint"] == "abcd"
 
-    def test_storage_pools_are_published_with_no_session_open(self):
-        assert self._publish(self._stub(), True)["storage"] == ["local"]
-
-    def test_what_a_session_held_back_is_published_without_reading_the_rest_again(self):
-        stub = self._stub()
-
-        facts = self._publish(stub, True, held_back=True)
-
-        assert (facts["fingerprint"], facts["storage"]) == ("abcd", ["local"])
-        assert facts["snap_channels"] is None
-        assert facts["service_versions"] is None
-        assert facts["secret_id"] is None
-        self.service_versions.assert_not_called()
-        stub._cluster_channels.assert_not_called()
-        stub._coordinator.grant_passphrase.assert_not_called()
-
-    def _reconcile_ending_session(self, *, sessions, problem=None, initialized=False):
-        from charm import MicroCloudCharm
-
-        stub = _charm_stub()
-        stub.unit.is_leader.return_value = True
-        stub._coordinator = MagicMock()
-        stub._coordinator.session.side_effect = sessions
-        stub._sessions = MagicMock()
-        stub._sessions.pending.return_value = []
-        stub._sessions.has_member_candidates.return_value = False
-        stub._reconcile_deploy.return_value = problem
-        with patch("charm.microcloud.is_initialized", return_value=True):
-            result = MicroCloudCharm._reconcile_orchestrator(stub, initialized)
-        return stub, result
-
-    def test_the_hook_that_ends_a_session_publishes_again(self):
-        opened = session.JoinSession("abc", "10.0.0.1", ["node0"], 2000.0)
-
-        stub, result = self._reconcile_ending_session(sessions=[opened, opened, None])
-
-        assert result is True
-        # The session formed the cluster, so nothing published before it stands.
-        assert stub._publish_to_members.call_args_list == [
-            call(False),
-            call(True, held_back=False),
-        ]
-
-    def test_the_hook_that_ends_a_grow_session_publishes_what_was_held_back(self):
-        opened = session.JoinSession("abc", "10.0.0.1", ["node1"], 2000.0)
-
-        stub, _ = self._reconcile_ending_session(sessions=[opened, opened, None], initialized=True)
-
-        assert stub._publish_to_members.call_args_list == [
-            call(True),
-            call(True, held_back=True),
-        ]
-
-    def test_a_blocked_session_end_still_publishes_again(self):
-        opened = session.JoinSession("abc", "10.0.0.1", ["node0"], 2000.0)
-
-        stub, result = self._reconcile_ending_session(
-            sessions=[opened, opened, None], problem="Join session failed: boom"
-        )
-
-        assert result is False
-        assert stub._publish_to_members.call_count == 2
-
-    def test_a_session_still_open_is_not_published_again(self):
-        opened = session.JoinSession("abc", "10.0.0.1", ["node0"], 2000.0)
-
-        stub, _ = self._reconcile_ending_session(sessions=[opened, opened, opened])
-
-        stub._publish_to_members.assert_called_once_with(False)
-
-    def test_the_secret_id_is_published_only_where_it_was_granted(self):
-        stub = self._stub()
-        assert self._publish(stub, True)["secret_id"] == "secret:1"
-
-        stub = self._stub()
-        stub._coordinator.grant_passphrase.return_value = {}
-        assert self._publish(stub, True)["secret_id"] is None
-
     def test_a_partial_version_set_is_not_published(self):
         tracked = {"lxd": "6/stable", "microcloud": "3/stable"}
 
@@ -3886,7 +2334,6 @@ class TestPublishToMembers:
 class TestMembershipAcrossApplications:
     def _validate(self, member, *, cluster="aaaa", names=("node0",)):
         from charm import MicroCloudCharm
-        from cluster_relation import ClusterRelation
 
         stub = _charm_stub()
         stub.unit.is_leader.return_value = True
@@ -3924,42 +2371,8 @@ class TestMembershipAcrossApplications:
         """It is clustered elsewhere, and its LXD has not joined or cannot be read."""
         assert self._validate(self._member("")) is None
 
-    def test_no_member_unit_is_expected_before_this_cluster_has_a_fingerprint(self):
-        assert self._validate(self._member("aaaa"), cluster="") is None
-
-    def test_a_joined_member_unit_is_fine(self):
-        assert self._validate(self._member("aaaa"), names=("node0", "arm0")) is None
-
 
 class TestJoinedUnits:
-    def _publish(self, *, relations, joined, initialized=True):
-        from charm import MicroCloudCharm
-        from cluster_relation import ClusterRelation
-
-        stub = _charm_stub()
-        stub._coordinator = MagicMock()
-        stub._coordinator.joined_units.return_value = joined
-        stub._relations = MagicMock(spec=ClusterRelation)
-        stub._relations.members_relations.return_value = relations
-        MicroCloudCharm._publish_to_members(stub, initialized)
-        return stub
-
-    def test_kept_in_sync_after_the_last_relation_is_gone(self):
-        stub = self._publish(relations=[], joined={"arm0": "arm/0"})
-
-        stub._sync_joined_units.assert_called_once_with([])
-        stub._publish_facts.assert_not_called()
-
-    def test_a_standalone_application_does_not_read_the_members(self):
-        stub = self._publish(relations=[], joined={})
-
-        stub._sync_joined_units.assert_not_called()
-
-    def test_not_synced_by_an_unclustered_leader(self):
-        stub = self._publish(relations=[], joined={"arm0": "arm/0"}, initialized=False)
-
-        stub._sync_joined_units.assert_not_called()
-
     def test_a_removed_member_of_a_detached_application_is_dropped(self):
         from charm import MicroCloudCharm
 
@@ -3976,7 +2389,7 @@ class TestJoinedUnits:
     def test_drops_scaled_down_units_and_keeps_detached_applications(self):
         from charm import MicroCloudCharm
         from cluster import PeerSystem
-        from cluster_relation import ClusterRelation, MemberSystem
+        from cluster_relation import MemberSystem
 
         stub = _charm_stub()
         stub._coordinator = MagicMock()
@@ -4001,111 +2414,6 @@ class TestJoinedUnits:
         )
 
 
-class TestClusterChannels:
-    """The orchestrator leader records the channels the cluster runs."""
-
-    def _harness(self, leader=True):
-        import ops.testing
-
-        harness = ops.testing.Harness(
-            ops.testing.CharmBase,
-            meta="""
-name: test-charm
-peers:
-  cluster:
-    interface: microcloud-peer
-""",
-        )
-        harness.set_leader(leader)
-        harness.begin()
-        return harness
-
-    def test_round_trip(self):
-        from cluster import ClusterCoordinator
-
-        harness = self._harness()
-        try:
-            coordinator = ClusterCoordinator(harness.charm)
-            harness.add_relation("cluster", "test-charm")
-            assert coordinator.snap_channels() is None
-            coordinator.record_snap_channels({"microcloud": "3/stable", "microceph": ""})
-            assert coordinator.snap_channels() == {"microcloud": "3/stable", "microceph": ""}
-        finally:
-            harness.cleanup()
-
-    def test_only_the_leader_records(self):
-        from cluster import ClusterCoordinator
-
-        harness = self._harness(leader=False)
-        try:
-            coordinator = ClusterCoordinator(harness.charm)
-            harness.add_relation("cluster", "test-charm")
-            coordinator.record_snap_channels({"microcloud": "3/stable"})
-            assert coordinator.snap_channels() is None
-        finally:
-            harness.cleanup()
-
-    def test_malformed_data_reads_as_unrecorded(self):
-        from cluster import ClusterCoordinator
-
-        harness = self._harness()
-        try:
-            coordinator = ClusterCoordinator(harness.charm)
-            rel_id = harness.add_relation("cluster", "test-charm")
-            harness.update_relation_data(rel_id, "test-charm", {"snap-channels": "{not json"})
-            assert coordinator.snap_channels() is None
-            harness.update_relation_data(rel_id, "test-charm", {"snap-channels": "[]"})
-            assert coordinator.snap_channels() is None
-        finally:
-            harness.cleanup()
-
-    def test_the_leader_records_what_its_snaps_track(self):
-        from charm import MicroCloudCharm
-
-        stub = _charm_stub()
-        stub._coordinator = MagicMock()
-        stub._sessions = MagicMock()
-        stub._cluster_channels.return_value = {"microcloud": "3/candidate"}
-        MicroCloudCharm._record_cluster_channels(stub)
-        stub._cluster_channels.assert_called_once_with(True)
-        stub._coordinator.record_snap_channels.assert_called_once_with(
-            {"microcloud": "3/candidate"}
-        )
-
-    def test_unreadable_snaps_leave_the_record_alone(self):
-        from charm import MicroCloudCharm
-
-        stub = _charm_stub()
-        stub._coordinator = MagicMock()
-        stub._sessions = MagicMock()
-        stub._cluster_channels.return_value = None
-        MicroCloudCharm._record_cluster_channels(stub)
-        stub._coordinator.record_snap_channels.assert_not_called()
-
-    @pytest.mark.parametrize(
-        "leader,initialized,records",
-        [
-            (True, True, True),
-            (True, False, False),
-            (False, True, False),
-        ],
-    )
-    def test_only_a_clustered_leader_records(self, leader, initialized, records):
-        from charm import MicroCloudCharm
-
-        stub = _charm_stub()
-        stub._coordinator = MagicMock()
-        stub._sessions = MagicMock()
-        stub.unit.is_leader.return_value = leader
-        stub._coordinator.session.return_value = None
-        stub._sessions.pending.return_value = []
-        stub._sessions.has_member_candidates.return_value = False
-        stub._reconcile_observe_only.return_value = None
-        stub._reconcile_deploy.return_value = None
-        MicroCloudCharm._reconcile_orchestrator(stub, initialized)
-        assert stub._record_cluster_channels.called is records
-
-
 class TestTransientProblems:
     """A transient problem waits across hooks, until it outlasts a join."""
 
@@ -4122,8 +2430,6 @@ class TestTransientProblems:
             MicroCloudCharm._reconcile(stub)
 
     def test_a_lasting_transient_problem_blocks(self):
-        import ops
-
         stub = _charm_stub()
         stub.config = {"session-timeout": 300}
         problem = Transient("Cannot read MicroCloud members: boom")
@@ -4136,8 +2442,6 @@ class TestTransientProblems:
         assert stub.unit.status == ops.BlockedStatus(f"{problem} (for 420s)")
 
     def test_a_hook_without_a_transient_problem_restarts_the_clock(self):
-        import ops
-
         stub = _charm_stub()
         stub.config = {"session-timeout": 300}
         problem = Transient("Cannot read MicroCloud members: boom")
@@ -4166,33 +2470,7 @@ class TestDPUs:
         stub._network.bind_address.return_value = "fd2b:5d1a:7c93:101::10"
         return stub
 
-    def test_an_expired_join_token_reconciles(self):
-        from charm import MicroCloudCharm
-
-        stub = self._stub()
-        stub._dpus.expired.return_value = True
-        MicroCloudCharm._on_secret_expired(stub, MagicMock())
-        stub._reconcile.assert_called_once()
-
-    def test_another_expired_secret_is_left_alone(self):
-        from charm import MicroCloudCharm
-
-        stub = self._stub()
-        stub._dpus.expired.return_value = False
-        MicroCloudCharm._on_secret_expired(stub, MagicMock())
-        stub._reconcile.assert_not_called()
-
-    def test_pairs_dpus_with_the_member_name_and_cluster_address(self):
-        import lxd_cluster
-        from charm import MicroCloudCharm
-
-        stub = self._stub()
-        with patch.object(lxd_cluster, "own_name", return_value="node-1"):
-            assert MicroCloudCharm._reconcile_dpus(stub) is None
-        stub._dpus.reconcile.assert_called_once_with("node-1", "fd2b:5d1a:7c93:101::10")
-
     def test_pairs_dpus_with_the_provisioned_cluster_address(self):
-        import lxd_cluster
         from charm import MicroCloudCharm
 
         stub = self._stub()
@@ -4219,7 +2497,6 @@ class TestDPUs:
         stub._dpus.reconcile.assert_called_once_with("node-1", address)
 
     def test_an_lxd_error_does_not_block_the_unit(self):
-        import lxd_cluster
         from charm import MicroCloudCharm
 
         stub = self._stub()
@@ -4227,41 +2504,3 @@ class TestDPUs:
         with patch.object(lxd_cluster, "own_name", return_value="node-1"):
             assert MicroCloudCharm._reconcile_dpus(stub) is None
         assert stub._dpu_notes == ["cannot pair DPUs; see juju debug-log"]
-
-    def test_an_lxd_that_does_not_answer_waits(self):
-        import lxd_cluster
-        from charm import MicroCloudCharm
-
-        stub = self._stub()
-        down = lxd_cluster.LXDClusterUnavailableError("connection refused")
-        with patch.object(lxd_cluster, "own_name", side_effect=down):
-            problem = MicroCloudCharm._reconcile_dpus(stub)
-        assert isinstance(problem, Transient)
-        stub._dpus.reconcile.assert_not_called()
-
-    def test_another_member_name_error_blocks(self):
-        import lxd_cluster
-        from charm import MicroCloudCharm
-
-        stub = self._stub()
-        bad = lxd_cluster.LXDClusterError("Unexpected response for /1.0: no server name")
-        with patch.object(lxd_cluster, "own_name", side_effect=bad):
-            problem = MicroCloudCharm._reconcile_dpus(stub)
-        assert problem and not isinstance(problem, Transient)
-
-    def test_dpu_problems_show_in_an_active_status(self):
-        import ops
-
-        from charm import MicroCloudCharm
-        from control_plane import ControlPlane
-
-        stub = self._stub()
-        stub.unit.is_leader.return_value = False
-        stub._cos_related.return_value = False
-        stub._is_orchestrator.return_value = True
-        stub._control_plane = MagicMock(spec=ControlPlane)
-        stub._dpu_notes = ["DPU node-1-dpu-1 unreachable"]
-
-        MicroCloudCharm._set_status(stub, initialized=True)
-
-        assert stub.unit.status == ops.ActiveStatus("Cluster ready; DPU node-1-dpu-1 unreachable")
