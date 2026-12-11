@@ -21,6 +21,8 @@ resource "juju_model" "microcloud" {
   target_controller = var.model.target_controller
 }
 
+# Only checks that the model exists, at plan when the uuid is known by then.
+# tflint-ignore: terraform_unused_declarations
 data "juju_model" "microcloud" {
   count = local.create_model ? 0 : 1
 
