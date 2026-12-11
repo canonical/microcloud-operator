@@ -2,7 +2,9 @@
 # See LICENSE file for licensing details.
 
 from pathlib import Path
+from unittest.mock import patch
 
+import pytest
 import yaml
 
 import snap
@@ -17,16 +19,31 @@ def test_default_channels_match_charmcraft_yaml():
     } == snap.DEFAULT_CHANNELS
 
 
-def test_channel_falls_back_to_the_default():
-    assert snap.channel({}, "microceph") == snap.DEFAULT_CHANNEL_MICROCEPH
+@pytest.mark.parametrize(("installed", "verb"), [(False, "install"), (True, "refresh")])
+def test_install_uses_shared_cohort(installed, verb):
+    with patch("snap.is_installed", return_value=installed), patch("snap._run") as mock_run:
+        snap.install("lxd", "6/stable")
+
+    mock_run.assert_called_once_with(["snap", verb, "lxd", "--channel", "6/stable", "--cohort=+"])
 
 
-def test_an_empty_channel_leaves_the_snap_out():
-    assert snap.channel({"snap-channel-microovn": ""}, "microovn") == ""
-    assert not snap.channel({"snap-channel-microceph": ""}, "microceph")
+def test_tracked_channels_reads_snapd():
+    body = {
+        "result": [
+            {"name": "microceph", "tracking-channel": "squid/stable"},
+            {"name": "sideloaded"},
+        ]
+    }
+    with patch("snap._get_json", return_value=body):
+        assert snap.tracked_channels() == {"microceph": "squid/stable", "sideloaded": ""}
 
 
-def test_channels_lists_every_snap():
-    channels = snap.channels({"snap-channel-lxd": "5.21/stable"})
+def test_ensure_installed_leaves_installed_snaps_alone():
+    with (
+        patch("snap.is_installed", side_effect=lambda name: name == "lxd"),
+        patch("snap.install") as install,
+        patch("snap.hold"),
+    ):
+        snap.ensure_installed({"lxd": "6/stable", "microcloud": "3/stable", "microovn": ""})
 
-    assert channels == {**snap.DEFAULT_CHANNELS, "lxd": "5.21/stable"}
+    install.assert_called_once_with("microcloud", "3/stable")

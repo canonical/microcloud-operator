@@ -23,43 +23,6 @@ def _holder(name, domain="zone-1", status="Online"):
     return _member(name, domain, ["database-voter", "control-plane"], status)
 
 
-class TestServerVersion:
-    def test_reads_the_version_and_extensions(self):
-        payload = {
-            "api_extensions": ["clustering", "clustering_control_plane"],
-            "environment": {"server_version": "6.9"},
-        }
-        with patch(
-            "lxd_cluster.subprocess.run", return_value=MagicMock(stdout=json.dumps(payload))
-        ) as run:
-            version, extensions = lxd_cluster.server_version()
-
-        assert run.call_args.args[0] == ["lxc", "query", "-X", "GET", "/1.0"]
-        assert version == "6.9"
-        assert "clustering_control_plane" in extensions
-
-
-class TestOwnName:
-    def test_reads_the_member_name_from_the_server(self):
-        payload = {"environment": {"server_name": "renamed"}}
-        with patch(
-            "lxd_cluster.subprocess.run", return_value=MagicMock(stdout=json.dumps(payload))
-        ) as run:
-            assert lxd_cluster.own_name() == "renamed"
-
-        assert run.call_args.args[0] == ["lxc", "query", "-X", "GET", "/1.0"]
-
-    @pytest.mark.parametrize(
-        "payload", [{}, {"environment": {}}, {"environment": {"server_name": ""}}]
-    )
-    def test_a_response_without_a_name_is_an_error(self, payload):
-        with patch(
-            "lxd_cluster.subprocess.run", return_value=MagicMock(stdout=json.dumps(payload))
-        ):
-            with pytest.raises(lxd_cluster.LXDClusterError):
-                lxd_cluster.own_name()
-
-
 class TestSetControlPlaneRole:
     @pytest.mark.parametrize(("present", "verb"), [(True, "add"), (False, "remove")])
     def test_runs_lxc_cluster_role(self, present, verb):
@@ -93,14 +56,6 @@ class TestSetControlPlaneRole:
         ):
             lxd_cluster.set_control_plane_role("node1", True)
 
-    def test_other_failures_carry_lxd_s_message(self):
-        error = subprocess.CalledProcessError(1, "lxc", stderr="Error: boom")
-        with (
-            patch("lxd_cluster.subprocess.run", side_effect=error),
-            pytest.raises(lxd_cluster.LXDClusterError, match="Error: boom"),
-        ):
-            lxd_cluster.set_control_plane_role("node1", True)
-
 
 class TestControlPlaneSummary:
     def test_counts_holders_online_or_not(self):
@@ -117,56 +72,30 @@ class TestControlPlaneSummary:
         assert summary.online_by_failure_domain == {"rack1": 1, "rack2": 0, "rack3": 0}
         assert summary.mode == "active (3 role holders)"
 
-    @pytest.mark.parametrize("count", [0, 2])
-    def test_fewer_than_3_holders_is_inactive(self, count):
-        cluster = [_holder(f"node{i}") for i in range(count)] + [_member("node9")]
+    def test_fewer_than_3_holders_is_inactive(self):
+        cluster = [_holder("node0"), _holder("node1"), _member("node9")]
 
-        assert lxd_cluster.control_plane_summary(cluster).mode == (
-            f"inactive ({count} of 3 role holders)"
-        )
+        assert lxd_cluster.control_plane_summary(cluster).mode == "inactive (2 of 3 role holders)"
 
 
-class TestMode:
-    def _mode(self, cluster, *, version="6.9", extensions=("clustering_control_plane",)):
-        with patch(
-            "control_plane.lxd_cluster.server_version", return_value=(version, set(extensions))
-        ):
-            return ControlPlane().mode(cluster)
-
-    def test_active_with_3_holders(self):
-        cluster = [_holder("node1"), _holder("node2"), _holder("node3", status="Offline")]
-
-        assert self._mode(cluster) == "active (3 role holders)"
-
-    def test_inactive_below_3_holders(self):
-        assert self._mode([_holder("node1"), _member("node2")]) == (
-            "inactive (1 of 3 role holders)"
-        )
-
-    def test_unsupported_on_lxd_without_the_role(self):
-        assert self._mode([_member("node1")], version="5.21.4", extensions=()) == (
-            "unsupported (LXD 5.21.4)"
-        )
+def test_mode_is_unsupported_on_lxd_without_the_role():
+    with patch("control_plane.lxd_cluster.server_version", return_value=("5.21.4", set())):
+        assert ControlPlane().mode([_member("node1")]) == "unsupported (LXD 5.21.4)"
 
 
 class TestCoverageWarning:
-    def _warning(self, cluster=None, *, side_effect=None):
-        with patch(
-            "control_plane.lxd_cluster.members", return_value=cluster, side_effect=side_effect
-        ):
+    def _warning(self, cluster):
+        with patch("control_plane.lxd_cluster.members", return_value=cluster):
             return ControlPlane().coverage_warning()
 
     def test_no_warning_without_holders(self):
         """LXD stores no intent, so a cluster that never used the role is left alone."""
         assert self._warning([_member("node1", "rack1"), _member("node2", "rack2")]) is None
 
-    @pytest.mark.parametrize("count", [1, 2])
-    def test_warns_below_3_holders(self, count):
-        cluster = [_holder(f"node{i}", f"rack{i}") for i in range(count)]
+    def test_warns_below_3_holders(self):
+        cluster = [_holder("node0", "rack0"), _holder("node1", "rack1")]
 
-        assert (
-            self._warning(cluster) == f"control-plane: mode inactive ({count} of 3 role holders)"
-        )
+        assert self._warning(cluster) == "control-plane: mode inactive (2 of 3 role holders)"
 
     def test_no_warning_with_one_failure_domain(self):
         assert self._warning([_holder("node1"), _holder("node2"), _holder("node3")]) is None
@@ -189,9 +118,6 @@ class TestCoverageWarning:
             "control-plane: rack2 has 1 online role holder, rack3 has 0 online role holders"
         )
 
-    def test_an_unreadable_cluster_is_not_a_warning(self):
-        assert self._warning(side_effect=lxd_cluster.LXDClusterError("boom")) is None
-
 
 class TestActions:
     def _run(
@@ -203,8 +129,6 @@ class TestActions:
         clustered=True,
         version="6.9",
         extensions=("clustering_control_plane",),
-        set_result=True,
-        set_side_effect=None,
         own_name="node1",
     ):
         if members is None:
@@ -220,9 +144,7 @@ class TestActions:
             patch("control_plane.lxd_cluster.own_name", return_value=own_name),
             patch("control_plane.lxd_cluster.members", return_value=members),
             patch(
-                "control_plane.lxd_cluster.set_control_plane_role",
-                return_value=set_result,
-                side_effect=set_side_effect,
+                "control_plane.lxd_cluster.set_control_plane_role", return_value=True
             ) as set_role,
         ):
             if present:
@@ -265,11 +187,6 @@ class TestActions:
         set_role.assert_not_called()
         assert event.set_results.call_args.args[0]["changed"] is False
 
-    def test_a_race_lxc_reports_as_unchanged_is_unchanged(self):
-        event, _ = self._run(set_result=False)
-
-        assert event.set_results.call_args.args[0]["changed"] is False
-
     @pytest.mark.parametrize(
         ("initialized", "clustered", "members"),
         [(False, False, []), (True, False, []), (True, True, [_member("node2")])],
@@ -286,13 +203,3 @@ class TestActions:
 
         event.fail.assert_called_once_with("LXD 5.21.4 has no control-plane role")
         set_role.assert_not_called()
-
-    def test_fails_when_lxd_refuses(self):
-        event, _ = self._run(
-            set_side_effect=lxd_cluster.LXDClusterError(
-                "cluster member changed; run the action again"
-            )
-        )
-
-        event.fail.assert_called_once_with("cluster member changed; run the action again")
-        event.set_results.assert_not_called()

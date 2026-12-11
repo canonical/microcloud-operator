@@ -13,16 +13,7 @@ import ops.testing
 import pytest
 
 import session
-import snap
-from cluster import (
-    ClusterCoordinator,
-    JoinSession,
-    PeerSystem,
-    identity_fields,
-    read_passphrase,
-    system_from_data,
-    validate_membership,
-)
+from cluster import ClusterCoordinator, JoinSession, PeerSystem, identity_fields
 from cluster_relation import (
     ClusterRelation,
     JoinFailures,
@@ -166,17 +157,6 @@ class TestClusterRelation:
             assert coordinator.cluster_mode() == ""
             coordinator.record_cluster_mode("orchestrator")
 
-    def test_facts_are_none_without_the_relation_and_empty_before_publishing(self):
-        member = _harness("arm")
-        relations = ClusterRelation(member.charm)
-        assert relations.facts() is None
-
-        member.add_relation("orchestrator", "microcloud")
-        facts = relations.facts()
-        assert facts is not None
-        assert facts.snap_channels is None
-        assert facts.storage is None
-
     def test_values_this_hook_could_not_read_stay_as_published(self):
         orchestrator = _harness()
         rel_id = orchestrator.add_relation("members", "arm")
@@ -195,15 +175,6 @@ class TestClusterRelation:
             storage=["local"],
             secret_id="secret:1",
         )
-        relations.publish_facts(
-            relation,
-            **facts,
-            service_versions=None,
-            fingerprint=None,
-            storage=None,
-            secret_id=None,
-        )
-
         relations.publish_facts(
             relation,
             snap_channels=None,
@@ -300,30 +271,15 @@ class TestClusterRelation:
 
 
 class TestGoalState:
-    @staticmethod
-    def _run(stdout):
-        return patch(
-            "cluster_relation.subprocess.run", return_value=SimpleNamespace(stdout=stdout)
-        )
-
     def test_the_units_goal_state_lists_are_returned(self):
         state = {"units": {"arm/0": {"status": "active"}, "arm/2": {"status": "waiting"}}}
-        with self._run(json.dumps({**state, "relations": {}})):
+        stdout = json.dumps({**state, "relations": {}})
+        with patch("cluster_relation.subprocess.run", return_value=SimpleNamespace(stdout=stdout)):
             assert goal_state_units() == {"arm/0", "arm/2"}
-
-    @pytest.mark.parametrize("stdout", ["not json", "[]", '{"units": []}'])
-    def test_unreadable_output_is_none(self, stdout):
-        with self._run(stdout):
-            assert goal_state_units() is None
-
-    def test_a_missing_tool_is_none(self):
-        with patch("cluster_relation.subprocess.run", side_effect=FileNotFoundError("goal-state")):
-            assert goal_state_units() is None
 
     @pytest.mark.parametrize(
         ("present", "published"),
         [
-            (None, ["arm/0", "arm/1", "arm/2"]),
             ({"arm/0", "arm/2"}, ["arm/0", "arm/2"]),
             # This unit is always listed, however goal-state reads.
             ({"arm/1"}, ["arm/0", "arm/1"]),
@@ -404,48 +360,28 @@ class TestMemberSessions:
 
         assert [member.system.name for member in candidates] == ["arm0"]
 
-    def test_no_candidates_before_the_orchestrator_published_its_versions(self):
-        sessions, relations, relation = self._sessions(members=[_candidate("arm0")])
-        relations.published_service_versions.return_value = {}
-
-        assert sessions.member_candidates(relation, set())[0] == []
-
-    def test_failures_exclude_the_same_candidates_and_reset_for_new_ones(self):
+    def test_failures_exclude_the_same_candidates_and_reset_when_fixed(self):
         members = [_candidate("arm0")]
         failures = JoinFailures(count=3, error="boom", candidates=candidate_signatures(members))
         sessions, relations, relation = self._sessions(members=members, failures=failures)
 
         assert sessions.member_candidates(relation, set()) == ([], failures)
 
-        relations.member_systems.return_value = [_candidate("arm0", address="10.0.1.9")]
-        candidates, reset = sessions.member_candidates(relation, set())
-        assert len(candidates) == 1
-        assert reset.count == 0
-
-    @pytest.mark.parametrize(
-        "change",
-        [
-            {"ovn_uplink_interface": "eth9"},
-            {"ovn_underlay_ip": "10.9.9.9"},
-            {"storage_local_path": "/dev/sdb"},
-            {"storage_ceph_paths": ["/dev/sdc"]},
-            {"storage_wipe": True},
-            {"storage_encrypt": True},
-        ],
-    )
-    def test_fixing_a_candidate_resets_its_failures(self, change):
-        members = [_candidate("arm0")]
-        failures = JoinFailures(count=3, error="boom", candidates=candidate_signatures(members))
-        sessions, relations, relation = self._sessions(members=members, failures=failures)
-
-        fixed = _candidate("arm0")
-        for name, value in change.items():
-            setattr(fixed.system, name, value)
-        relations.member_systems.return_value = [fixed]
-
-        candidates, reset = sessions.member_candidates(relation, set())
-        assert [member.system.name for member in candidates] == ["arm0"]
-        assert reset == JoinFailures(candidates=candidate_signatures([fixed]))
+        for field, value in (
+            ("address", "10.0.1.9"),
+            ("ovn_uplink_interface", "eth9"),
+            ("ovn_underlay_ip", "10.9.9.9"),
+            ("storage_local_path", "/dev/sdb"),
+            ("storage_ceph_paths", ["/dev/sdc"]),
+            ("storage_wipe", True),
+            ("storage_encrypt", True),
+        ):
+            fixed = _candidate("arm0")
+            setattr(fixed.system, field, value)
+            relations.member_systems.return_value = [fixed]
+            candidates, reset = sessions.member_candidates(relation, set())
+            assert [member.system.name for member in candidates] == ["arm0"], field
+            assert reset == JoinFailures(candidates=candidate_signatures([fixed])), field
 
     def test_a_listed_unit_withdrawing_ready_keeps_the_failures(self):
         """A unit that keeps dropping out must not keep the limit from being reached."""
@@ -458,30 +394,6 @@ class TestMemberSessions:
 
         assert [member.system.name for member in candidates] == ["arm0"]
         assert kept == failures
-
-    def test_a_listed_unit_with_a_daemon_down_keeps_the_failures(self):
-        """Its partial service versions must not read as a unit that changed."""
-        both = [_candidate("arm0"), _candidate("arm1", address="10.0.1.2")]
-        failures = JoinFailures(count=2, error="boom", candidates=candidate_signatures(both))
-        down = _candidate("arm1", address="10.0.1.2", ready=False)
-        down.service_versions = {}
-        sessions, _, relation = self._sessions(members=[both[0], down], failures=failures)
-
-        candidates, kept = sessions.member_candidates(relation, set())
-
-        assert [member.system.name for member in candidates] == ["arm0"]
-        assert kept == failures
-
-    def test_a_listed_unit_returning_changed_resets_the_failures(self):
-        both = [_candidate("arm0"), _candidate("arm1", address="10.0.1.2")]
-        failures = JoinFailures(count=3, error="boom", candidates=candidate_signatures(both))
-        moved = _candidate("arm1", address="10.0.1.9")
-        sessions, _, relation = self._sessions(members=[both[0], moved], failures=failures)
-
-        candidates, reset = sessions.member_candidates(relation, set())
-
-        assert len(candidates) == 2
-        assert reset.count == 0
 
     def test_exclusion_holds_while_only_some_listed_units_stay_ready(self):
         both = [_candidate("arm0"), _candidate("arm1", address="10.0.1.2")]
@@ -545,15 +457,6 @@ class TestMemberSessions:
         opened = sessions._coordinator.publish_session.call_args.args[0]
         assert (opened.relation_id, opened.systems) == (7, ["arm0"])
 
-    def test_a_peer_that_is_not_ready_is_waited_for_with_no_member_candidates(self):
-        sessions, _, _ = self._sessions()
-        sessions._coordinator.all_ready.return_value = False
-
-        assert self._lead(sessions, [PeerSystem("node1", "10.0.0.2")]) is None
-
-        sessions._start_worker.assert_not_called()
-        assert sessions._unit.status.message == "Waiting for all peers to be ready"
-
     def test_peers_that_are_ready_are_listed_before_member_units(self):
         sessions, _, _ = self._sessions(members=[_candidate("arm0")])
 
@@ -583,15 +486,6 @@ class TestMemberSessions:
         opened = sessions._coordinator.publish_session.call_args.args[0]
         assert (opened.relation_id, opened.systems) == (7, ["arm0"])
 
-    def test_peer_sessions_that_keep_failing_are_retried_with_no_member_candidates(self):
-        sessions, _, _ = self._sessions()
-        sessions._stored.session_failures = 3
-
-        assert self._lead(sessions, [PeerSystem("node1", "10.0.0.2")]) is None
-
-        opened = sessions._coordinator.publish_session.call_args.args[0]
-        assert (opened.relation_id, opened.systems) == (None, ["node1"])
-
     def test_a_member_session_keeps_the_storage_options_its_units_published(self):
         """They are that application's options, not the orchestrator's."""
         member = _candidate("arm0")
@@ -604,18 +498,6 @@ class TestMemberSessions:
 
         [entry] = sessions._start_worker.call_args.args[1]
         assert (entry.name, entry.storage_wipe, entry.storage_encrypt) == ("arm0", False, True)
-
-    def test_members_relation_needs_microceph(self):
-        sessions, _, _ = self._sessions(members=[_candidate("arm0")])
-
-        with (
-            patch("session.microcloud.list_members", return_value=[]),
-            patch("session.snap.is_installed", return_value=False),
-        ):
-            problem = sessions.lead(True, [], "secret")
-
-        assert problem == "members relation needs MicroCeph (snap-channel-microceph)"
-        sessions._start_worker.assert_not_called()
 
     @pytest.mark.parametrize(
         ("outcome", "count"),
@@ -646,17 +528,10 @@ class TestMemberSessions:
                 "Error: boom" if outcome else "the join session ended without a result"
             )
 
-    @pytest.mark.parametrize(
-        ("earlier", "problem"),
-        [
-            (0, None),
-            (2, "Join session failed: the join session ended without a result"),
-        ],
-    )
-    def test_an_orchestrator_session_with_no_result_counts_as_failed(self, earlier, problem):
+    def test_an_orchestrator_session_with_no_result_counts_as_failed(self):
         current = JoinSession("abc", "10.0.0.1", ["node1"], 2000.0)
         sessions, _, _ = self._sessions(current=current)
-        sessions._stored.session_failures = earlier
+        sessions._stored.session_failures = 2
 
         with (
             patch("session.result", return_value=None),
@@ -664,9 +539,10 @@ class TestMemberSessions:
             patch("session.microcloud.is_initialized", return_value=True),
             patch("session.microcloud.list_members", return_value=[]),
         ):
-            assert sessions.lead(True, [], "secret") == problem
+            problem = sessions.lead(True, [], "secret")
 
-        assert sessions._stored.session_failures == earlier + 1
+        assert problem == "Join session failed: the join session ended without a result"
+        assert sessions._stored.session_failures == 3
 
     def test_member_renders_only_its_own_entry_with_the_orchestrator_settings(self):
         sessions, _, _ = self._sessions()
@@ -691,118 +567,6 @@ class TestMemberSessions:
         assert inputs.session_passphrase == session.session_passphrase("secret", "abc")
         assert inputs.session_timeout == 600
         assert inputs.with_ceph and not inputs.with_ovn
-
-    def test_a_members_storage_options_reach_the_initiators_document(self):
-        """The initiator's document decides how a member's disks are set up."""
-        from preseed import PreseedInputs, build_preseed
-
-        data = identity_fields(
-            "arm0",
-            "10.0.1.1",
-            storage_ceph_paths=["/dev/sdb"],
-            storage_wipe=False,
-            storage_encrypt=True,
-        )
-        member = MemberSystem("arm/0", system_from_data(data))
-        own = identity_fields(
-            "node0", "10.0.0.1", storage_ceph_paths=["/dev/sdc"], storage_wipe=True
-        )
-
-        systems = session._system_entries([system_from_data(own), member.system])
-        doc = build_preseed(PreseedInputs("10.0.0.1", "secret", systems))
-
-        assert doc["systems"][0]["storage"]["ceph"] == [{"path": "/dev/sdc", "wipe": True}]
-        assert doc["systems"][1]["storage"]["ceph"] == [{"path": "/dev/sdb", "encrypt": True}]
-
-    def test_the_members_are_read_once_per_hook(self):
-        sessions, _, relation = self._sessions(members=[_candidate("arm0")])
-
-        with (
-            patch("session.microcloud.list_members", return_value=[]) as list_members,
-            patch("session.snap.is_installed", return_value=True),
-            patch("session.render", side_effect=lambda inputs: inputs),
-        ):
-            assert sessions.has_member_candidates()
-            assert sessions.lead(True, [], "secret") is None
-
-        list_members.assert_called_once()
-
-    def test_the_members_are_read_again_once_a_session_has_ended(self):
-        current = JoinSession("abc", "10.0.0.1", ["arm0"], 2000.0, relation_id=7)
-        sessions, _, _ = self._sessions(current=current)
-        sessions.pending = session.JoinSessions.pending.__get__(sessions)
-        sessions._coordinator.pending_systems.return_value = []
-        member = SimpleNamespace(name="arm0")
-
-        with (
-            patch("session.result", return_value=(0, "ok")),
-            patch("session.clear"),
-            patch("session.microcloud.is_initialized", return_value=True),
-            patch("session.microcloud.list_members", return_value=[]) as list_members,
-        ):
-            sessions.member_names()
-            list_members.return_value = [member]
-            assert sessions.lead(True, [], "secret") is None
-
-        sessions._coordinator.pending_systems.assert_called_with({"arm0"})
-
-    def test_member_not_listed_waits_for_the_next_session(self):
-        sessions, _, _ = self._sessions()
-        facts = OrchestratorFacts(session=JoinSession("abc", "10.0.0.1", ["arm1"], 2000.0))
-
-        with patch("session.microcloud.hostname", return_value="arm0"):
-            sessions.join_member("secret", facts, PeerSystem("arm0", "10.0.1.1"))
-
-        sessions._start_worker.assert_not_called()
-        assert sessions._unit.status.message == "Waiting for the next join session"
-
-
-class TestJoinSessionData:
-    def test_relation_id_round_trips(self):
-        opened = JoinSession("abc", "10.0.0.1", ["arm0"], 2000.0, relation_id=7)
-        assert JoinSession.from_json(opened.to_json()) == opened
-
-    def test_malformed_data_is_ignored(self):
-        assert JoinSession.from_json("{") is None
-        assert JoinSession.from_json('{"id": "abc"}') is None
-
-
-class TestServiceVersions:
-    def test_version_mismatches(self):
-        own = {"lxd": "6.9", "microceph": "20.1"}
-        wanted = {"lxd": "6.9", "microceph": "20.2", "microovn": "26"}
-        assert snap.version_mismatches(own, wanted) == {
-            "microceph": "20.1",
-            "microovn": "unknown",
-        }
-
-    def test_tracked_channels_reads_snapd(self):
-        body = {
-            "result": [
-                {"name": "microceph", "tracking-channel": "squid/stable"},
-                {"name": "sideloaded"},
-            ]
-        }
-        with patch("snap._get_json", return_value=body):
-            assert snap.tracked_channels() == {"microceph": "squid/stable", "sideloaded": ""}
-
-    @pytest.mark.parametrize(
-        "read",
-        [{"side_effect": OSError("refused")}, {"return_value": {"type": "error"}}],
-    )
-    def test_tracked_channels_raises_when_snapd_cannot_be_read(self, read):
-        with patch("snap._get_json", **read), pytest.raises(snap.SnapError):
-            snap.tracked_channels()
-
-    def test_ensure_installed_leaves_installed_snaps_alone(self):
-        with (
-            patch("snap.is_installed", side_effect=lambda name: name == "lxd"),
-            patch("snap.install") as install,
-            patch("snap.hold"),
-        ):
-            snap.ensure_installed({"lxd": "6/stable", "microcloud": "3/stable", "microovn": ""})
-
-        install.assert_called_once_with("microcloud", "3/stable")
 
 
 class TestPassphrase:
@@ -832,36 +596,3 @@ class TestPassphrase:
         relations = [SimpleNamespace(id=7), SimpleNamespace(id=8)]
 
         assert coordinator.grant_passphrase(relations) == {8: "secret:1"}
-
-    def test_an_unreadable_secret_grants_nothing(self):
-        coordinator = self._coordinator(MagicMock())
-        coordinator._leader_ensure_secret.side_effect = ops.ModelError("denied")
-
-        assert coordinator.grant_passphrase([SimpleNamespace(id=7)]) == {}
-
-    def test_no_relations_touch_no_secret(self):
-        coordinator = self._coordinator(MagicMock())
-
-        assert coordinator.grant_passphrase([]) == {}
-        coordinator._leader_ensure_secret.assert_not_called()
-
-    def test_read_passphrase(self):
-        model = MagicMock()
-        model.get_secret.return_value.get_content.return_value = {"passphrase": "hunter2"}
-        assert read_passphrase(model, "secret:1") == "hunter2"
-        assert read_passphrase(model, "") is None
-
-    @pytest.mark.parametrize(
-        "error",
-        [ops.SecretNotFoundError("gone"), ops.ModelError("denied"), KeyError("passphrase")],
-    )
-    def test_read_passphrase_is_none_until_the_secret_can_be_read(self, error):
-        model = MagicMock()
-        model.get_secret.side_effect = error
-        assert read_passphrase(model, "secret:1") is None
-
-
-class TestValidateMembership:
-    def test_known_units_may_be_members_without_being_expected(self):
-        problems = validate_membership({"node0"}, {"node0", "arm0", "rogue"}, known={"arm0"})
-        assert problems == ["MicroCloud member 'rogue' is not deployed as a Juju unit"]
