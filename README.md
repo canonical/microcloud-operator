@@ -137,6 +137,10 @@ Each MicroCloud unit publishes `member` (its LXD member name), `cluster-address`
 
 Relate `dpus` before the MicroCloud cluster forms, for example by including the relation in the initial deployment bundle. Deploy MicroCloud with `snap-channel-microovn=""`, and stop and disable any host MicroOVN snap services other than `microovn.bird` before running the charm. When the DPU cluster is ready with `ovn-cluster=true`, its application publishes the following `lxd_dpu` data.
 
+For clusters spanning multiple MicroCloud applications, relate the
+OVN-publishing DPU application to the orchestrator. The orchestrator owns the
+cluster-wide LXD OVN settings.
+
 | DPU application data | LXD configuration |
 |---|---|
 | `ovn-northbound` | `network.ovn.northbound_connection` |
@@ -153,3 +157,4 @@ After its LXD joins the cluster, the MicroCloud leader sets the cluster-wide key
 | `DPUs run OVN; stop MicroOVN's services other than bird` | MicroCloud is about to form or join a cluster with `dpus` related and host MicroOVN services running. |
 | `OVN from both the hosts and the DPUs` | The cluster has formed with host MicroOVN services, and a DPU application publishes an OVN connection. |
 | `OVN from more than one DPU application` | Multiple related DPU applications publish OVN connections. |
+| `Relate the DPU OVN provider to the MicroCloud orchestrator` | A DPU provider publishes OVN data to a MicroCloud member application. |

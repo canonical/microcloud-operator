@@ -16,9 +16,16 @@ from ops.testing import Harness
 
 import bgp
 import lxd_cluster
-from cluster import ClusterCoordinator
+from cluster import MODE_MEMBER, ClusterCoordinator
 from dpu_relation import DPURelation
-from ovn_access import CLEAR_CHANNEL, DPU_CONFLICT, HOST_CONFLICT, STOP_SERVICES, OVNAccess
+from ovn_access import (
+    CLEAR_CHANNEL,
+    DPU_CONFLICT,
+    HOST_CONFLICT,
+    MEMBER_SOURCE,
+    STOP_SERVICES,
+    OVNAccess,
+)
 from problems import Transient
 
 _META = """
@@ -127,6 +134,15 @@ def test_leader_configures_keeps_and_rotates_access(access, lxd_config):
     harness.set_secret_content(secret_id, _CREDS | {"client-key": "rotated key"})
     assert ovn.reconcile() is None
     assert lxd_config["network.ovn.client_key"] == "rotated key"
+
+
+def test_member_application_leader_leaves_cluster_wide_config_to_orchestrator(access, lxd_config):
+    harness, ovn = access
+    ClusterCoordinator(harness.charm).record_cluster_mode(MODE_MEMBER)
+    _provider(harness)
+
+    assert ovn.reconcile() == MEMBER_SOURCE
+    assert lxd_config == {"core.https_address": "[::]:8443"}
 
 
 def test_relation_break_unsets_only_ovn_keys(access, lxd_config):
