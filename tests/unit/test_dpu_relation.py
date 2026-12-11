@@ -104,6 +104,23 @@ def test_publishes_the_member_and_cluster_address(harness, lxd):
     assert _local(harness, rel_id) == {"member": "node-1", "cluster-address": _CLUSTER}
 
 
+def test_pairs_units_from_multiple_applications_and_cleans_up_only_the_removed_one(harness, lxd):
+    first = _relate(harness, _dpu())
+    second = harness.add_relation("dpus", "dpus-b")
+    harness.add_relation_unit(second, "dpus-b/0")
+    harness.update_relation_data(second, "dpus-b/0", _dpu("node-1-dpu-1"))
+    relation = DPURelation(harness.charm)
+    relation.reconcile("node-1", _CLUSTER)
+
+    assert _tokens(harness, first).keys() == {"microcloud-dpu/0"}
+    assert _tokens(harness, second).keys() == {"dpus-b/0"}
+
+    harness.remove_relation(first)
+    relation.reconcile("node-1", _CLUSTER)
+    assert lxd.removed == ["node-1-dpu-0"]
+    assert _tokens(harness, second).keys() == {"dpus-b/0"}
+
+
 def test_an_unbound_cluster_binding_publishes_no_cluster_address(harness, lxd):
     rel_id = _relate(harness)
     harness.update_relation_data(

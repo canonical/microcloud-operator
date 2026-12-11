@@ -1,0 +1,159 @@
+# Copyright 2026 Canonical Ltd.
+# See LICENSE file for licensing details.
+
+"""Configure LXD's access to OVN when a DPU application provides it."""
+
+import logging
+
+import ops
+
+import bgp
+import cluster_relation
+import lxd_cluster
+import snap
+from cluster import ClusterCoordinator
+from dpu_relation import DPURelation, ovn_sources
+from problems import Transient
+
+logger = logging.getLogger(__name__)
+
+CLEAR_CHANNEL = "DPUs run OVN; clear snap-channel-microovn"
+STOP_SERVICES = "DPUs run OVN; stop MicroOVN's services other than bird"
+HOST_CONFLICT = "OVN from both the hosts and the DPUs"
+DPU_CONFLICT = "OVN from more than one DPU application"
+
+_NORTHBOUND = "network.ovn.northbound_connection"
+_SOUTHBOUND = "network.ovn.southbound_connection"
+_SOUTHBOUND_EXTENSION = "network_ovn_southbound_connection"
+_CERTIFICATE_KEYS = {
+    "ca-cert": "network.ovn.ca_cert",
+    "client-cert": "network.ovn.client_cert",
+    "client-key": "network.ovn.client_key",
+}
+_LXD_KEYS = (_NORTHBOUND, *_CERTIFICATE_KEYS.values())
+_HOST_OVN = "ovn-host-services"
+_APPLIED_SOURCE = "ovn-access-relation"
+
+
+class OVNAccess:
+    """Check that the hosts leave OVN to the DPUs and converge LXD's client config."""
+
+    def __init__(
+        self, charm: ops.CharmBase, dpus: DPURelation, coordinator: ClusterCoordinator
+    ) -> None:
+        self._charm = charm
+        self._dpus = dpus
+        self._coordinator = coordinator
+
+    def before_formation(self) -> str | None:
+        """Block this unit from starting or joining a cloud with another OVN source."""
+        if not self._dpus.relations():
+            return None
+        if snap.channel(self._charm.config, "microovn"):
+            return CLEAR_CHANNEL
+        try:
+            if self._host_ovn():
+                return STOP_SERVICES
+        except bgp.BGPError:
+            return Transient("Cannot read the host's MicroOVN services")
+        return None
+
+    @staticmethod
+    def _host_ovn() -> bool:
+        return bgp.installed() and any(
+            active
+            for service, (_, active) in bgp.services().items()
+            if service != bgp.BIRD_SERVICE
+        )
+
+    def reconcile(self) -> str | None:
+        """Set or unset DPU-supplied OVN access after this unit's LXD has joined."""
+        relations = self._dpus.relations()
+        sources = ovn_sources(relations)
+        peer = self._coordinator.relation
+        leader = self._charm.unit.is_leader()
+        if peer is None:
+            return Transient("Waiting for the cluster peer relation") if sources else None
+        app_data = peer.data[self._charm.app]
+        applied = app_data.get(_APPLIED_SOURCE, "")
+
+        try:
+            if leader and applied and all(str(relation.id) != applied for relation in relations):
+                self._apply(dict.fromkeys(_LXD_KEYS, ""), "")
+                app_data.pop(_APPLIED_SOURCE, None)
+
+            if len(sources) > 1:
+                return DPU_CONFLICT
+            if not sources:
+                return None
+
+            source = sources[0]
+            problem = self._check_hosts(peer, source.relation_id)
+            if problem or not leader:
+                return problem
+
+            if not source.southbound or not source.client_secret_id:
+                return Transient("Waiting for DPU OVN access data")
+            try:
+                credentials = self._charm.model.get_secret(id=source.client_secret_id).get_content(
+                    refresh=True
+                )
+            except ops.ModelError:
+                return Transient("Waiting for the DPU OVN client secret")
+
+            if not all(credentials.get(key) for key in _CERTIFICATE_KEYS):
+                return Transient("Waiting for complete DPU OVN client credentials")
+
+            config = {_NORTHBOUND: source.northbound}
+            config.update(
+                {lxd_key: credentials[key] for key, lxd_key in _CERTIFICATE_KEYS.items()}
+            )
+            if applied != str(source.relation_id):
+                app_data[_APPLIED_SOURCE] = str(source.relation_id)
+            self._apply(config, source.southbound)
+            return None
+        except lxd_cluster.LXDClusterUnavailableError as exc:
+            logger.warning("Cannot configure LXD OVN access: %s", exc)
+            return Transient("Cannot configure LXD OVN access; see juju debug-log")
+        except lxd_cluster.LXDClusterError as exc:
+            logger.error("Cannot configure LXD OVN access: %s", exc)
+            return "Cannot configure LXD OVN access; see juju debug-log"
+
+    def _check_hosts(self, peer: ops.Relation, source_id: int) -> str | None:
+        local = self._charm.unit
+        local_data = peer.data[local]
+        try:
+            host_ovn = self._host_ovn()
+        except bgp.BGPError:
+            local_data.pop(_HOST_OVN, None)
+            return Transient("Cannot read the host's MicroOVN services")
+        # A newly related source needs a fresh check from each host.
+        conflict, clear = f"{source_id}:conflict", f"{source_id}:clear"
+        current = conflict if host_ovn else clear
+        if local_data.get(_HOST_OVN) != current:
+            local_data[_HOST_OVN] = current
+        if host_ovn:
+            return HOST_CONFLICT
+
+        present = cluster_relation.goal_state_units() if peer.units else None
+        states = {
+            peer.data[unit].get(_HOST_OVN)
+            for unit in peer.units
+            if present is None or unit.name in present
+        }
+        if conflict in states:
+            return HOST_CONFLICT
+        if states - {clear}:
+            return Transient("Waiting for peer MicroOVN service status")
+        return None
+
+    @staticmethod
+    def _apply(config: dict[str, str], southbound: str) -> None:
+        # Older LXD builds read the Southbound address from host Open vSwitch.
+        _, extensions = lxd_cluster.server_version()
+        if _SOUTHBOUND_EXTENSION in extensions:
+            config = config | {_SOUTHBOUND: southbound}
+        current = lxd_cluster.server_config()
+        if any(current.get(key, "") != value for key, value in config.items()):
+            # Submit certificate and key together, including during rotation.
+            lxd_cluster.update_server_config_via_socket(config)

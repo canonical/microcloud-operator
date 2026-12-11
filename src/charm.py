@@ -87,6 +87,7 @@ import loopback
 import lxd_cluster
 import lxd_proxy
 import microcloud
+import ovn_access
 import session
 import snap
 import storage_health
@@ -156,6 +157,7 @@ class MicroCloudCharm(ops.CharmBase):
         self._coordinator = ClusterCoordinator(self)
         self._relations = ClusterRelation(self)
         self._dpus = DPURelation(self)
+        self._ovn_access = ovn_access.OVNAccess(self, self._dpus, self._coordinator)
         self._control_plane = ControlPlane()
         self._failure_domains = FailureDomains()
         self._network = UnitNetwork(self.model, self.config)
@@ -214,12 +216,14 @@ class MicroCloudCharm(ops.CharmBase):
                 self.framework.observe(event, self._on_cluster_relation_changed)
         dpu_events = self.on[DPUS]
         for event in (
+            dpu_events.relation_created,
             dpu_events.relation_joined,
             dpu_events.relation_changed,
             dpu_events.relation_departed,
             dpu_events.relation_broken,
         ):
             self.framework.observe(event, self._on_cluster_relation_changed)
+        self.framework.observe(self.on.secret_changed, self._on_cluster_relation_changed)
         self.framework.observe(self.on.secret_expired, self._on_secret_expired)
         self.framework.observe(self.on.stop, self._on_stop)
         self.framework.observe(self.on.remove, self._on_remove)
@@ -372,6 +376,16 @@ class MicroCloudCharm(ops.CharmBase):
         # Before anything that can block this unit: the mode belongs to the
         # application, and its other units wait for the leader to record it.
         mode_problem = self._check_cluster_mode(initialized)
+
+        if not initialized:
+            ovn_problem = self._ovn_access.before_formation()
+            if ovn_problem:
+                # This unit might already have signalled it could join.
+                self._coordinator.publish_ready(ready=False)
+                self._relations.publish_member({}, ready=False)
+                self._sessions.stand_down(None)
+                self.unit.status = self._problem_status(ovn_problem)
+                return
 
         ovn_uplink_interface, problem = self._network.ovn_uplink_interface()
         if problem:
@@ -652,10 +666,14 @@ class MicroCloudCharm(ops.CharmBase):
         except snap.SnapError as exc:
             logger.warning("Cannot read the tracked snap channels: %s", exc)
             return None
-        return {
+        channels = {
             name: (tracked[name] or channel) if name in tracked else ""
             for name, channel in configured.items()
         }
+        # A DPU deployment may have the snap installed for BIRD on the host.
+        if not configured["microovn"] and self._dpus.relations():
+            channels["microovn"] = ""
+        return channels
 
     def _sync_joined_units(self, relations: list[ops.Relation]) -> None:
         """Record the member units that have joined the cluster.
@@ -758,6 +776,8 @@ class MicroCloudCharm(ops.CharmBase):
             self._hold_status(ops.WaitingStatus("Waiting for the orchestrator"))
             return None, None
         channels = facts.snap_channels
+        if channels.get("microovn") and self._dpus.relations():
+            return ovn_access.CLEAR_CHANNEL, None
 
         # The channels the cluster runs, not this application's own: MicroCloud
         # only joins systems whose services report the same versions.
@@ -928,6 +948,7 @@ class MicroCloudCharm(ops.CharmBase):
             else:
                 if lxd_clustered:
                     self._stored.lxd_join_since = 0.0
+                    ovn_problem = self._ovn_access.reconcile()
                     current = self._open_session()
                     # Another member can be joining even when current is
                     # None: a members relation's session is in application
@@ -944,6 +965,7 @@ class MicroCloudCharm(ops.CharmBase):
                         problem = self._storage_problem()
                     if not problem:
                         problem = self._reconcile_dpus()
+                    problem = ovn_problem or problem
                 else:
                     problem = self._await_lxd_join()
 
@@ -963,7 +985,7 @@ class MicroCloudCharm(ops.CharmBase):
 
     def _reconcile_dpus(self) -> str | None:
         """Pair the DPUs in this unit's host, once its LXD is a cluster member."""
-        if self._dpus.relation() is None and not self._dpus.pending_cleanup():
+        if not self._dpus.relations() and not self._dpus.pending_cleanup():
             return None
         try:
             member = lxd_cluster.own_name()
@@ -1052,6 +1074,9 @@ class MicroCloudCharm(ops.CharmBase):
             if channels is None:
                 self._hold_status(ops.WaitingStatus("Waiting for the cluster's snap channels"))
                 return None
+            if channels.get("microovn") and self._dpus.relations():
+                self._coordinator.publish_ready(ready=False)
+                return ovn_access.CLEAR_CHANNEL
             try:
                 snap.ensure_snaps(channels)
             except snap.SnapError as exc:

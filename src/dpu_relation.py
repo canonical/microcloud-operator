@@ -5,8 +5,7 @@
 
 Each DPU in a host runs the microcloud-dpu charm, whose "host" endpoint
 relates to this charm's "dpus" endpoint. Every pairing is between one DPU unit
-and the MicroCloud unit of the LXD member it sits in, so each side writes only
-its own unit databag; there is no application data.
+and the MicroCloud unit of the LXD member it sits in, and uses unit databags.
 
 Relation data
 -------------
@@ -18,6 +17,9 @@ Each MicroCloud unit publishes ``member`` (its LXD member name),
 ``cluster-address`` (its selected cluster address, which LXD
 advertises in join tokens and the DPU agents accept LXD from) and ``tokens``: a JSON object that maps each DPU unit
 waiting to join to the ID of a secret holding its join token.
+
+The DPU application publishes ``ovn-northbound``, ``ovn-southbound`` and
+``ovn-client``, the ID of a secret with the CA and client credentials.
 
 Join tokens
 -----------
@@ -36,6 +38,7 @@ from dataclasses import dataclass
 import ops
 
 import lxd_cluster
+from cluster import readable
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +61,36 @@ class DPU:
     host: str
     address: str
     joined: bool
+
+
+@dataclass(frozen=True)
+class OVNSource:
+    """The DPU application's OVN connection data and client secret ID."""
+
+    relation_id: int
+    northbound: str
+    southbound: str
+    client_secret_id: str
+
+
+def ovn_sources(relations: list[ops.Relation]) -> list[OVNSource]:
+    """Read each OVN source, including ones whose credentials are still pending."""
+    sources = []
+    for relation in relations:
+        if relation.app is None:
+            continue
+        data = relation.data[relation.app]
+        northbound = data.get("ovn-northbound", "")
+        if northbound:
+            sources.append(
+                OVNSource(
+                    relation.id,
+                    northbound,
+                    data.get("ovn-southbound", ""),
+                    data.get("ovn-client", ""),
+                )
+            )
+    return sources
 
 
 def _dpu(unit: ops.Unit, data: ops.RelationDataContent) -> DPU | None:
@@ -98,13 +131,17 @@ class DPURelation(ops.Object):
         # Problems found by the last reconcile, for the unit's status.
         self._notes: list[str] = []
 
-    def relation(self) -> ops.Relation | None:
-        """Return the "dpus" relation, or None if no DPU application is related."""
-        return self._charm.model.get_relation(DPUS)
+    def relations(self) -> list[ops.Relation]:
+        """Return the active "dpus" relations."""
+        return [
+            relation
+            for relation in self._charm.model.relations[DPUS]
+            if relation.active and readable(relation, self._charm.unit)
+        ]
 
     def pending_cleanup(self) -> bool:
         """Return True while DPUs of a removed relation still need removing."""
-        return self.relation() is None and bool(self._stored.owned)
+        return bool(self._stored.owned) and not self.relations()
 
     def reconcile(self, member: str, cluster_address: str) -> list[str]:
         """Publish this unit's member and cluster address, and pair the DPUs it owns.
@@ -114,59 +151,72 @@ class DPURelation(ops.Object):
         status; none of them blocks the unit.
         """
         self._notes = []
-        relation = self.relation()
+        relations = self.relations()
         owned = dict(self._stored.owned)
-        if relation is None:
+        if not relations:
             for name in owned.values():
                 self._unpair(name)
             self._stored.owned = {}
             return []
 
-        data = relation.data[self._charm.unit]
-        _set(data, _KEY_MEMBER, member)
-        _set(data, _KEY_CLUSTER_ADDRESS, cluster_address)
-
-        tokens = self._tokens(data)
         existing = {
             constituent.name: constituent
             for constituent in lxd_cluster.constituents()
             if constituent.member == member
         }
-
-        # Constituent name -> DPU unit, to spot two DPUs with one name.
+        tokens: dict[int, dict[str, str]] = {}
+        dpus: dict[str, tuple[ops.Relation, DPU]] = {}
         names: dict[str, str] = {}
-        for unit in sorted(relation.units, key=lambda unit: unit.name):
-            dpu = _dpu(unit, relation.data[unit])
-            if dpu is None or dpu.host != member:
-                continue
+        for relation in relations:
+            data = relation.data[self._charm.unit]
+            _set(data, _KEY_MEMBER, member)
+            _set(data, _KEY_CLUSTER_ADDRESS, cluster_address)
+            tokens[relation.id] = self._tokens(data)
+            for unit in sorted(relation.units, key=lambda unit: unit.name):
+                dpu = _dpu(unit, relation.data[unit])
+                if dpu is None or dpu.host != member:
+                    continue
+                if dpu.name in names:
+                    logger.warning(
+                        "DPUs %s and %s are both named %s", names[dpu.name], unit.name, dpu.name
+                    )
+                    self._notes.append(f"DPUs {names[dpu.name]} and {unit.name} share a name")
+                    continue
+                names[dpu.name] = unit.name
+                dpus[unit.name] = (relation, dpu)
 
-            if dpu.name in names:
-                # LXD would refuse the second token anyway.
-                logger.warning(
-                    "DPUs %s and %s are both named %s", names[dpu.name], unit.name, dpu.name
-                )
-                self._notes.append(f"DPUs {names[dpu.name]} and {unit.name} share a name")
-                continue
-            names[dpu.name] = unit.name
-
+        stale = set()
+        for unit_name in owned.keys() - dpus.keys():
+            logger.info("DPU %s left", unit_name)
+            name = owned[unit_name]
             try:
-                self._pair(relation, dpu, owned, tokens, existing.get(dpu.name))
+                self._unpair(name)
+            except lxd_cluster.LXDClusterError as exc:
+                logger.error("Cannot remove %s: %s", name, exc)
+                stale.add(name)
+                continue
+            del owned[unit_name]
+            existing.pop(name, None)
+            for relation_tokens in tokens.values():
+                relation_tokens.pop(unit_name, None)
+
+        for relation, dpu in dpus.values():
+            if dpu.name in stale:
+                continue
+            try:
+                self._pair(relation, dpu, owned, tokens[relation.id], existing.get(dpu.name))
             except lxd_cluster.LXDClusterError as exc:
                 logger.error("Cannot pair %s: %s", dpu.name, exc)
                 self._notes.append(f"cannot pair DPU {dpu.name}")
 
-        for unit_name in set(owned) - set(names.values()):
-            logger.info("DPU %s left", unit_name)
-            try:
-                self._unpair(owned[unit_name])
-            except lxd_cluster.LXDClusterError as exc:
-                logger.error("Cannot remove %s: %s", owned[unit_name], exc)
-                continue
-            del owned[unit_name]
-            tokens.pop(unit_name, None)
-
         self._stored.owned = owned
-        _set(data, _KEY_TOKENS, json.dumps(tokens, sort_keys=True) if tokens else "")
+        for relation in relations:
+            relation_tokens = tokens[relation.id]
+            _set(
+                relation.data[self._charm.unit],
+                _KEY_TOKENS,
+                json.dumps(relation_tokens, sort_keys=True) if relation_tokens else "",
+            )
         return list(self._notes)
 
     def _pair(
@@ -219,17 +269,18 @@ class DPURelation(ops.Object):
         a new one.
         """
         secret_id = secret.id or ""
-        relation = self.relation()
-        data = relation.data[self._charm.unit] if relation is not None else None
-        tokens = self._tokens(data) if data is not None else {}
-        listed = secret_id in tokens.values()
-        if not listed and not (secret.label or "").startswith(_TOKEN_LABEL_PREFIX):
+        for relation in self.relations():
+            data = relation.data[self._charm.unit]
+            tokens = self._tokens(data)
+            if secret_id in tokens.values():
+                secret.remove_all_revisions()
+                tokens = {unit: token for unit, token in tokens.items() if token != secret_id}
+                _set(data, _KEY_TOKENS, json.dumps(tokens, sort_keys=True) if tokens else "")
+                return True
+        if not (secret.label or "").startswith(_TOKEN_LABEL_PREFIX):
             return False
 
         secret.remove_all_revisions()
-        if data is not None and listed:
-            tokens = {unit: token for unit, token in tokens.items() if token != secret_id}
-            _set(data, _KEY_TOKENS, json.dumps(tokens, sort_keys=True) if tokens else "")
         return True
 
     @staticmethod
