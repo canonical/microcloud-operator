@@ -335,7 +335,7 @@ class ClusterCoordinator:
         """Return True once every peer unit (and self) has published identity."""
         return len(self.all_members()) >= self.expected_unit_count()
 
-    def publish_ready(self) -> None:
+    def publish_ready(self, *, ready: bool = True) -> None:
         """Mark this unit as ready to run "microcloud preseed".
 
         "Ready" means every prerequisite gate before bootstrapping has
@@ -348,7 +348,11 @@ class ClusterCoordinator:
         relation = self.relation
         if relation is None:
             return
-        relation.data[self._charm.unit].update(ready_fields())
+        data = relation.data[self._charm.unit]
+        if ready:
+            data.update(ready_fields())
+        else:
+            data.pop(_KEY_READY, None)
 
     def published_ready(self) -> bool:
         """Return True if this unit has already marked itself ready."""

@@ -9,8 +9,10 @@ cluster, so the charm sets it afterwards through the local LXD API.
 
 import base64
 import binascii
+import http.client
 import json
 import re
+import socket
 import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -19,6 +21,7 @@ from datetime import datetime
 # have added back once a member has lost them. Older releases skip them too,
 # but insist "database" matches the member's, so that one is kept.
 _AUTOMATIC_ROLES = {"database-voter", "database-standby", "database-leader"}
+_LXD_SOCKET = "/var/snap/lxd/common/lxd/unix.socket"
 
 CONTROL_PLANE_ROLE = "control-plane"
 CONTROL_PLANE_EXTENSION = "clustering_control_plane"
@@ -176,6 +179,39 @@ def server_config() -> dict[str, str]:
 def update_server_config(changes: dict[str, str]) -> None:
     """Set server configuration keys, leaving the others alone. An empty value unsets one."""
     _query("/1.0", "PATCH", {"config": changes})
+
+
+class _LXDConnection(http.client.HTTPConnection):
+    """HTTP transport for the installed LXD snap's trusted local socket."""
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(_LXD_SOCKET)
+
+
+def update_server_config_via_socket(changes: dict[str, str]) -> None:
+    """PATCH server configuration without passing its values to a subprocess."""
+    connection = _LXDConnection("unix.socket", timeout=30)
+    try:
+        connection.request(
+            "PATCH",
+            "/1.0",
+            body=json.dumps({"config": changes}),
+            headers={"Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        if response.status >= 500:
+            raise LXDClusterUnavailableError(
+                f"LXD configuration PATCH returned HTTP {response.status}"
+            )
+        if response.status != 200:
+            # LXD's error body can quote rejected settings, including credentials.
+            raise LXDClusterError(f"LXD configuration PATCH returned HTTP {response.status}")
+    except (OSError, http.client.HTTPException):
+        raise LXDClusterUnavailableError("LXD configuration socket did not answer") from None
+    finally:
+        connection.close()
 
 
 def storage_pool_kinds() -> list[str]:

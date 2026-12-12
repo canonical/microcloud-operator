@@ -24,6 +24,11 @@ def _charm_stub():
 
     stub = MagicMock(spec=MicroCloudCharm)
     stub.config = {}
+    stub._dpus = MagicMock()
+    stub._dpus.relations.return_value = []
+    stub._ovn_access = MagicMock()
+    stub._ovn_access.before_formation.return_value = None
+    stub._ovn_access.reconcile.return_value = None
     stub._stored.transient_since = 0.0
     stub._reconcile_unit.side_effect = lambda: MicroCloudCharm._reconcile_unit(stub)
     stub._problem_status.side_effect = lambda problem: MicroCloudCharm._problem_status(
@@ -696,6 +701,24 @@ class TestStorageProblem:
 
 
 class TestHeldStatus:
+    def test_host_microovn_conflict_withdraws_readiness_before_formation(self):
+        from charm import MicroCloudCharm
+
+        stub = _charm_stub()
+        stub._coordinator = MagicMock()
+        stub._relations = MagicMock()
+        stub._sessions = MagicMock()
+        stub._ovn_access.before_formation.return_value = "DPUs run OVN"
+        with patch("charm.microcloud.is_initialized", return_value=False):
+            MicroCloudCharm._reconcile(stub)
+
+        assert stub.unit.status == ops.BlockedStatus("DPUs run OVN")
+        stub._coordinator.publish_ready.assert_called_once_with(ready=False)
+        stub._relations.publish_member.assert_called_once_with({}, ready=False)
+        stub._sessions.stand_down.assert_called_once_with(None)
+        stub._reconcile_orchestrator.assert_not_called()
+        stub._reconcile_member.assert_not_called()
+
     def test_preconfigured_addresses_pass_to_peers_without_writing_loopback(self):
         from charm import MicroCloudCharm
 
@@ -1787,6 +1810,14 @@ class TestClusteredReconcile:
 
         stub._storage_problem.assert_not_called()
 
+    @pytest.mark.parametrize("lxd_clustered", [True, False])
+    def test_ovn_access_waits_for_lxd_to_cluster(self, lxd_clustered):
+        stub = self._stub()
+
+        self._reconcile(stub, lxd_clustered=lxd_clustered)
+
+        assert stub._ovn_access.reconcile.called is lxd_clustered
+
     @pytest.mark.parametrize("initialized", [True, False])
     def test_only_a_unit_clustered_when_the_hook_starts_sets_its_failure_domain(self, initialized):
         """A join finishing in the background may not have brought LXD in yet."""
@@ -2283,6 +2314,18 @@ class TestPublishToMembers:
             "microovn": "26.03/stable",
             "microcloud": "3/stable",
         }
+
+    def test_a_dpu_cluster_does_not_inherit_the_host_bird_snap(self):
+        stub = self._stub()
+        stub._dpus.relations.return_value = [object()]
+        facts = self._publish(
+            stub,
+            True,
+            tracked={"return_value": {"lxd": "6/stable", "microovn": "latest/edge"}},
+        )
+
+        assert facts["snap_channels"]["microovn"] == ""
+        self.service_versions.assert_called_once_with(["lxd"])
         assert facts["storage"] == ["local"]
 
     def test_a_snap_the_cluster_does_not_run_gets_no_channel(self):

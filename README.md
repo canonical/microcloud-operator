@@ -123,7 +123,7 @@ Each unit pairs the DPUs of its own LXD member. For each one, it adds an LXD con
 
 This needs an LXD with the `cluster_constituents` API extension; set `snap-channel-lxd` to a build that has it. A unit only pairs DPUs once its LXD is a cluster member.
 
-DPU problems never block the unit. It adds them to its status instead, for example `Cluster ready; DPU node-1-dpu-0 unreachable`:
+Pairing problems appear in the unit status without blocking the unit. For example, `Cluster ready; DPU node-1-dpu-0 unreachable` means the DPU is trusted and its health probe is failing.
 
 * `DPU <name> unreachable`: LXD trusts the DPU but its health probe fails.
 * `DPU <name> not in LXD; run refresh-pairing on <unit>`: the constituent was removed in LXD. The unit doesn't pair it again by itself; run the `refresh-pairing` action on the DPU unit it names.
@@ -131,4 +131,30 @@ DPU problems never block the unit. It adds them to its status instead, for examp
 * `DPU name <name> is taken`: LXD already has a constituent or a pending token with that name that this unit didn't issue. Remove it, or wait for the token to expire.
 * `cannot pair DPU <name>` or `cannot pair DPUs; see juju debug-log`: the LXD call failed.
 
-The `lxd_dpu` interface has no application data. Each unit publishes `member` (its LXD member name), `cluster-address` (the host's selected cluster address, which LXD advertises in join tokens and the only source the DPU agents accept) and `tokens` (the secret ID per DPU unit waiting to join). Each DPU unit publishes `name`, `host`, `address` and, once joined, `joined`. The `microcloud-dpu` README describes both sides.
+Each MicroCloud unit publishes `member` (its LXD member name), `cluster-address` (the host's selected cluster address, which LXD advertises in join tokens and the only source the DPU agents accept) and `tokens` (the secret ID per DPU unit waiting to join). Each DPU unit publishes `name`, `host`, `address` and, once joined, `joined`.
+
+### DPU-hosted OVN
+
+Relate `dpus` before the MicroCloud cluster forms, for example by including the relation in the initial deployment bundle. Deploy MicroCloud with `snap-channel-microovn=""`, and stop and disable any host MicroOVN snap services other than `microovn.bird` before running the charm. When the DPU cluster is ready with `ovn-cluster=true`, its application publishes the following `lxd_dpu` data.
+
+For clusters spanning multiple MicroCloud applications, relate the
+OVN-publishing DPU application to the orchestrator. The orchestrator owns the
+cluster-wide LXD OVN settings.
+
+| DPU application data | LXD configuration |
+|---|---|
+| `ovn-northbound` | `network.ovn.northbound_connection` |
+| `ovn-client` secret field `ca-cert` | `network.ovn.ca_cert` |
+| `ovn-client` secret field `client-cert` | `network.ovn.client_cert` |
+| `ovn-client` secret field `client-key` | `network.ovn.client_key` |
+| `ovn-southbound` | `network.ovn.southbound_connection` when LXD has the `network_ovn_southbound_connection` API extension |
+
+After its LXD joins the cluster, the MicroCloud leader sets the cluster-wide keys when the hosts have no active MicroOVN services except BIRD. It reads `ovn-client` as a Juju secret and updates LXD when the DPU application rotates the credentials. Breaking the source relation removes the settings. With LXD builds that require host Open vSwitch, configure `external_ids:ovn-remote` on each host from `ovn-southbound`.
+
+| Blocked status | When it occurs |
+|---|---|
+| `DPUs run OVN; clear snap-channel-microovn` | MicroCloud is about to form or join a cluster with `dpus` related and a host MicroOVN channel selected. |
+| `DPUs run OVN; stop MicroOVN's services other than bird` | MicroCloud is about to form or join a cluster with `dpus` related and host MicroOVN services running. |
+| `OVN from both the hosts and the DPUs` | The cluster has formed with host MicroOVN services, and a DPU application publishes an OVN connection. |
+| `OVN from more than one DPU application` | Multiple related DPU applications publish OVN connections. |
+| `Relate the DPU OVN provider to the MicroCloud orchestrator` | A DPU provider publishes OVN data to a MicroCloud member application. |
