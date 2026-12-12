@@ -24,6 +24,7 @@ def _charm_stub():
 
     stub = MagicMock(spec=MicroCloudCharm)
     stub.config = {}
+    stub._snap_files.return_value = {}
     stub._stored.transient_since = 0.0
     stub._reconcile_unit.side_effect = lambda: MicroCloudCharm._reconcile_unit(stub)
     stub._problem_status.side_effect = lambda problem: MicroCloudCharm._problem_status(
@@ -875,6 +876,30 @@ class TestJoinSessionWorker:
         assert run.call_count == 2
 
 
+class TestSnapFiles:
+    def test_an_attached_file_is_taken_and_an_empty_or_missing_one_is_not(self, tmp_path):
+        from charm import MicroCloudCharm
+
+        build = tmp_path / "lxd.snap"
+        build.write_bytes(b"a build")
+        placeholder = tmp_path / "microceph.snap"
+        placeholder.write_bytes(b"")
+
+        def fetch(name):
+            if name == "lxd":
+                return build
+            if name == "microceph":
+                return placeholder
+            if name == "microovn":
+                raise NameError(name)
+            raise ops.ModelError(f"resource {name} not found")
+
+        stub = _charm_stub()
+        stub.model.resources.fetch.side_effect = fetch
+
+        assert MicroCloudCharm._snap_files(stub) == {"lxd": build}
+
+
 class TestGrowCharm:
     """Forming and growing the cluster through join sessions."""
 
@@ -1011,7 +1036,18 @@ class TestGrowCharm:
         problem, ensure_snaps = self._deploy(stub, initialized=False, pending=[])
 
         assert problem is None
-        ensure_snaps.assert_called_once_with(cluster)
+        ensure_snaps.assert_called_once_with(cluster, {})
+
+    def test_a_unit_installs_the_snap_files_attached_to_it(self):
+        stub = self._stub(leader=False)
+        cluster = {"lxd": "6/stable", "microceph": "", "microovn": "", "microcloud": "3/stable"}
+        self._with_install_channels(stub, formed=True, recorded=cluster)
+        stub._snap_files.return_value = {"lxd": Path("/resources/lxd.snap")}
+
+        problem, ensure_snaps = self._deploy(stub, initialized=False, pending=[])
+
+        assert problem is None
+        ensure_snaps.assert_called_once_with(cluster, {"lxd": Path("/resources/lxd.snap")})
 
     def test_a_unit_waits_for_the_cluster_channels_to_be_recorded(self):
         stub = self._stub(leader=False)
@@ -2085,7 +2121,7 @@ class TestMemberReconcile:
         problem, ensure_installed, install = self._reconcile(stub)
 
         assert problem is None
-        ensure_installed.assert_called_once_with({"lxd": "6/stable", "microcloud": "3/stable"})
+        ensure_installed.assert_called_once_with({"lxd": "6/stable", "microcloud": "3/stable"}, {})
         install.assert_not_called()
         stub._relations.publish_member.assert_any_call({}, ready=True)
         stub._sessions.join_member.assert_called_once()
@@ -2115,6 +2151,23 @@ class TestMemberReconcile:
         )
         stub._relations.publish_member.assert_any_call({}, ready=False)
         stub._sessions.join_member.assert_not_called()
+
+    def test_a_snap_from_an_attached_file_is_not_refreshed_when_its_version_differs(self):
+        """The file is what the unit was told to run, so it blocks instead."""
+        stub = self._stub()
+        stub._snap_files.return_value = {"lxd": Path("/resources/lxd.snap")}
+
+        problem, ensure_installed, install = self._reconcile(
+            stub, versions={"lxd": "6.10", "microcloud": "3.2"}
+        )
+
+        ensure_installed.assert_called_once_with(
+            {"lxd": "6/stable", "microcloud": "3/stable"}, {"lxd": Path("/resources/lxd.snap")}
+        )
+        install.assert_not_called()
+        assert (
+            problem == "service versions differ from the orchestrator: lxd 6.10 (orchestrator 6.9)"
+        )
 
     def test_waits_for_a_daemon_that_has_not_reported_a_version(self):
         """A daemon that does not answer yet is waited for, not refreshed."""

@@ -76,6 +76,7 @@ import json
 import logging
 import platform
 import time
+from pathlib import Path
 from typing import Any
 
 import ops
@@ -500,6 +501,22 @@ class MicroCloudCharm(ops.CharmBase):
     def _snap_channels(self) -> dict[str, str]:
         return snap.channels(self.config)
 
+    def _snap_files(self) -> dict[str, Path]:
+        """Return the snap files attached as resources, by snap name.
+
+        An empty file is no file: a release carries one as the placeholder
+        revision of each resource.
+        """
+        files: dict[str, Path] = {}
+        for name in snap.DEFAULT_CHANNELS:
+            try:
+                path = self.model.resources.fetch(name)
+            except (ops.ModelError, NameError):
+                continue
+            if path.stat().st_size > 0:
+                files[name] = path
+        return files
+
     def _check_cluster_mode(self, initialized: bool) -> str | None:
         """Pin which side of "microcloud_cluster" this application is on.
 
@@ -762,7 +779,7 @@ class MicroCloudCharm(ops.CharmBase):
         # The channels the cluster runs, not this application's own: MicroCloud
         # only joins systems whose services report the same versions.
         try:
-            snap.ensure_installed(channels)
+            snap.ensure_installed(channels, self._snap_files())
         except snap.SnapError as exc:
             return f"Snap install: {exc}", None
 
@@ -823,8 +840,13 @@ class MicroCloudCharm(ops.CharmBase):
         mismatches = snap.version_mismatches(own, wanted) if wanted else {}
         # Only a version that was read and differs calls for a refresh. A
         # daemon that has not answered yet, as happens right after its snap
-        # is installed, is waited for below instead.
-        refresh = [name for name in mismatches if name in own and channels.get(name)]
+        # is installed, is waited for below instead. A snap installed from an
+        # attached file has no other revision to move to: its version stands,
+        # and blocks below while it differs.
+        files = self._snap_files()
+        refresh = [
+            name for name in mismatches if name in own and channels.get(name) and name not in files
+        ]
         if refresh:
             try:
                 for name in refresh:
@@ -1053,7 +1075,7 @@ class MicroCloudCharm(ops.CharmBase):
                 self._hold_status(ops.WaitingStatus("Waiting for the cluster's snap channels"))
                 return None
             try:
-                snap.ensure_snaps(channels)
+                snap.ensure_snaps(channels, self._snap_files())
             except snap.SnapError as exc:
                 return f"Snap install: {exc}"
 

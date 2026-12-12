@@ -14,6 +14,20 @@ Run `juju deploy <charm> --config orchestrator=true`.
 
 The application with `orchestrator=true` starts the MicroCloud cluster. Without it, units wait for an `orchestrator` relation and never form a cluster of their own.
 
+## Test a snap that is not in the store
+
+Each of the four snaps has a file resource of its own name (`lxd`, `microcloud`, `microceph`, `microovn`). Attach a snap file to run that build in place of the channel's revision:
+
+```sh
+juju deploy <charm> --config orchestrator=true --resource microovn=./microovn_test.snap
+juju attach-resource microcloud lxd=./lxd_test.snap
+```
+
+* The unit installs the revision of the snap's `snap-channel-*` option first and the file over it. A snap installed from a file alone has none of the interface connections the store grants, and a file installed over a store revision keeps that revision's. The file is therefore a build of a snap the store has, with the plugs that revision has; a plug the build adds stays unconnected.
+* Like a channel, a file is installed when a unit forms or joins the cluster. Attaching one to a cluster that has formed changes nothing on its members.
+* A resource belongs to one application: give a member application the same files as its orchestrator. A member unit whose snap comes from a file is not refreshed when its service version differs from the cluster's, and blocks until it matches.
+* An empty file means no file. A release carries one as the placeholder revision of each resource, and attaching one before a unit installs goes back to the channel.
+
 ## Provisioned service addresses
 
 When provisioning configures service addresses on loopback, set
