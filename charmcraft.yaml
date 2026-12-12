@@ -326,17 +326,20 @@ config:
 
     # ------------------------------------------------------------------
     # Networks with no interface on the machines: each machine's address
-    # in them sits on "lo" and is reached over BGP. Juju cannot place a
-    # unit on a machine with no interface in a bound space, so name these
-    # networks here and leave their endpoints out of "--bind".
+    # in them is a /128 on "lo", reached over BGP. Whatever provisions the
+    # machines puts the address there and advertises it: the charm installs
+    # no address and configures no routing. Juju cannot place a unit on a
+    # machine with no interface in a bound space, so name these networks here
+    # and leave their endpoints out of "--bind".
     # ------------------------------------------------------------------
     preconfigured-service-addresses:
       type: boolean
       default: false
       description: >
-        Select the existing global /128 on lo in each configured service subnet.
-        Provision these addresses before the charm runs. OAM may be IPv4 or IPv6.
-        When false, keep the existing IPv6 address derivation and Netplan management.
+        Deprecated and ignored; it will be removed. The charm always selects
+        the existing global /128 on lo in each network configured below, and
+        no longer derives such addresses or puts them on lo itself. Provision
+        the addresses before the charm runs.
 
     microcloud-internal-network:
       type: string
@@ -344,7 +347,7 @@ config:
       description: >
         IPv6 /64 containing the provisioned MicroCloud internal /128 on lo.
         Use it for peer identity and unicast bootstrap and join. When empty,
-        use the cluster binding. Requires preconfigured-service-addresses.
+        use the cluster binding.
 
     ceph-public-network:
       type: string
@@ -352,9 +355,8 @@ config:
       description: >
         IPv6 /64 of the Ceph public network, e.g. "fd00:3::/64", or a /56
         pool, e.g. "fd00:400::/56", whose first /64 (slot 0) is used. When
-        set, it replaces the "ceph-public" binding. With preconfigured-service-addresses,
-        the charm selects the provisioned loopback /128. Otherwise it uses the
-        host part of the unit's IPv6 cluster address.
+        set, it replaces the "ceph-public" binding: the charm selects the
+        provisioned /128 on lo in it. The cluster address may be IPv4 or IPv6.
 
     ceph-internal-network:
       type: string
@@ -369,21 +371,8 @@ config:
       default: ""
       description: >
         IPv6 /64 of the OVN underlay network. When set, it replaces the
-        "ovn-underlay" binding. The charm uses the same address selection
-        mode as for "ceph-public-network".
-
-    bgp-uplinks:
-      type: string
-      default: ""
-      description: >
-        Comma-separated interfaces that link the machine to a routed fabric,
-        e.g. "eth1,eth2". When set, the charm advertises each unit's
-        addresses in the networks above over BGP on these interfaces, with
-        BIRD from the MicroOVN snap, and runs nothing else from that snap:
-        MicroOVN is not added to the cluster. Each interface peers with the
-        router it finds from Router Advertisements. Needs
-        "snap-channel-microovn" for the snap, and at least one of the
-        network options above.
+        "ovn-underlay" binding, as "ceph-public-network" does for the public
+        network.
 
     # ------------------------------------------------------------------
     # Observability options (used only when cos-agent is related)
