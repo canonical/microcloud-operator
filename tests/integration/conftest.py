@@ -46,6 +46,20 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         ),
     )
     parser.addoption(
+        "--partial-microceph",
+        action="store_true",
+        help=(
+            "Run tests that join member applications without MicroCeph. "
+            "Needs a MicroCloud snap with partial MicroCeph support."
+        ),
+    )
+    parser.addoption(
+        "--microcloud-snap",
+        default="",
+        action="store",
+        help="Optional local microcloud .snap attached as the microcloud charm resource.",
+    )
+    parser.addoption(
         "--ceph-storage-pool",
         default="maas",
         action="store",
@@ -65,15 +79,37 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "prodstack: needs Prodstack MAAS machines with disks")
+    config.addinivalue_line(
+        "markers",
+        "partial_microceph: needs a MicroCloud snap supporting non-MicroCeph members",
+    )
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    if config.getoption("--prodstack"):
-        return
-    skip = pytest.mark.skip(reason="needs --prodstack (tox -e integration-prodstack)")
-    for item in items:
-        if "prodstack" in item.keywords:
-            item.add_marker(skip)
+    if not config.getoption("--prodstack"):
+        skip_prodstack = pytest.mark.skip(
+            reason="needs --prodstack (tox -e integration-prodstack)"
+        )
+        for item in items:
+            if "prodstack" in item.keywords:
+                item.add_marker(skip_prodstack)
+    if not config.getoption("--partial-microceph"):
+        skip_partial = pytest.mark.skip(
+            reason="needs --partial-microceph (MicroCloud with partial MicroCeph support)"
+        )
+        for item in items:
+            if "partial_microceph" in item.keywords:
+                item.add_marker(skip_partial)
+
+
+@pytest.fixture(scope="module")
+def microcloud_snap_resources(request: pytest.FixtureRequest) -> dict[str, Path] | None:
+    path = request.config.getoption("--microcloud-snap")
+    if not path:
+        return None
+    snap_file = Path(path).absolute()
+    assert snap_file.is_file(), f"--microcloud-snap points at a missing file: {path}"
+    return {"microcloud": snap_file}
 
 
 @pytest.fixture(scope="module")

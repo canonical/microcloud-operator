@@ -62,6 +62,7 @@ def deploy_microcloud(
     app: str = MICROCLOUD_CHARM,
     orchestrator: bool = True,
     storage: dict[str, str] | None = None,
+    resources: dict[str, Path] | None = None,
 ) -> None:
     """Deploy MicroCloud without waiting, so callers can test blocked states.
 
@@ -81,6 +82,7 @@ def deploy_microcloud(
             **(config or {}),
         },
         storage=storage,
+        resources=resources,
     )
 
 

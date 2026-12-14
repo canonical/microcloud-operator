@@ -26,6 +26,7 @@ from tests.integration.helpers import (
     leader_unit,
     lxd_members,
     machine_error,
+    run_action,
     ssh,
     unit_hostnames,
     unit_names,
@@ -52,17 +53,31 @@ def instance_location(juju: jubilant.Juju) -> str:
 
 
 @pytest.mark.juju_setup
-def test_deploy(juju: jubilant.Juju, charm_path: Path, request: pytest.FixtureRequest) -> None:
+def test_deploy(
+    juju: jubilant.Juju,
+    charm_path: Path,
+    request: pytest.FixtureRequest,
+    microcloud_snap_resources: dict[str, Path] | None,
+) -> None:
     pool = request.config.getoption("--ceph-storage-pool")
+    partial = request.config.getoption("--partial-microceph")
+    member_cfg = {"snap-channel-microceph": ""} if partial else microceph_config()
     deploy_microcloud(
         juju,
         charm_path,
         num_units=ORCHESTRATOR_UNITS,
         config=microceph_config(),
         storage={"ceph": f"{pool},{CEPH_DISKS},4G"},
+        resources=microcloud_snap_resources,
     )
     deploy_microcloud(
-        juju, charm_path, num_units=1, config=microceph_config(), app=MEMBER, orchestrator=False
+        juju,
+        charm_path,
+        num_units=1,
+        config=member_cfg,
+        app=MEMBER,
+        orchestrator=False,
+        resources=microcloud_snap_resources,
     )
     juju.integrate(f"{MEMBER}:orchestrator", f"{ORCHESTRATOR}:members")
 
@@ -125,3 +140,35 @@ def test_a_remote_vm_live_migrates_between_applications(juju: jubilant.Juju) -> 
         assert instance_location(juju) == member
     finally:
         ssh(juju, leader, f"sudo lxc delete --force {INSTANCE} || true")
+
+
+@pytest.mark.partial_microceph
+def test_non_microceph_member_client_files_and_cephfs(juju: jubilant.Juju) -> None:
+    """A non-MicroCeph Prodstack member accesses remote-fs using charm-managed /etc/ceph."""
+    leader = leader_unit(juju)
+    member_unit = unit_names(juju, MEMBER)[0]
+    member_host = unit_hostnames(juju, MEMBER)[member_unit]
+
+    installed = ssh(
+        juju, member_unit, "snap list microceph >/dev/null 2>&1 && echo yes || echo no"
+    )
+    assert installed.strip() == "no", installed
+    assert run_action(juju, "status", member_unit)["microceph-mode"] == "client"
+
+    modes = ssh(
+        juju,
+        member_unit,
+        "stat -c '%a' /etc/ceph /etc/ceph/ceph.conf /etc/ceph/ceph.client.admin.keyring",
+    ).splitlines()
+    assert modes == ["755", "644", "600"], modes
+
+    ceph_members = json.loads(ssh(juju, leader, "sudo microceph cluster list --format json"))
+    assert member_host not in {entry["name"] for entry in ceph_members}, ceph_members
+
+    vol = "partial-cephfs-vol"
+    ssh(juju, leader, f"sudo lxc storage volume create remote-fs {vol} --target {member_host}")
+    try:
+        output = ssh(juju, leader, f"sudo lxc storage volume show remote-fs {vol}")
+        assert vol in output, output
+    finally:
+        ssh(juju, leader, f"sudo lxc storage volume delete remote-fs {vol} || true")
