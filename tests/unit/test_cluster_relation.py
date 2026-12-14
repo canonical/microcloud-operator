@@ -13,6 +13,7 @@ import ops.testing
 import pytest
 
 import session
+from ceph_client import CephClientConfig
 from cluster import ClusterCoordinator, JoinSession, PeerSystem, identity_fields
 from cluster_relation import (
     ClusterRelation,
@@ -76,6 +77,12 @@ class TestClusterRelation:
         relation = relations.members_relation(rel_id)
         opened = JoinSession("abc", "10.0.0.1", ["arm0"], 2000.0, relation_id=rel_id)
         relations.publish_role(True)
+        ceph_config = CephClientConfig(
+            fsid="a2f5dde8-b470-4a84-8826-4a52abe373ab",
+            monitors="[fd2b:5d1a:7c93:400::11]",
+            ipv4=False,
+            ipv6=True,
+        )
         relations.publish_facts(
             relation,
             snap_channels={"lxd": "6/stable", "microceph": "tentacle/stable"},
@@ -85,6 +92,8 @@ class TestClusterRelation:
             storage=["local", "ceph"],
             secret_id="secret:123",
             session_timeout=600,
+            ceph_client=ceph_config,
+            ceph_secret_id="secret:ceph-1",
         )
         relations.publish_session(relation, opened)
         relations.record_failures(relation, JoinFailures(1, "boom", {"arm0": "sig"}))
@@ -101,11 +110,32 @@ class TestClusterRelation:
             initialized=True,
             fingerprint="abcd",
             storage=["ceph", "local"],
+            ceph_client=ceph_config,
+            ceph_secret_id="secret:ceph-1",
             secret_id="secret:123",
             session=opened,
             session_timeout=600,
             failures=JoinFailures(1, "boom", {"arm0": "sig"}),
         )
+
+    def test_grant_ceph_keyring_creates_grants_and_updates_on_rotation(self):
+        orchestrator = _harness()
+        orchestrator.add_relation("cluster", "microcloud")
+        rel_id = orchestrator.add_relation("members", "arm")
+        coordinator = ClusterCoordinator(orchestrator.charm)
+        relations = ClusterRelation(orchestrator.charm)
+        members = relations.members_relations()
+
+        granted = coordinator.grant_ceph_keyring(members, "KEY_V1==")
+        secret_id = granted[rel_id]
+        assert secret_id
+        secret = orchestrator.model.get_secret(id=secret_id)
+        assert secret.get_content(refresh=True) == {"keyring": "KEY_V1=="}
+
+        # Rotating the key updates the existing secret rather than creating a second one.
+        granted_again = coordinator.grant_ceph_keyring(members, "KEY_V2==")
+        assert granted_again == {rel_id: secret_id}
+        assert secret.get_content(refresh=True) == {"keyring": "KEY_V2=="}
 
     @staticmethod
     def _refuse_reads(harness, rel_id):

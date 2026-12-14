@@ -2214,27 +2214,50 @@ class TestPublishToMembers:
         stub._coordinator.session.return_value = session
         stub._coordinator.joined_units.return_value = {}
         stub._coordinator.grant_passphrase.return_value = {7: "secret:1"}
+        stub._coordinator.grant_ceph_keyring.return_value = {7: "secret:ceph-1"}
         stub._relations = MagicMock(spec=ClusterRelation)
         stub._relations.members_relations.return_value = [_relation("arm")]
+        stub._relations.published_storage.return_value = None
         return stub
 
     def _publish(
-        self, stub, initialized, *, tracked=None, versions=None, clustered=True, held_back=False
+        self,
+        stub,
+        initialized,
+        *,
+        tracked=None,
+        versions=None,
+        clustered=True,
+        held_back=False,
+        storage=None,
+        microceph_installed=True,
+        ceph_client_result=None,
     ):
         from charm import MicroCloudCharm
 
+        ceph_patch = (
+            patch("charm.ceph_client.read_microceph_client", **ceph_client_result)
+            if ceph_client_result is not None
+            else patch("charm.ceph_client.read_microceph_client")
+        )
         with (
             patch("charm.snap.tracked_channels", **(tracked or {"return_value": {}})),
+            patch("charm.snap.is_installed", return_value=microceph_installed),
             patch(
                 "charm.snap.service_versions",
                 return_value=versions if versions is not None else {"lxd": "6.9"},
             ) as service_versions,
             patch("charm.lxd_cluster.is_clustered", return_value=clustered),
             patch("charm.lxd_cluster.certificate_fingerprint", return_value="abcd"),
-            patch("charm.lxd_cluster.storage_pool_kinds", return_value=["local"]),
+            patch(
+                "charm.lxd_cluster.storage_pool_kinds",
+                return_value=storage if storage is not None else ["local"],
+            ),
+            ceph_patch as read_ceph,
         ):
             MicroCloudCharm._publish_to_members(stub, initialized, held_back=held_back)
         self.service_versions = service_versions
+        self.read_ceph = read_ceph
         return stub._relations.publish_facts.call_args.kwargs
 
     def test_a_clustered_leader_publishes_the_channels_its_snaps_track(self):
@@ -2301,6 +2324,72 @@ class TestPublishToMembers:
         facts = self._publish(self._stub(), True, tracked={"return_value": tracked})
 
         assert facts["service_versions"] is None
+
+    def test_publishes_ceph_client_config_and_secret_when_ceph_pools_exist(self):
+        from ceph_client import CephClientConfig
+
+        config = CephClientConfig(
+            fsid="a2f5dde8-b470-4a84-8826-4a52abe373ab",
+            monitors="[fd2b:5d1a:7c93:400::11]",
+            ipv4=False,
+            ipv6=True,
+        )
+        stub = self._stub()
+
+        facts = self._publish(
+            stub,
+            True,
+            storage=["ceph", "cephfs"],
+            ceph_client_result={"return_value": (config, "KEY==")},
+        )
+
+        assert facts["ceph_client"] == config
+        assert facts["ceph_secret_id"] == "secret:ceph-1"
+        stub._coordinator.grant_ceph_keyring.assert_called_once()
+
+    def test_refreshes_ceph_client_config_even_when_held_back(self):
+        """A grow session that just ended may have added a new Ceph monitor."""
+        from ceph_client import CephClientConfig
+
+        config = CephClientConfig(
+            fsid="a2f5dde8-b470-4a84-8826-4a52abe373ab",
+            monitors="[fd2b:5d1a:7c93:400::11],[fd2b:5d1a:7c93:400::12]",
+            ipv4=False,
+            ipv6=True,
+        )
+
+        facts = self._publish(
+            self._stub(),
+            True,
+            held_back=True,
+            storage=["ceph"],
+            ceph_client_result={"return_value": (config, "KEY==")},
+        )
+
+        assert facts["ceph_client"] == config
+        assert facts["ceph_secret_id"] == "secret:ceph-1"
+
+    def test_skips_ceph_client_config_without_ceph_pools(self):
+        facts = self._publish(self._stub(), True, storage=["local"])
+
+        assert facts["ceph_client"] is None
+        assert facts["ceph_secret_id"] is None
+        self.read_ceph.assert_not_called()
+
+    def test_unreadable_ceph_client_config_leaves_published_values_intact(self):
+        from ceph_client import CephClientError
+
+        stub = self._stub()
+        facts = self._publish(
+            stub,
+            True,
+            storage=["ceph"],
+            ceph_client_result={"side_effect": CephClientError("missing ceph.conf")},
+        )
+
+        assert facts["ceph_client"] is None
+        assert facts["ceph_secret_id"] is None
+        stub._coordinator.grant_ceph_keyring.assert_not_called()
 
 
 class TestMembershipAcrossApplications:

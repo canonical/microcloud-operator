@@ -41,10 +41,13 @@ _KEY_READY = "microcloud-ready"
 _KEY_INITIALIZED = "microcloud-initialized"
 
 # App databag keys / secret label (leader-owned). The "microcloud_cluster"
-# relation publishes the secret ID and the session under the same keys.
+# relation publishes the secret IDs and the session under the same keys.
 APP_KEY_SECRET_ID = "session-passphrase-secret-id"
 _SECRET_LABEL = "microcloud-session-passphrase"
 _SECRET_FIELD = "passphrase"
+APP_KEY_CEPH_SECRET_ID = "ceph-client-secret-id"
+_CEPH_SECRET_LABEL = "microcloud-ceph-client-keyring"
+_CEPH_SECRET_FIELD = "keyring"
 APP_KEY_SESSION = "join-session"
 _APP_KEY_CLUSTER_MODE = "cluster-mode"
 _APP_KEY_JOINED_UNITS = "joined-units"
@@ -183,19 +186,33 @@ def system_from_data(data: "ops.RelationDataContent | dict[str, str]") -> PeerSy
     )
 
 
+def read_secret_field(
+    model: ops.Model, secret_id: str, field: str, *, description: str
+) -> str | None:
+    """Read ``field`` from Juju secret ``secret_id``, or return None if unreadable."""
+    if not secret_id:
+        return None
+    try:
+        return model.get_secret(id=secret_id).get_content(refresh=True)[field]
+    except (ops.ModelError, KeyError) as exc:
+        logger.info("Cannot read %s yet: %s", description, exc)
+        return None
+
+
 def read_passphrase(model: ops.Model, secret_id: str) -> str | None:
     """Read the session passphrase from the secret ``secret_id``.
 
     Returns None while it cannot be read, such as before this unit has been
     granted the secret.
     """
-    if not secret_id:
-        return None
-    try:
-        return model.get_secret(id=secret_id).get_content(refresh=True)[_SECRET_FIELD]
-    except (ops.ModelError, KeyError) as exc:
-        logger.info("Cannot read the session passphrase yet: %s", exc)
-        return None
+    return read_secret_field(model, secret_id, _SECRET_FIELD, description="the session passphrase")
+
+
+def read_ceph_keyring(model: ops.Model, secret_id: str) -> str | None:
+    """Read the Ceph client keyring key from ``secret_id``, or None if unreadable."""
+    return read_secret_field(
+        model, secret_id, _CEPH_SECRET_FIELD, description="the Ceph client keyring"
+    )
 
 
 def is_ready(data: "ops.RelationDataContent | dict[str, str]") -> bool:
@@ -562,6 +579,48 @@ class ClusterCoordinator:
             else:
                 granted[relation.id] = secret.id or ""
         return granted
+
+    def grant_ceph_keyring(self, relations: list[ops.Relation], keyring: str) -> dict[int, str]:
+        """Leader stores ``keyring`` in a Juju secret and grants it to each relation.
+
+        Returns the secret ID by relation ID for each relation it was granted to.
+        """
+        peer = self.relation
+        if peer is None or not relations or not keyring or not self._charm.unit.is_leader():
+            return {}
+        try:
+            secret = self._leader_ensure_ceph_secret(peer, keyring)
+        except ops.ModelError as exc:
+            logger.warning("Cannot update the Ceph client keyring secret: %s", exc)
+            return {}
+        granted: dict[int, str] = {}
+        for relation in relations:
+            try:
+                secret.grant(relation)
+            except ops.ModelError as exc:
+                logger.warning("Cannot grant the Ceph client keyring to %s: %s", relation, exc)
+            else:
+                granted[relation.id] = secret.id or ""
+        return granted
+
+    def _leader_ensure_ceph_secret(self, relation: ops.Relation, keyring: str) -> ops.Secret:
+        app_data = relation.data[self._charm.app]
+        secret_id = app_data.get(APP_KEY_CEPH_SECRET_ID)
+        if secret_id:
+            secret = self._charm.model.get_secret(id=secret_id)
+        else:
+            try:
+                secret = self._charm.model.get_secret(label=_CEPH_SECRET_LABEL)
+            except ops.SecretNotFoundError:
+                secret = self._charm.app.add_secret(
+                    {_CEPH_SECRET_FIELD: keyring},
+                    label=_CEPH_SECRET_LABEL,
+                )
+            app_data[APP_KEY_CEPH_SECRET_ID] = secret.id or ""
+
+        if secret.get_content(refresh=True).get(_CEPH_SECRET_FIELD) != keyring:
+            secret.set_content({_CEPH_SECRET_FIELD: keyring})
+        return secret
 
     def _leader_ensure_secret(self, relation: ops.Relation) -> ops.Secret:
         app_data = relation.data[self._charm.app]
