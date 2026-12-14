@@ -5,15 +5,19 @@
 
 Installs the MicroCloud component snaps at the configured channels using a
 shared cohort so that later refreshes stay synchronized across members, then
-holds refreshes to avoid uncoordinated auto-updates.
+holds refreshes to avoid uncoordinated auto-updates. A snap file attached as
+a resource is installed over its channel's revision, for testing a build that
+is not in the store.
 """
 
+import hashlib
 import http.client
 import json
 import logging
 import socket
 import subprocess
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import lxd_cluster
@@ -54,6 +58,8 @@ _CONTROL_SOCKETS = {
     "microovn": "/var/snap/microovn/common/state/control.socket",
 }
 _SNAPD_SOCKET = "/run/snapd.socket"
+# Where snapd keeps the file of each installed revision, as <name>_<revision>.snap.
+_SNAPD_SNAPS = Path("/var/lib/snapd/snaps")
 
 
 class SnapError(Exception):
@@ -81,17 +87,73 @@ def is_installed(name: str) -> bool:
     return result.returncode == 0
 
 
+def revision(name: str) -> str:
+    """Return the installed revision of ``name``, or "" if it is not installed."""
+    result = subprocess.run(["snap", "list", name], capture_output=True, text=True, check=False)
+    lines = result.stdout.splitlines()
+    if result.returncode != 0 or len(lines) < 2 or len(lines[1].split()) < 3:
+        return ""
+    return lines[1].split()[2]
+
+
+def file_digest(path: Path) -> str:
+    """Return the SHA-256 of a file."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def runs_file(name: str, path: Path) -> bool:
+    """Return True if the installed revision of ``name`` is the snap file ``path``."""
+    current = revision(name)
+    if not current:
+        return False
+    installed = _SNAPD_SNAPS / f"{name}_{current}.snap"
+    try:
+        return file_digest(installed) == file_digest(path)
+    except OSError:
+        return False
+
+
 def install(name: str, channel: str) -> None:
     """Install (or refresh to) ``name`` at ``channel`` with a shared cohort.
 
     Idempotent: if already installed, switches it to the requested channel.
     """
-    if is_installed(name):
-        logger.debug("snap %s already installed; refreshing to %s", name, channel)
-        _run(["snap", "refresh", name, "--channel", channel, "--cohort=+"])
-    else:
+    current = revision(name)
+    if not current:
         logger.info("Installing snap %s from %s", name, channel)
         _run(["snap", "install", name, "--channel", channel, "--cohort=+"])
+        return
+    logger.debug("snap %s already installed; refreshing to %s", name, channel)
+    command = ["snap", "refresh", name, "--channel", channel, "--cohort=+"]
+    if current.startswith("x"):
+        # A revision installed from a file is unknown to the store, and snapd
+        # only replaces it with a store revision when told to.
+        command.append("--amend")
+    _run(command)
+
+
+def install_file(name: str, channel: str, path: Path) -> None:
+    """Install ``name`` from the snap file ``path``, over the revision of ``channel``.
+
+    A snap installed from a file alone has none of the interface connections
+    the store grants it, and most of these snaps cannot work without them.
+    Installed over a store revision, the file keeps that revision's
+    connections, so the channel's revision is installed first.
+
+    Idempotent: a file that is already the installed revision is left alone.
+    """
+    if runs_file(name, path):
+        logger.debug("snap %s already runs %s", name, path)
+        return
+    if not revision(name):
+        logger.info("Installing snap %s from %s, for its interface connections", name, channel)
+        _run(["snap", "install", name, "--channel", channel, "--cohort=+"])
+    logger.info("Installing snap %s from %s", name, path)
+    _run(["snap", "install", "--dangerous", str(path)])
 
 
 def hold(name: str) -> None:
@@ -188,23 +250,31 @@ def version_mismatches(own: dict[str, str], wanted: dict[str, str]) -> dict[str,
     }
 
 
-def ensure_installed(channels: dict[str, str]) -> None:
+def ensure_installed(channels: dict[str, str], files: Mapping[str, Path]) -> None:
     """Install and hold each snap in ``channels`` that is not installed yet.
 
     Unlike :func:`ensure_snaps`, an installed snap is left alone, so a
-    revision the operator has pinned by hand stays put.
+    revision the operator has pinned by hand stays put. A snap that has a
+    file in ``files`` is the exception: the file is what it is to run.
     """
     for name, channel in channels.items():
-        if channel and not is_installed(name):
+        if not channel:
+            continue
+        if name in files:
+            install_file(name, channel, files[name])
+            hold(name)
+        elif not is_installed(name):
             install(name, channel)
             hold(name)
 
 
-def ensure_snaps(channels: dict[str, str]) -> None:
+def ensure_snaps(channels: dict[str, str], files: Mapping[str, Path]) -> None:
     """Install and hold all snaps described by ``channels``.
 
     ``channels`` maps snap name -> channel. Entries with an empty/falsy
-    channel are skipped entirely (that component is not deployed).
+    channel are skipped entirely (that component is not deployed), whether
+    or not they have a file. ``files`` maps snap name -> a snap file to
+    install over the channel's revision.
 
     Raises
     ------
@@ -215,5 +285,8 @@ def ensure_snaps(channels: dict[str, str]) -> None:
         if not channel:
             logger.info("Skipping snap %s (no channel configured)", name)
             continue
-        install(name, channel)
+        if name in files:
+            install_file(name, channel, files[name])
+        else:
+            install(name, channel)
         hold(name)

@@ -94,6 +94,38 @@ parts:
       python3 tools/fetch-alert-rules.py
       craftctl default
 
+# A snap file to install over the revision of the snap's channel, for testing
+# a build that is not in the store. An empty file means none, so a release
+# carries a placeholder revision of each.
+resources:
+  lxd:
+    type: file
+    filename: lxd.snap
+    description: >
+      An lxd snap to run in place of the "snap-channel-lxd" revision, for
+      testing a build that is not in the store. An empty file means none.
+      The channel's revision is installed first and the file over it, so
+      that the snap has the interface connections the store grants it. Like
+      a channel, a file is installed when a unit forms or joins the cluster.
+  microcloud:
+    type: file
+    filename: microcloud.snap
+    description: >
+      A microcloud snap to run in place of the "snap-channel-microcloud"
+      revision; see the "lxd" resource.
+  microceph:
+    type: file
+    filename: microceph.snap
+    description: >
+      A microceph snap to run in place of the "snap-channel-microceph"
+      revision; see the "lxd" resource. Unused while that channel is empty.
+  microovn:
+    type: file
+    filename: microovn.snap
+    description: >
+      A microovn snap to run in place of the "snap-channel-microovn"
+      revision; see the "lxd" resource. Unused while that channel is empty.
+
 peers:
   cluster:
     interface: microcloud-peer
