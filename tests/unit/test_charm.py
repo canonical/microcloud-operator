@@ -2411,6 +2411,24 @@ class TestMemberReconcile:
             assert MicroCloudCharm._reconcile_member_clustered(stub) is None
         sync_local_only.assert_not_called()
 
+    def test_secret_changed_event_triggers_reconcile_on_ceph_key_rotation(self):
+        from charm import MicroCloudCharm
+
+        harness = ops.testing.Harness(MicroCloudCharm)
+        harness.begin()
+        rel_id = harness.add_relation("orchestrator", "microcloud")
+        secret_id = harness.add_user_secret({"keyring": "OLD-KEY=="})
+        harness.grant_secret(secret_id, "microcloud")
+        harness.update_relation_data(
+            rel_id,
+            "microcloud",
+            {"orchestrator": "true", "ceph-client-secret-id": secret_id},
+        )
+        with patch.object(harness.charm, "_reconcile") as reconcile:
+            harness.set_secret_content(secret_id, {"keyring": "NEW-KEY=="})
+
+        reconcile.assert_called_once_with()
+
     def test_a_joined_member_application_checks_only_its_own_units(self):
         from charm import MicroCloudCharm
         from cluster import PeerSystem
