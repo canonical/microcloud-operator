@@ -629,6 +629,7 @@ class MicroCloudCharm(ops.CharmBase):
             else:
                 ceph_secret_ids = self._coordinator.grant_ceph_keyring(relations, keyring)
 
+        clear_ceph_client = storage is not None and not has_ceph_pools
         for relation in relations:
             self._relations.publish_facts(
                 relation,
@@ -641,6 +642,7 @@ class MicroCloudCharm(ops.CharmBase):
                 session_timeout=int(self.config.get("session-timeout", 300)),
                 ceph_client=ceph_config,
                 ceph_secret_id=ceph_secret_ids.get(relation.id),
+                clear_ceph_client=clear_ceph_client,
             )
 
     def _record_cluster_channels(self) -> None:

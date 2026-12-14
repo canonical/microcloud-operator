@@ -223,6 +223,65 @@ class TestClusterRelation:
         assert data["cluster-storage"] == '["local"]'
         assert data["session-passphrase-secret-id"] == "secret:1"
 
+    def test_clear_ceph_client_removes_keys_while_none_preserves_them(self):
+        orchestrator = _harness()
+        rel_id = orchestrator.add_relation("members", "arm")
+        relations = ClusterRelation(orchestrator.charm)
+        relation = relations.members_relation(rel_id)
+        ceph_config = CephClientConfig(
+            fsid="a2f5dde8-b470-4a84-8826-4a52abe373ab",
+            monitors="[fd2b:5d1a:7c93:400::11]",
+            ipv4=False,
+            ipv6=True,
+        )
+        relations.publish_facts(
+            relation,
+            snap_channels={"lxd": "6/stable"},
+            service_versions={"lxd": "6.9"},
+            initialized=True,
+            fingerprint="abcd",
+            storage=["ceph", "local"],
+            secret_id="secret:1",
+            session_timeout=300,
+            ceph_client=ceph_config,
+            ceph_secret_id="secret:ceph-1",
+        )
+        data = relation.data[orchestrator.charm.app]
+        assert "ceph-client-config" in data
+        assert data["ceph-client-secret-id"] == "secret:ceph-1"
+
+        # Passing None without clear_ceph_client leaves previously published values intact.
+        relations.publish_facts(
+            relation,
+            snap_channels=None,
+            service_versions=None,
+            initialized=True,
+            fingerprint=None,
+            storage=None,
+            secret_id=None,
+            session_timeout=300,
+            ceph_client=None,
+            ceph_secret_id=None,
+        )
+        assert "ceph-client-config" in data
+        assert data["ceph-client-secret-id"] == "secret:ceph-1"
+
+        # Passing clear_ceph_client=True explicitly removes both keys.
+        relations.publish_facts(
+            relation,
+            snap_channels=None,
+            service_versions=None,
+            initialized=True,
+            fingerprint=None,
+            storage=["local"],
+            secret_id=None,
+            session_timeout=300,
+            clear_ceph_client=True,
+        )
+        assert "ceph-client-config" not in data
+        assert "ceph-client-secret-id" not in data
+        assert data["cluster-storage"] == '["local"]'
+
     def test_set_writes_only_on_change(self):
         """Also for "", which Juju drops, so it never reads back as stored."""
         data = _Databag()

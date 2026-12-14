@@ -2374,6 +2374,7 @@ class TestPublishToMembers:
 
         assert facts["ceph_client"] is None
         assert facts["ceph_secret_id"] is None
+        assert facts["clear_ceph_client"] is True
         self.read_ceph.assert_not_called()
 
     def test_unreadable_ceph_client_config_leaves_published_values_intact(self):
@@ -2389,7 +2390,90 @@ class TestPublishToMembers:
 
         assert facts["ceph_client"] is None
         assert facts["ceph_secret_id"] is None
+        assert facts["clear_ceph_client"] is False
         stub._coordinator.grant_ceph_keyring.assert_not_called()
+
+    def test_unknown_storage_leaves_published_ceph_client_values_intact(self):
+        opened = session.JoinSession("abc", "10.0.0.1", ["node0"], 2000.0)
+        facts = self._publish(self._stub(session=opened), True)
+
+        assert facts["storage"] is None
+        assert facts["ceph_client"] is None
+        assert facts["ceph_secret_id"] is None
+        assert facts["clear_ceph_client"] is False
+
+    def test_ceph_client_relation_data_cleared_only_when_storage_has_no_ceph(self):
+        """Full state transition against a real relation databag."""
+        from ceph_client import CephClientConfig, CephClientError
+
+        config = CephClientConfig(
+            fsid="a2f5dde8-b470-4a84-8826-4a52abe373ab",
+            monitors="[fd2b:5d1a:7c93:400::11]",
+            ipv4=False,
+            ipv6=True,
+        )
+        meta = "name: microcloud\nprovides:\n  members:\n    interface: microcloud_cluster\n"
+        harness = ops.testing.Harness(ops.CharmBase, meta=meta)
+        harness.set_leader(True)
+        harness.begin()
+        rel_id = harness.add_relation("members", "arm")
+        real_relations = ClusterRelation(harness.charm)
+        relation = real_relations.members_relation(rel_id)
+
+        stub = self._stub()
+        stub._relations = real_relations
+        stub._coordinator.grant_passphrase.return_value = {rel_id: "secret:1"}
+        stub._coordinator.grant_ceph_keyring.return_value = {rel_id: "secret:ceph-1"}
+        data = relation.data[harness.charm.app]
+
+        def publish(*, storage, ceph_result=None, open_session=None):
+            stub._coordinator.session.return_value = open_session
+            ceph_patch = (
+                patch("charm.ceph_client.read_microceph_client", **ceph_result)
+                if ceph_result is not None
+                else patch("charm.ceph_client.read_microceph_client")
+            )
+            with (
+                patch("charm.snap.tracked_channels", return_value={"lxd": "6/stable"}),
+                patch("charm.snap.is_installed", return_value=True),
+                patch("charm.snap.service_versions", return_value={"lxd": "6.9"}),
+                patch("charm.lxd_cluster.is_clustered", return_value=True),
+                patch("charm.lxd_cluster.certificate_fingerprint", return_value="abcd"),
+                patch("charm.lxd_cluster.storage_pool_kinds", return_value=storage),
+                ceph_patch,
+            ):
+                from charm import MicroCloudCharm
+
+                MicroCloudCharm._publish_to_members(stub, True)
+
+        # 1. Cluster initially publishes Ceph.
+        publish(storage=["ceph", "local"], ceph_result={"return_value": (config, "KEY==")})
+        assert "ceph-client-config" in data
+        assert data["ceph-client-secret-id"] == "secret:ceph-1"
+
+        # 2. Ceph config read fails while pools remain -> previous values stay.
+        publish(
+            storage=["ceph", "local"],
+            ceph_result={"side_effect": CephClientError("temporary failure")},
+        )
+        assert "ceph-client-config" in data
+        assert data["ceph-client-secret-id"] == "secret:ceph-1"
+
+        # 3. Storage is unknown during an open session -> previous values stay.
+        opened = session.JoinSession("abc", "10.0.0.1", ["node0"], 2000.0)
+        publish(
+            storage=["local"],
+            open_session=opened,
+            ceph_result={"side_effect": CephClientError("unreadable")},
+        )
+        assert "ceph-client-config" in data
+        assert data["ceph-client-secret-id"] == "secret:ceph-1"
+
+        # 4. Storage is known to be local-only -> config and secret ID are removed.
+        publish(storage=["local"])
+        assert "ceph-client-config" not in data
+        assert "ceph-client-secret-id" not in data
+        assert data["cluster-storage"] == '["local"]'
 
 
 class TestMembershipAcrossApplications:
