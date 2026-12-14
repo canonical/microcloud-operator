@@ -257,11 +257,14 @@ class ClusterRelation:
         session_timeout: int,
         ceph_client: CephClientConfig | None = None,
         ceph_secret_id: str | None = None,
+        clear_ceph_client: bool = False,
     ) -> None:
         """Leader publishes the cluster facts member units need to join.
 
         ``None`` leaves a value as last published, for values this hook could
-        not read or this unit does not know.
+        not read or this unit does not know. ``clear_ceph_client=True``
+        explicitly removes the Ceph client keys when storage is known to have
+        no Ceph pools.
         """
         data = relation.data[self._charm.app]
         if snap_channels is not None:
@@ -273,10 +276,18 @@ class ClusterRelation:
             _set(data, _KEY_CLUSTER_FINGERPRINT, fingerprint)
         if storage is not None:
             _set(data, _KEY_CLUSTER_STORAGE, json.dumps(sorted(storage)))
-        if ceph_client is not None:
-            _set(data, _KEY_CEPH_CLIENT_CONFIG, json.dumps(ceph_client.to_dict(), sort_keys=True))
-        if ceph_secret_id is not None:
-            _set(data, APP_KEY_CEPH_SECRET_ID, ceph_secret_id)
+        if clear_ceph_client:
+            _set(data, _KEY_CEPH_CLIENT_CONFIG, "")
+            _set(data, APP_KEY_CEPH_SECRET_ID, "")
+        else:
+            if ceph_client is not None:
+                _set(
+                    data,
+                    _KEY_CEPH_CLIENT_CONFIG,
+                    json.dumps(ceph_client.to_dict(), sort_keys=True),
+                )
+            if ceph_secret_id is not None:
+                _set(data, APP_KEY_CEPH_SECRET_ID, ceph_secret_id)
         if secret_id is not None:
             _set(data, APP_KEY_SECRET_ID, secret_id)
         _set(data, _KEY_SESSION_TIMEOUT, str(session_timeout))
