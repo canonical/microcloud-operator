@@ -2395,6 +2395,22 @@ class TestMemberReconcile:
             assert MicroCloudCharm._reconcile_member_clustered(stub) is None
         sync_detached.assert_not_called()
 
+        # When cluster storage becomes local-only, stale Ceph files are not rewritten.
+        stub._relations.facts.return_value = OrchestratorFacts(
+            fingerprint="aaaa",
+            storage=["local"],
+            ceph_client=ceph_cfg,
+            ceph_secret_id="secret:ceph-1",
+        )
+        with (
+            patch("charm.snap.is_installed", return_value=False),
+            patch("charm.ceph_client.sync_host_files") as sync_local_only,
+            patch("charm.lxd_cluster.is_clustered", return_value=True),
+            patch("charm.lxd_cluster.certificate_fingerprint", return_value="aaaa"),
+        ):
+            assert MicroCloudCharm._reconcile_member_clustered(stub) is None
+        sync_local_only.assert_not_called()
+
     def test_a_joined_member_application_checks_only_its_own_units(self):
         from charm import MicroCloudCharm
         from cluster import PeerSystem
@@ -2720,8 +2736,10 @@ class TestPublishToMembers:
         assert facts["clear_ceph_client"] is False
 
     def test_ceph_client_relation_data_cleared_only_when_storage_has_no_ceph(self):
-        """Full state transition against a real relation databag."""
+        """Full state transition against a real relation databag and member reconcile."""
         from ceph_client import CephClientConfig, CephClientError
+        from charm import MicroCloudCharm
+        from cluster_relation import OrchestratorFacts
 
         config = CephClientConfig(
             fsid="a2f5dde8-b470-4a84-8826-4a52abe373ab",
@@ -2752,6 +2770,7 @@ class TestPublishToMembers:
             )
             with (
                 patch("charm.snap.tracked_channels", return_value={"lxd": "6/stable"}),
+                patch("charm.snap.is_daemon_initialized", return_value=True),
                 patch("charm.snap.is_installed", return_value=True),
                 patch("charm.snap.service_versions", return_value={"lxd": "6.9"}),
                 patch("charm.lxd_cluster.is_clustered", return_value=True),
@@ -2759,8 +2778,6 @@ class TestPublishToMembers:
                 patch("charm.lxd_cluster.storage_pool_kinds", return_value=storage),
                 ceph_patch,
             ):
-                from charm import MicroCloudCharm
-
                 MicroCloudCharm._publish_to_members(stub, True)
 
         # 1. Cluster initially publishes Ceph.
@@ -2791,6 +2808,34 @@ class TestPublishToMembers:
         assert "ceph-client-config" not in data
         assert "ceph-client-secret-id" not in data
         assert data["cluster-storage"] == '["local"]'
+
+        # 5. Member reconciles after storage becomes local-only -> stale files not written.
+        member_stub = _charm_stub()
+        member_stub.unit.is_leader.return_value = False
+        member_stub.config = {"snap-channel-microceph": ""}
+        member_stub._coordinator = MagicMock()
+        member_stub._coordinator.microceph_member.return_value = False
+        member_stub._is_microceph_member.side_effect = lambda: (
+            MicroCloudCharm._is_microceph_member(member_stub)
+        )
+        member_stub._sync_ceph_client.side_effect = lambda f, *, required: (
+            MicroCloudCharm._sync_ceph_client(member_stub, f, required=required)
+        )
+        member_stub._relations = MagicMock(spec=ClusterRelation)
+        member_stub._relations.facts.return_value = OrchestratorFacts(
+            fingerprint="abcd",
+            storage=["local"],
+            ceph_client=None,
+            ceph_secret_id="",
+        )
+        with (
+            patch("charm.snap.is_installed", return_value=False),
+            patch("charm.ceph_client.sync_host_files") as sync_files,
+            patch("charm.lxd_cluster.is_clustered", return_value=True),
+            patch("charm.lxd_cluster.certificate_fingerprint", return_value="abcd"),
+        ):
+            assert MicroCloudCharm._reconcile_member_clustered(member_stub) is None
+        sync_files.assert_not_called()
 
 
 class TestMembershipAcrossApplications:

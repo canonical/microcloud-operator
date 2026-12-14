@@ -1022,7 +1022,8 @@ class MicroCloudCharm(ops.CharmBase):
         """Check a clustered member unit against the orchestrator's cluster."""
         facts = self._relations.facts()
         if facts is not None:
-            if not self._is_microceph_member():
+            has_ceph_pools = facts.storage is None or bool({"ceph", "cephfs"} & set(facts.storage))
+            if not self._is_microceph_member() and has_ceph_pools:
                 problem, _ = self._sync_ceph_client(facts, required=False)
                 if problem:
                     return problem
