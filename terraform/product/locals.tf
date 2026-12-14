@@ -13,7 +13,10 @@ locals {
   # (from a COS module in the same root) still leaves every count known.
   cos_enabled = anytrue([for integration in values(var.cos) : integration != null])
 
-  create_model = var.model.uuid == null
+  # The uuid decides, unless the caller says which it is: a uuid from a
+  # juju_model in the same root is only known after apply, and a count cannot
+  # wait for it.
+  create_model = var.model.create != null ? var.model.create : var.model.uuid == null
 
   # Unset units follow machines when they are given, so the two cannot
   # disagree; otherwise three, the smallest cluster MicroCeph can replicate on.
@@ -47,7 +50,11 @@ locals {
 
   model_name = var.model.name != null ? var.model.name : "microcloud"
 
-  model_uuid = local.create_model ? juju_model.microcloud[0].uuid : data.juju_model.microcloud[0].uuid
+  # An existing model's uuid is the input itself, not the data source's copy.
+  # A data source inside a module the caller gave depends_on is read at apply
+  # whenever a dependency changes; its uuid would then be unknown at plan and
+  # every resource in the model would be planned for replacement.
+  model_uuid = local.create_model ? juju_model.microcloud[0].uuid : var.model.uuid
 
   tracks = {
     microcloud = "3"

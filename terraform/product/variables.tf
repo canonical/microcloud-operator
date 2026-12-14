@@ -59,7 +59,7 @@ variable "logging_config" {
   default     = null
 
   validation {
-    condition     = var.logging_config == null || var.model.uuid == null
+    condition     = var.logging_config == null || (var.model.create != null ? var.model.create : var.model.uuid == null)
     error_message = "logging_config is only applied to a model this module creates; set it on the existing model instead."
   }
 }
@@ -93,15 +93,17 @@ variable "microcloud" {
 variable "model" {
   description = <<-EOT
     The model to deploy into. With uuid set, that existing model is used and
-    no other field may be set. The uuid must be known at plan time, so it
-    cannot come from a juju_model created in the same apply. Otherwise a
-    model is created from the rest, named "microcloud" unless name is set;
-    see the juju_model resource for each field. Switching a model this
-    module created to its uuid destroys it; see the README.
+    no other field may be set, except create. Otherwise a model is created
+    from the rest, named "microcloud" unless name is set; see the juju_model
+    resource for each field. Whether a uuid is set must be known at plan
+    time: for the uuid of a juju_model created in the same apply, also set
+    create = false. Switching a model this module created to its uuid
+    destroys it; see the README.
   EOT
   type = object({
-    uuid = optional(string)
-    name = optional(string)
+    uuid   = optional(string)
+    create = optional(bool)
+    name   = optional(string)
     cloud = optional(object({
       name   = string
       region = optional(string)
@@ -116,7 +118,7 @@ variable "model" {
   nullable = false
 
   validation {
-    condition = var.model.uuid == null || (
+    condition = (var.model.create != null ? var.model.create : var.model.uuid == null) || (
       var.model.name == null &&
       var.model.annotations == null &&
       var.model.cloud == null &&
@@ -125,7 +127,17 @@ variable "model" {
       var.model.credential == null &&
       var.model.target_controller == null
     )
-    error_message = "With model.uuid set the model already exists; do not also set name, annotations, cloud, config, constraints, credential or target_controller."
+    error_message = "With model.uuid set, or model.create = false, the model already exists; do not also set name, annotations, cloud, config, constraints, credential or target_controller."
+  }
+
+  validation {
+    condition     = var.model.create != true || var.model.uuid == null
+    error_message = "model.create = true creates a model; do not also give the uuid of an existing one."
+  }
+
+  validation {
+    condition     = var.model.create != false || var.model.uuid != null
+    error_message = "model.create = false deploys into an existing model; give its uuid."
   }
 
   validation {
@@ -167,7 +179,7 @@ variable "proxy" {
   nullable = false
 
   validation {
-    condition     = var.model.uuid == null || (var.proxy.http == null && var.proxy.https == null && var.proxy["no-proxy"] == null)
+    condition     = (var.model.create != null ? var.model.create : var.model.uuid == null) || (var.proxy.http == null && var.proxy.https == null && var.proxy["no-proxy"] == null)
     error_message = "proxy is only applied to a model this module creates; set it on the existing model instead."
   }
 }
