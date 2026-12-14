@@ -733,7 +733,9 @@ class MicroCloudCharm(ops.CharmBase):
             logger.warning("Cannot read the tracked snap channels: %s", exc)
             return None
         channels = {
-            name: (tracked[name] or channel) if name in tracked else ""
+            name: (tracked[name] or channel)
+            if name in tracked and snap.is_daemon_initialized(name)
+            else ""
             for name, channel in configured.items()
         }
         # A DPU deployment may have the snap installed for BIRD on the host.

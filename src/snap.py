@@ -220,6 +220,21 @@ def tracked_channels() -> dict[str, str]:
     return {str(item["name"]): str(item.get("tracking-channel", "")) for item in snaps}
 
 
+def is_daemon_initialized(name: str) -> bool:
+    """Return True if ``name`` is initialized as a MicroCloud cluster service.
+
+    LXD is always part of a formed cluster. For microcluster-backed snaps
+    (microcloud, microceph, microovn), ``daemon.yaml`` in the snap's state
+    directory is written when the daemon forms or joins a cluster; a BIRD-only
+    MicroOVN snap (as on hosts provisioned to run BIRD alone) leaves it
+    absent.
+    """
+    socket_path = _CONTROL_SOCKETS.get(name)
+    if not socket_path:
+        return True
+    return (Path(socket_path).parent / "daemon.yaml").exists()
+
+
 def _microcluster_version(name: str) -> str:
     try:
         body = _get_json(_CONTROL_SOCKETS[name], "/core/1.0")

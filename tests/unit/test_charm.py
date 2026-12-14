@@ -2503,6 +2503,7 @@ class TestPublishToMembers:
         initialized,
         *,
         tracked=None,
+        initialized_daemons=None,
         versions=None,
         clustered=True,
         held_back=False,
@@ -2517,8 +2518,14 @@ class TestPublishToMembers:
             if ceph_client_result is not None
             else patch("charm.ceph_client.read_microceph_client")
         )
+        daemon_init = (
+            (lambda name: name in initialized_daemons)
+            if initialized_daemons is not None
+            else (lambda name: True)
+        )
         with (
             patch("charm.snap.tracked_channels", **(tracked or {"return_value": {}})),
+            patch("charm.snap.is_daemon_initialized", side_effect=daemon_init),
             patch("charm.snap.is_installed", return_value=microceph_installed),
             patch(
                 "charm.snap.service_versions",
@@ -2575,6 +2582,27 @@ class TestPublishToMembers:
         facts = self._publish(self._stub(), True, tracked={"return_value": tracked})
 
         assert facts["snap_channels"]["microceph"] == ""
+
+    def test_a_bird_only_microovn_snap_gets_no_channel(self):
+        """A MicroOVN snap installed for BIRD only (no daemon.yaml) is not published."""
+        tracked = {
+            "lxd": "6/stable",
+            "microceph": "tentacle/stable",
+            "microovn": "latest/edge",
+            "microcloud": "latest/edge",
+        }
+        versions = {"lxd": "6.10", "microceph": "20.2.1", "microcloud": "4.0"}
+
+        facts = self._publish(
+            self._stub(),
+            True,
+            tracked={"return_value": tracked},
+            initialized_daemons={"lxd", "microceph", "microcloud"},
+            versions=versions,
+        )
+
+        assert facts["snap_channels"]["microovn"] == ""
+        assert facts["service_versions"] == versions
 
     def test_unreadable_channels_stay_as_published(self):
         import snap
