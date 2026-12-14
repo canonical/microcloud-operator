@@ -113,6 +113,13 @@ module "microcloud_arm64" {
   channel     = "3/edge"
   units       = 2
   constraints = "arch=arm64"
+
+  # Optional: opt compute-only member units out of MicroCeph. They still mount
+  # LXD's remote Ceph pools as Ceph clients over the Ceph public/access network
+  # and do not need the Ceph internal replication network.
+  config = {
+    "snap-channel-microceph" = ""
+  }
 }
 
 resource "juju_integration" "members" {
@@ -130,8 +137,11 @@ resource "juju_integration" "members" {
 }
 ```
 
-Member units install the orchestrator's snap channels, so their own
-`snap-channel-*` options are ignored.
+Member units install the orchestrator's snap channels, so non-empty
+`snap-channel-*` options on a member application are ignored. Setting
+`"snap-channel-microceph" = ""` on a member application opts it out of
+MicroCeph and configures LXD as a Ceph client via `/etc/ceph` when the cluster
+has Ceph pools.
 
 ### Wiring up observability
 
