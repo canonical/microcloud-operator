@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 import ops
 import pytest
 
-from network import UnitNetwork, derive_address
+from network import UnitNetwork
 
 
 def _network(*, config=None, binding=None):
@@ -101,7 +101,7 @@ class TestOvnUplinkInterface:
 
 
 # ---------------------------------------------------------------------------
-# Network options (spaces with no interface: addresses derived, on "lo")
+# Network options (spaces with no interface: addresses provisioned on "lo")
 # ---------------------------------------------------------------------------
 
 CEPH_PUBLIC = "fd2b:5d1a:7c93:3::/64"
@@ -119,18 +119,15 @@ def _bound(address, subnet="fd2b:5d1a:7c93:2::/64"):
     return binding
 
 
-class TestDeriveAddress:
-    def test_keeps_the_host_part_of_the_source(self):
-        derived = derive_address(
-            ipaddress.IPv6Network(CEPH_PUBLIC), ipaddress.IPv6Address(OAM_ADDRESS)
-        )
-        assert str(derived) == "fd2b:5d1a:7c93:3:0:1:0:5"
-
-    def test_two_sources_never_derive_the_same_address(self):
-        network = ipaddress.IPv6Network(CEPH_PUBLIC)
-        first = derive_address(network, ipaddress.IPv6Address("fd2b:5d1a:7c93:2:0:1::"))
-        second = derive_address(network, ipaddress.IPv6Address("fd2b:5d1a:7c93:2:0:1:0:1"))
-        assert first != second
+def _lo(*addresses):
+    """Patch the machine's addresses: each of ``addresses`` is a global /128 on "lo"."""
+    entries = [
+        {"family": "inet6", "scope": "global", "local": address, "prefixlen": 128}
+        for address in addresses
+    ]
+    return patch(
+        "loopback._run", return_value=json.dumps([{"ifname": "lo", "addr_info": entries}])
+    )
 
 
 class TestCephPool:
@@ -140,12 +137,15 @@ class TestCephPool:
             "fd2b:5d1a:7c93:300::/64"
         )
 
-    def test_the_slot_0_address_matches_the_pool_base(self):
+    def test_the_address_is_looked_for_in_the_slot_0_64(self):
         network = _network(
             config={"ceph-public-network": "fd2b:5d1a:7c93:400::/56"},
             binding=_bound("fd2b:5d1a:7c93:1:0:1:0:5"),
         )
-        assert network.space_address("ceph-public") == "fd2b:5d1a:7c93:400:0:1:0:5"
+        # The second address is in the pool, outside its slot 0.
+        with _lo("fd2b:5d1a:7c93:400::7", "fd2b:5d1a:7c93:401::7"):
+            assert network.resolve_service_networks() is None
+        assert network.space_address("ceph-public") == "fd2b:5d1a:7c93:400::7"
         assert network.space_cidr("ceph-public") == "fd2b:5d1a:7c93:400::/64"
 
     def test_ovn_underlay_does_not_take_a_pool(self):
@@ -182,12 +182,13 @@ class TestNetworkOptionsProblem:
     def test_none_when_no_option_is_set(self):
         assert _network(binding=_bound("10.0.0.1")).resolve_service_networks() is None
 
-    def test_none_when_the_options_and_cluster_address_are_usable(self):
+    def test_none_when_each_option_has_its_address_on_lo(self):
         network = _network(
             config={"ceph-public-network": CEPH_PUBLIC, "ovn-underlay-network": OVN_UNDERLAY},
             binding=_bound(OAM_ADDRESS),
         )
-        assert network.resolve_service_networks() is None
+        with _lo("fd2b:5d1a:7c93:3::5", "fd2b:5d1a:7c93:1::5"):
+            assert network.resolve_service_networks() is None
 
     def test_an_option_that_is_not_an_ipv6_64_is_named(self):
         network = _network(
@@ -197,30 +198,42 @@ class TestNetworkOptionsProblem:
             "ceph-internal-network: '10.0.0.0/24' is not an IPv6 /64 or /56"
         )
 
-    def test_an_ipv4_cluster_address_cannot_be_derived_from(self):
-        network = _network(config={"ceph-public-network": CEPH_PUBLIC}, binding=_bound("10.0.0.1"))
-        assert network.resolve_service_networks() == (
-            "Cluster address 10.0.0.1 is not IPv6: cannot derive addresses from it"
+    def test_an_option_without_its_address_on_lo_is_a_problem(self):
+        network = _network(
+            config={"ceph-public-network": CEPH_PUBLIC}, binding=_bound(OAM_ADDRESS)
         )
+        with _lo():
+            assert network.resolve_service_networks() == (
+                f"Expected one provisioned /128 on lo in {CEPH_PUBLIC}, found 0"
+            )
 
-    def test_no_cluster_address_yet_is_not_a_problem(self):
-        network = _network(config={"ceph-public-network": CEPH_PUBLIC}, binding=_bound(""))
-        assert network.resolve_service_networks() is None
+    def test_the_address_is_never_derived_from_the_cluster_address(self):
+        network = _network(
+            config={"ceph-public-network": CEPH_PUBLIC}, binding=_bound(OAM_ADDRESS)
+        )
+        with _lo():
+            network.resolve_service_networks()
+        assert network.space_address("ceph-public") == ""
+        assert network.service_addresses() == {}
 
 
 class TestSpaceAddress:
-    def test_derived_from_the_cluster_address_when_the_option_is_set(self):
+    def test_the_provisioned_address_when_the_option_is_set(self):
         network = _network(
             config={"ovn-underlay-network": OVN_UNDERLAY}, binding=_bound(OAM_ADDRESS)
         )
-        assert network.space_address("ovn-underlay") == "fd2b:5d1a:7c93:1:0:1:0:5"
+        with _lo("fd2b:5d1a:7c93:1::cafe"):
+            assert network.resolve_service_networks() is None
+        assert network.space_address("ovn-underlay") == "fd2b:5d1a:7c93:1::cafe"
 
     def test_binding_address_when_the_option_is_unset(self):
         network = _network(binding=_bound("10.0.0.7"))
         assert network.space_address("ovn-underlay") == "10.0.0.7"
 
-    def test_empty_without_a_usable_cluster_address(self):
-        network = _network(config={"ovn-underlay-network": OVN_UNDERLAY}, binding=_bound(""))
+    def test_empty_until_the_address_is_found(self):
+        network = _network(
+            config={"ovn-underlay-network": OVN_UNDERLAY}, binding=_bound(OAM_ADDRESS)
+        )
         assert network.space_address("ovn-underlay") == ""
 
 
@@ -236,22 +249,22 @@ class TestSpaceCidr:
         assert network.space_cidr("ceph-public") == "10.42.0.0/24"
 
 
-class TestDerivedAddresses:
+class TestServiceAddresses:
     def test_one_address_per_configured_network(self):
         network = _network(
             config={"ceph-public-network": CEPH_PUBLIC, "ovn-underlay-network": OVN_UNDERLAY},
             binding=_bound(OAM_ADDRESS),
         )
+        with _lo("fd2b:5d1a:7c93:3::5", "fd2b:5d1a:7c93:1::6"):
+            assert network.resolve_service_networks() is None
         assert network.service_addresses() == {
-            ipaddress.IPv6Network(CEPH_PUBLIC): ipaddress.IPv6Address("fd2b:5d1a:7c93:3:0:1:0:5"),
-            ipaddress.IPv6Network(OVN_UNDERLAY): ipaddress.IPv6Address("fd2b:5d1a:7c93:1:0:1:0:5"),
+            ipaddress.IPv6Network(CEPH_PUBLIC): ipaddress.IPv6Address("fd2b:5d1a:7c93:3::5"),
+            ipaddress.IPv6Network(OVN_UNDERLAY): ipaddress.IPv6Address("fd2b:5d1a:7c93:1::6"),
         }
 
     def test_empty_when_no_option_is_set(self):
-        assert _network(binding=_bound(OAM_ADDRESS)).service_addresses() == {}
-
-    def test_empty_without_an_ipv6_cluster_address(self):
-        network = _network(config={"ceph-public-network": CEPH_PUBLIC}, binding=_bound("10.0.0.1"))
+        network = _network(binding=_bound(OAM_ADDRESS))
+        assert network.resolve_service_networks() is None
         assert network.service_addresses() == {}
 
 
@@ -259,7 +272,6 @@ class TestProvisionedAddresses:
     @pytest.mark.parametrize("oam", ["10.22.2.61", OAM_ADDRESS])
     def test_selects_existing_addresses_independently_of_oam(self, oam):
         config = {
-            "preconfigured-service-addresses": True,
             "microcloud-internal-network": "fd00:101::/64",
             "ceph-public-network": "fd00:400::/56",
             "ceph-internal-network": "fd00:300::/64",
@@ -294,8 +306,19 @@ class TestProvisionedAddresses:
             assert network.service_addresses() == {}
 
     def test_preserves_cluster_binding_without_an_internal_subnet(self):
-        network = _network(
-            config={"preconfigured-service-addresses": True}, binding=_bound("10.22.2.61")
-        )
+        network = _network(binding=_bound("10.22.2.61"))
         assert network.resolve_service_networks() is None
         assert network.bind_address() == "10.22.2.61"
+
+    @pytest.mark.parametrize("value", [True, False])
+    def test_the_deprecated_option_changes_nothing(self, value):
+        network = _network(
+            config={
+                "preconfigured-service-addresses": value,
+                "ceph-public-network": CEPH_PUBLIC,
+            },
+            binding=_bound(OAM_ADDRESS),
+        )
+        with _lo("fd2b:5d1a:7c93:3::5"):
+            assert network.resolve_service_networks() is None
+        assert network.space_address("ceph-public") == "fd2b:5d1a:7c93:3::5"

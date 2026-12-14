@@ -29,15 +29,6 @@ POOL_BINDINGS = frozenset({"ceph-public", "ceph-internal"})
 POOL_PREFIXLEN = 56
 
 
-def derive_address(
-    network: ipaddress.IPv6Network, source: ipaddress.IPv6Address
-) -> ipaddress.IPv6Address:
-    """Return the address in ``network`` that has the host part of ``source``."""
-    return ipaddress.IPv6Address(
-        int(network.network_address) | (int(source) & int(network.hostmask))
-    )
-
-
 def per_host_value(raw: str, option: str) -> tuple[str, str | None]:
     """Resolve a config option that is one value, or a mapping per hostname.
 
@@ -141,8 +132,8 @@ class UnitNetwork:
     def resolve_service_networks(self) -> str | None:
         """Return a problem if a space's network option cannot be used.
 
-        In provisioned mode, read the installed addresses once per reconcile.
-        The management address does not participate in their selection.
+        Reads the provisioned addresses once per reconcile. The management
+        address does not participate in their selection.
         """
         self._selected = {}
         networks = []
@@ -156,22 +147,10 @@ class UnitNetwork:
                 return f"{option}: {raw!r} is not an IPv6 {accepted}"
             networks.append(network)
 
-        if self._config.get("preconfigured-service-addresses", False):
-            try:
-                self._selected = loopback.select_provisioned(networks)
-            except loopback.LoopbackError as exc:
-                return str(exc)
-            return None
-        if self._config.get("microcloud-internal-network"):
-            return "microcloud-internal-network requires preconfigured-service-addresses=true"
-
-        address = self.bind_address()
-        if not networks or not address:
-            return None
         try:
-            ipaddress.IPv6Address(address)
-        except ValueError:
-            return f"Cluster address {address} is not IPv6: cannot derive addresses from it"
+            self._selected = loopback.select_provisioned(networks)
+        except loopback.LoopbackError as exc:
+            return str(exc)
         return None
 
     def space_address(self, binding_name: str) -> str:
@@ -183,29 +162,11 @@ class UnitNetwork:
         network = self.configured_network(binding_name)
         if network is None:
             return self.space_bind_address(binding_name)
-        if self._config.get("preconfigured-service-addresses", False):
-            return str(self._selected.get(network, ""))
-        try:
-            source = ipaddress.IPv6Address(self.bind_address())
-        except ValueError:
-            return ""
-        return str(derive_address(network, source))
+        return str(self._selected.get(network, ""))
 
     def service_addresses(self) -> dict[ipaddress.IPv6Network, ipaddress.IPv6Address]:
-        """Return this unit's selected or charm-managed service addresses."""
-        if self._config.get("preconfigured-service-addresses", False):
-            return self._selected
-        try:
-            source = ipaddress.IPv6Address(self.bind_address())
-        except ValueError:
-            return {}
-
-        addresses = {}
-        for binding_name in NETWORK_OPTIONS:
-            network = self.configured_network(binding_name)
-            if network is not None:
-                addresses[network] = derive_address(network, source)
-        return addresses
+        """Return this unit's provisioned address in each configured network."""
+        return self._selected
 
     def space_cidr(self, binding_name: str) -> str:
         """Return the CIDR of the given space: its network option, or its binding's subnet."""
