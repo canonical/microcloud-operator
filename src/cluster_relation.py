@@ -70,6 +70,9 @@ _KEY_JOIN_FAILURES = "join-failures"
 # Application data, member leader.
 _KEY_UNITS = "units"
 
+# Unit data, member units.
+_KEY_MICROCEPH_MEMBER = "microcloud-microceph-member"
+
 
 @dataclass
 class JoinFailures:
@@ -94,6 +97,7 @@ class MemberSystem:
     ready: bool = False
     service_versions: dict[str, str] = field(default_factory=dict)
     fingerprint: str = ""
+    microceph_member: bool = True
 
 
 @dataclass
@@ -131,6 +135,7 @@ def candidate_signatures(systems: list[MemberSystem]) -> dict[str, str]:
                     member.system.storage_ceph_paths,
                     member.system.storage_wipe,
                     member.system.storage_encrypt,
+                    member.microceph_member,
                 ],
                 sort_keys=True,
             ).encode()
@@ -334,6 +339,7 @@ class ClusterRelation:
                     ready=is_ready(data),
                     service_versions=_str_dict(_loads(data.get(_KEY_SERVICE_VERSIONS), {})),
                     fingerprint=data.get(_KEY_CLUSTER_FINGERPRINT, ""),
+                    microceph_member=data.get(_KEY_MICROCEPH_MEMBER, "true") != "false",
                 )
             )
         return systems
@@ -413,6 +419,7 @@ class ClusterRelation:
         service_versions: dict[str, str] | None = None,
         fingerprint: str | None = None,
         ready: bool | None = None,
+        microceph_member: bool | None = None,
     ) -> None:
         """Member unit publishes its identity on the orchestrator relation.
 
@@ -432,6 +439,8 @@ class ClusterRelation:
             _set(data, _KEY_SERVICE_VERSIONS, json.dumps(service_versions, sort_keys=True))
         if fingerprint is not None:
             _set(data, _KEY_CLUSTER_FINGERPRINT, fingerprint)
+        if microceph_member is not None:
+            _set(data, _KEY_MICROCEPH_MEMBER, "true" if microceph_member else "false")
 
     def publish_units(self, units: list[str]) -> None:
         """Member leader publishes the names of its application's units.

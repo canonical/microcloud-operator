@@ -385,12 +385,21 @@ class TestGoalState:
         assert json.loads(member.get_relation_data(rel_id, "arm")["units"]) == published
 
 
-def _candidate(name, address="10.0.1.1", *, versions=None, ready=True, initialized=False):
+def _candidate(
+    name,
+    address="10.0.1.1",
+    *,
+    versions=None,
+    ready=True,
+    initialized=False,
+    microceph_member=True,
+):
     return MemberSystem(
         unit=f"arm/{name[-1]}",
         system=PeerSystem(name=name, address=address, initialized=initialized),
         ready=ready,
         service_versions=versions or {"lxd": "6.9"},
+        microceph_member=microceph_member,
     )
 
 
@@ -448,6 +457,55 @@ class TestMemberSessions:
         candidates, _ = sessions.member_candidates(relation, {"node0", "arm4"})
 
         assert [member.system.name for member in candidates] == ["arm0"]
+
+    def test_non_microceph_member_matches_versions_without_microceph(self):
+        members = [
+            _candidate(
+                "arm0",
+                versions={"lxd": "6.9", "microcloud": "3.4"},
+                microceph_member=False,
+            ),
+            _candidate(
+                "arm1",
+                versions={"lxd": "6.9", "microcloud": "3.4"},
+                microceph_member=True,
+            ),
+            _candidate(
+                "arm2",
+                versions={"lxd": "6.8", "microcloud": "3.4"},
+                microceph_member=False,
+            ),
+        ]
+        sessions, relations, relation = self._sessions(members=members)
+        relations.published_service_versions.return_value = {
+            "lxd": "6.9",
+            "microcloud": "3.4",
+            "microceph": "20.2.1",
+        }
+
+        candidates, _ = sessions.member_candidates(relation, {"node0"})
+
+        assert [member.system.name for member in candidates] == ["arm0"]
+
+    def test_join_member_without_microceph_renders_preseed_without_ceph(self):
+        sessions, _, _ = self._sessions()
+        opened = JoinSession("sid", "10.0.0.1", ["arm0"], 2000.0, relation_id=7)
+        facts = OrchestratorFacts(
+            snap_channels={"lxd": "6/stable", "microceph": "tentacle/stable"},
+            session=opened,
+        )
+        own = PeerSystem(name="arm0", address="10.0.1.1", storage_ceph_paths=["/dev/sdb"])
+
+        with (
+            patch("session.microcloud.hostname", return_value="arm0"),
+            patch("session.result", return_value=None),
+        ):
+            problem = sessions.join_member("pass", facts, own, microceph_member=False)
+
+        assert problem is None
+        document = sessions._start_worker.call_args.args[1]
+        assert "ceph:" not in document
+        assert "/dev/sdb" not in document
 
     def test_failures_exclude_the_same_candidates_and_reset_when_fixed(self):
         members = [_candidate("arm0")]

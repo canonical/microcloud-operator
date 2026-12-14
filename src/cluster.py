@@ -50,6 +50,7 @@ _CEPH_SECRET_LABEL = "microcloud-ceph-client-keyring"
 _CEPH_SECRET_FIELD = "keyring"
 APP_KEY_SESSION = "join-session"
 _APP_KEY_CLUSTER_MODE = "cluster-mode"
+_APP_KEY_MICROCEPH_MEMBER = "microceph-member"
 _APP_KEY_JOINED_UNITS = "joined-units"
 _APP_KEY_SNAP_CHANNELS = "snap-channels"
 _APP_KEY_LXD_PROXY = "lxd-proxy-applied"
@@ -490,6 +491,25 @@ class ClusterCoordinator:
         if relation is None or not self._charm.unit.is_leader():
             return
         relation.data[self._charm.app][_APP_KEY_CLUSTER_MODE] = mode
+
+    def microceph_member(self) -> bool | None:
+        """Return whether this application participates in MicroCeph, or None if unrecorded."""
+        relation = self.relation
+        if relation is None:
+            return None
+        raw = relation.data[self._charm.app].get(_APP_KEY_MICROCEPH_MEMBER, "")
+        if raw == "true":
+            return True
+        if raw == "false":
+            return False
+        return None
+
+    def record_microceph_member(self, enabled: bool) -> None:
+        """Leader records whether this application participates in MicroCeph."""
+        relation = self.relation
+        if relation is None or not self._charm.unit.is_leader():
+            return
+        relation.data[self._charm.app][_APP_KEY_MICROCEPH_MEMBER] = "true" if enabled else "false"
 
     def joined_units(self) -> dict[str, str]:
         """Return {MicroCloud member name: unit name} for joined member units.

@@ -469,8 +469,8 @@ class JoinSessions:
             if member.ready
             and member.system.name not in members
             and not member.system.initialized
-            and wanted
-            and member.service_versions == wanted
+            and (expected := _expected_member_versions(wanted, member.microceph_member))
+            and member.service_versions == expected
         ]
         failures = self._relations.failures(relation)
         if not candidates:
@@ -663,7 +663,12 @@ class JoinSessions:
         return self._dial(current, document)
 
     def join_member(
-        self, passphrase: str, facts: OrchestratorFacts, own: PeerSystem
+        self,
+        passphrase: str,
+        facts: OrchestratorFacts,
+        own: PeerSystem,
+        *,
+        microceph_member: bool = True,
     ) -> str | None:
         """Member unit side: dial in to the orchestrator's session if listed in it.
 
@@ -691,7 +696,7 @@ class JoinSessions:
                     systems=_system_entries([own]),
                     session_timeout=facts.session_timeout,
                     lookup_timeout=facts.session_timeout,
-                    with_ceph=bool(channels.get("microceph")),
+                    with_ceph=microceph_member and bool(channels.get("microceph")),
                     with_ovn=bool(channels.get("microovn")),
                 )
             )
@@ -724,6 +729,13 @@ class JoinSessions:
 
         self._hold_status(ops.MaintenanceStatus("Joining the MicroCloud cluster"))
         return None
+
+
+def _expected_member_versions(wanted: dict[str, str], microceph_member: bool) -> dict[str, str]:
+    """Return the service versions a member unit must match before joining."""
+    if not wanted or microceph_member:
+        return wanted
+    return {name: version for name, version in wanted.items() if name != "microceph"}
 
 
 def _system_entries(systems: list[PeerSystem]) -> list[SystemEntry]:
