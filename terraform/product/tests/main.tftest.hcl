@@ -212,6 +212,103 @@ run "metrics_only_cos" {
   }
 }
 
+run "vault_relates_and_turns_on_vault_encryption" {
+  command = plan
+
+  variables {
+    microcloud = { base = "ubuntu@26.04" }
+    vault      = { url = "admin/vault.vault-kv", controller = "infra" }
+  }
+
+  assert {
+    condition = (
+      contains([for app in juju_integration.vault_kv[0].application : app.endpoint], "vault-kv") &&
+      contains([for app in juju_integration.vault_kv[0].application : app.offer_url], "admin/vault.vault-kv") &&
+      contains([for app in juju_integration.vault_kv[0].application : app.offering_controller], "infra")
+    )
+    error_message = "MicroCloud should relate to the vault-kv offer over vault-kv"
+  }
+
+  assert {
+    condition     = module.microcloud.application.config["storage-encryption"] == "vault"
+    error_message = "a Vault integration should turn on vault storage encryption"
+  }
+
+  assert {
+    condition     = module.microcloud.application.config["snap-channel-lxd"] == "latest/edge/eken"
+    error_message = "a Vault integration should install LXD from latest/edge/eken"
+  }
+}
+
+run "an_explicit_lxd_channel_wins_over_vault" {
+  command = plan
+
+  variables {
+    microcloud = { base = "ubuntu@26.04", config = { "snap-channel-lxd" = "6/edge" } }
+    vault      = { url = "admin/vault.vault-kv" }
+  }
+
+  assert {
+    condition     = module.microcloud.application.config["snap-channel-lxd"] == "6/edge"
+    error_message = "microcloud.config should override the snap-channel-lxd Vault sets"
+  }
+}
+
+run "an_explicit_storage_encryption_wins_over_vault" {
+  command = plan
+
+  variables {
+    microcloud = { base = "ubuntu@26.04", config = { "storage-encryption" = "none" } }
+    vault      = { url = "admin/vault.vault-kv" }
+  }
+
+  assert {
+    condition     = module.microcloud.application.config["storage-encryption"] == "none"
+    error_message = "microcloud.config should override the storage-encryption Vault sets"
+  }
+}
+
+run "no_vault_no_integration" {
+  command = plan
+
+  assert {
+    condition     = length(juju_integration.vault_kv) == 0 && length(setintersection(keys(module.microcloud.application.config), ["storage-encryption", "snap-channel-lxd"])) == 0
+    error_message = "without vault there should be no integration, storage-encryption or snap-channel-lxd"
+  }
+}
+
+run "rejects_vault_on_24_04" {
+  command = plan
+
+  variables {
+    vault = { url = "admin/vault.vault-kv" }
+  }
+
+  expect_failures = [var.vault]
+}
+
+run "rejects_an_in_model_vault_endpoint" {
+  command = plan
+
+  variables {
+    microcloud = { base = "ubuntu@26.04" }
+    vault      = { kind = "endpoint", url = "admin/vault.vault-kv" }
+  }
+
+  expect_failures = [var.vault]
+}
+
+run "rejects_a_vault_offer_with_a_controller_prefix" {
+  command = plan
+
+  variables {
+    microcloud = { base = "ubuntu@26.04" }
+    vault      = { url = "infra:admin/vault.vault-kv" }
+  }
+
+  expect_failures = [var.vault]
+}
+
 run "proxy_and_logging_config_become_model_config" {
   command = plan
 

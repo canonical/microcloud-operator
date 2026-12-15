@@ -212,3 +212,38 @@ variable "storage_pools" {
   default  = {}
   nullable = false
 }
+
+variable "vault" {
+  description = <<-EOT
+    A vault-kv offer from the vault charm, in CC008's external integration
+    shape, to keep MicroCloud's storage encryption keys in. Setting it
+    relates MicroCloud to the offer and sets the charm's storage-encryption
+    to "vault" unless microcloud.config sets it. Vault mode needs Ubuntu
+    26.04, so microcloud.base must be "ubuntu@26.04". Takes the offer url,
+    and controller when the offer lives on another controller; that name
+    must be configured in the provider's offering_controllers. Only kind
+    "offer" is supported.
+  EOT
+  type = object({
+    kind       = optional(string, "offer")
+    url        = string
+    controller = optional(string)
+  })
+  default = null
+
+  validation {
+    condition     = var.vault == null ? true : var.vault.kind == "offer"
+    error_message = "The vault integration must be of kind \"offer\"."
+  }
+
+  validation {
+    # [<owner>/]<model>.<offer>, as for cos.
+    condition     = var.vault == null ? true : can(regex("^([^:/\\s]+/)?[^:/.\\s]+\\.[^:/.\\s]+$", var.vault.url))
+    error_message = "The vault offer url must not have a controller prefix, e.g. \"admin/vault.vault-kv\"; name another controller with controller."
+  }
+
+  validation {
+    condition     = var.vault == null ? true : var.microcloud.base == "ubuntu@26.04"
+    error_message = "Storage encryption with Vault needs Ubuntu 26.04; set microcloud.base = \"ubuntu@26.04\"."
+  }
+}

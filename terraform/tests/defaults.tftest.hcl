@@ -272,7 +272,8 @@ run "endpoints_use_the_cc008_shape" {
     condition = (
       output.provides.members.endpoint == "members" &&
       output.requires.orchestrator.endpoint == "orchestrator" &&
-      output.requires.orchestrator.name == "cloud"
+      output.requires.orchestrator.name == "cloud" &&
+      output.requires.vault_kv.endpoint == "vault-kv"
     )
     error_message = "members and orchestrator should be exposed for relating member applications"
   }

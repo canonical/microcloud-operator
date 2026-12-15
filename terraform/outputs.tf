@@ -40,5 +40,10 @@ output "requires" {
       name     = juju_application.microcloud.name
       endpoint = "orchestrator"
     }
+    vault_kv = {
+      kind     = "endpoint"
+      name     = juju_application.microcloud.name
+      endpoint = "vault-kv"
+    }
   }
 }

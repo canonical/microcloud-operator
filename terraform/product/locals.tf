@@ -27,7 +27,14 @@ locals {
 
   # This module deploys the one application that forms the cluster. Member
   # applications are deployed alongside it and related to its "members".
-  microcloud_config = merge({ orchestrator = "true" }, var.microcloud.config)
+  microcloud_config = merge(
+    { orchestrator = "true" },
+    # Vault mode needs LXD's storage_zfs_encryption extension, which no LXD
+    # release has yet. latest/edge/eken is the daily build of lxd-eken's
+    # staging branch, which does.
+    var.vault != null ? { "storage-encryption" = "vault", "snap-channel-lxd" = "latest/edge/eken" } : {},
+    var.microcloud.config,
+  )
 
   # proxy and logging_config are model config underneath. An explicit
   # model.config wins, so a caller can still override a single key.
