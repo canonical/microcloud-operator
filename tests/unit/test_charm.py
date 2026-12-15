@@ -40,6 +40,9 @@ def _charm_stub():
     stub._rgw.enabled.return_value = False
     stub._rgw.config_problem.return_value = None
     stub._rgw.reconcile.return_value = None
+    stub._rgw.health_problem.return_value = None
+    stub._rgw.status_notes.return_value = []
+    stub._rgw.status_details.return_value = {}
     return stub
 
 

@@ -3,6 +3,8 @@
 
 """Unit tests for Ceph RADOS Gateway (RGW) management."""
 
+import http.server
+import threading
 from unittest.mock import MagicMock, patch
 
 import ops
@@ -19,7 +21,7 @@ from microceph_api import (
 )
 from network import UnitNetwork
 from problems import Transient
-from rgw import Rgw, UnitRgwState
+from rgw import Rgw, UnitRgwState, probe_rgw
 
 _META = """
 name: microcloud
@@ -87,6 +89,7 @@ def _make_rgw(
     client: FakeMicroCeph,
     *,
     ceph_public: str = "fd00:400::10",
+    probe_ok: bool = True,
 ) -> Rgw:
     charm = harness.charm
     network = MagicMock(spec=UnitNetwork)
@@ -97,6 +100,7 @@ def _make_rgw(
         ClusterRelation(charm),
         network,
         client=client,  # type: ignore[arg-type]
+        probe=lambda *args, **kwargs: probe_ok,
     )
 
 
@@ -202,3 +206,58 @@ class TestRgwService:
             problem = rgw.reconcile(is_orchestrator=True)
         assert problem is not None and not isinstance(problem, Transient)
         assert "bad frontend" in problem
+
+    def test_crashed_gateway_is_restarted_on_next_reconcile(self, harness):
+        harness.update_config({"ceph-rgw": True})
+        client = FakeMicroCeph()
+        alive = [True]
+        rgw = _make_rgw(harness, client)
+        rgw._probe = lambda *args, **kwargs: alive[0]
+
+        with patch.object(microcloud, "hostname", return_value="node-1"):
+            assert rgw.reconcile(is_orchestrator=True) is None
+            assert len(client.enabled_calls) == 1
+            assert rgw.health_problem(is_orchestrator=True) is None
+
+            # Gateway dies while still listed in MicroCeph service records.
+            alive[0] = False
+            assert rgw.health_problem(is_orchestrator=True) == "RGW is not serving"
+            assert rgw.reconcile(is_orchestrator=True) is None
+            assert len(client.enabled_calls) == 2
+
+    def test_status_notes_details_and_real_http_probe(self, harness):
+        harness.update_config({"ceph-rgw": True})
+        client = FakeMicroCeph()
+        rgw = _make_rgw(harness, client, ceph_public="10.0.0.5")
+
+        with patch.object(microcloud, "hostname", return_value="node-1"):
+            assert rgw.reconcile(is_orchestrator=True) is None
+
+        assert rgw.status_notes(is_orchestrator=True) == [
+            "RGW serves plain HTTP; integrate rgw-certificates"
+        ]
+        assert rgw.status_details(is_orchestrator=True) == {
+            "rgw-bind-address": "10.0.0.5",
+            "rgw-ports": "80",
+        }
+
+        class _Ok(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _Ok)
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            assert probe_rgw("127.0.0.1", tls=False, port=port, timeout=2.0) is True
+            assert probe_rgw("127.0.0.1", tls=True, port=port, timeout=2.0) is False
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=5)
+        assert probe_rgw("127.0.0.1", tls=False, port=port, timeout=1.0) is False

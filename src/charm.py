@@ -1323,6 +1323,14 @@ class MicroCloudCharm(ops.CharmBase):
                 return
             message += "; observability active"
 
+        rgw_problem = self._rgw.health_problem(is_orchestrator=self._is_orchestrator())
+        if rgw_problem:
+            self.unit.status = ops.BlockedStatus(rgw_problem)
+            return
+
+        for note in self._rgw.status_notes(is_orchestrator=self._is_orchestrator()):
+            message += f"; {note}"
+
         for note in self._dpu_notes:
             message += f"; {note}"
 
@@ -1375,6 +1383,7 @@ class MicroCloudCharm(ops.CharmBase):
                 )
             except microcloud.MicroCloudError as exc:
                 result["microcloud-members-error"] = str(exc)
+            result.update(self._rgw.status_details(is_orchestrator=self._is_orchestrator()))
         event.set_results(result)
 
     def _on_dump_metrics_config(self, event: ops.ActionEvent) -> None:

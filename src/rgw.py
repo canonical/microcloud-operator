@@ -7,8 +7,11 @@ Each unit manages only its own gateway through MicroCeph's local control socket
 so TLS private keys never leave the host or appear on a command line.
 """
 
+import http.client
 import json
 import logging
+import ssl
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import ops
@@ -84,6 +87,32 @@ def _set(data: ops.RelationDataContent, key: str, value: str | None) -> None:
         data[key] = value
 
 
+_PROBE_TIMEOUT = 5.0
+
+
+def probe_rgw(bind_address: str, *, tls: bool, port: int, timeout: float = _PROBE_TIMEOUT) -> bool:
+    """Return True if RGW answers an HTTP(S) GET / on ``bind_address``:``port``."""
+    host = bind_address.strip("[]")
+    if tls:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            host, port, timeout=timeout, context=context
+        )
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", "/", headers={"Connection": "close"})
+        response = conn.getresponse()
+        response.read(256)
+        return True
+    except (OSError, http.client.HTTPException, ssl.SSLError):
+        return False
+    finally:
+        conn.close()
+
+
 class Rgw:
     """Manages local RGW gateways on every orchestrator unit."""
 
@@ -94,12 +123,14 @@ class Rgw:
         relations: ClusterRelation,
         network: UnitNetwork,
         client: MicroCephClient | None = None,
+        probe: Callable[..., bool] = probe_rgw,
     ) -> None:
         self._charm = charm
         self._coordinator = coordinator
         self._relations = relations
         self._network = network
         self._client = client or MicroCephClient()
+        self._probe = probe
 
     def enabled(self) -> bool:
         """Return True if ``ceph-rgw`` is enabled in charm config."""
@@ -158,7 +189,13 @@ class Rgw:
             return f"Cannot query MicroCeph services: {exc}"
 
         desired = UnitRgwState(bind_address=bind_addr, ports=[80])
-        if not have or recorded != desired:
+        needs_apply = not have or recorded != desired
+        if not needs_apply and not self._probe_serving(desired):
+            # Gateway is in MicroCeph's service records but not answering; re-applying
+            # restarts it.
+            needs_apply = True
+
+        if needs_apply:
             try:
                 self._client.enable_rgw(bind_address=bind_addr, port=80)
             except MicroCephAPIUnavailableError as exc:
@@ -168,6 +205,54 @@ class Rgw:
             self._record_own_state(desired)
 
         return None
+
+    def health_problem(self, *, is_orchestrator: bool) -> str | None:
+        """Return ``RGW is not serving`` if RGW is enabled on this unit but unreachable."""
+        if not is_orchestrator or not self.enabled():
+            return None
+        state = self._own_state()
+        if state is None or not state.bind_address or not state.ports:
+            return None
+        try:
+            have = self._client.has_rgw(microcloud.hostname())
+        except MicroCephAPIError:
+            return "RGW is not serving"
+        if have and not self._probe_serving(state):
+            return "RGW is not serving"
+        return None
+
+    def status_notes(self, *, is_orchestrator: bool) -> list[str]:
+        """Return non-blocking RGW status warnings for this unit."""
+        if not is_orchestrator or not self.enabled():
+            return []
+        state = self._own_state()
+        if state is None:
+            return []
+        notes: list[str] = []
+        if not state.chain_sha256:
+            notes.append("RGW serves plain HTTP; integrate rgw-certificates")
+        return notes
+
+    def status_details(self, *, is_orchestrator: bool) -> dict[str, str]:
+        """Return RGW fields for the ``status`` action."""
+        if not is_orchestrator or not self.enabled():
+            return {}
+        state = self._own_state()
+        if state is None:
+            return {}
+        details: dict[str, str] = {}
+        if state.bind_address:
+            details["rgw-bind-address"] = state.bind_address
+        if state.ports:
+            details["rgw-ports"] = ",".join(str(p) for p in state.ports)
+        return details
+
+    def _probe_serving(self, state: UnitRgwState) -> bool:
+        if 443 in state.ports:
+            return self._probe(state.bind_address, tls=True, port=443)
+        if 80 in state.ports:
+            return self._probe(state.bind_address, tls=False, port=80)
+        return False
 
     def _reconcile_disabled(self, recorded: UnitRgwState | None) -> str | None:
         if not snap.is_installed("microceph"):
