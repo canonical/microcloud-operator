@@ -108,7 +108,7 @@ from failure_domains import FailureDomains
 from network import UnitNetwork
 from observability import ALERT_RULES_DIR, DASHBOARD_DIRS, Observability
 from problems import Transient, problem_status
-from rgw import Rgw
+from rgw import RGW_CERTIFICATES, Rgw
 
 logger = logging.getLogger(__name__)
 
@@ -226,6 +226,16 @@ class MicroCloudCharm(ops.CharmBase):
         ):
             self.framework.observe(event, self._on_cluster_relation_changed)
         self.framework.observe(self.on.secret_changed, self._on_cluster_relation_changed)
+        rgw_cert_events = self.on[RGW_CERTIFICATES]
+        for event in (
+            rgw_cert_events.relation_joined,
+            rgw_cert_events.relation_changed,
+            rgw_cert_events.relation_broken,
+        ):
+            self.framework.observe(event, self._on_cluster_relation_changed)
+        self.framework.observe(
+            self._rgw.certs.on.certificate_available, self._on_cluster_relation_changed
+        )
         self.framework.observe(self.on.secret_expired, self._on_secret_expired)
         self.framework.observe(self.on.stop, self._on_stop)
         self.framework.observe(self.on.remove, self._on_remove)

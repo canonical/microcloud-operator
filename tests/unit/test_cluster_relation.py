@@ -596,3 +596,52 @@ class TestPassphrase:
         relations = [SimpleNamespace(id=7), SimpleNamespace(id=8)]
 
         assert coordinator.grant_passphrase(relations) == {8: "secret:1"}
+
+
+class TestRgwCABundleRelation:
+    def test_orchestrator_publishes_ca_bundle_and_member_publishes_digest(self):
+        orch_harness = ops.testing.Harness(ops.CharmBase, meta=_META)
+        orch_harness.set_leader(True)
+        rel_id = orch_harness.add_relation("members", "member")
+        orch_harness.add_relation_unit(rel_id, "member/0")
+        orch_harness.update_relation_data(
+            rel_id,
+            "member/0",
+            {
+                "microcloud-name": "m0",
+                "microcloud-address": "10.0.0.5",
+                "rgw-ca-bundle-sha256": "deadbeef",
+            },
+        )
+        orch_harness.begin()
+        try:
+            rel = ClusterRelation(orch_harness.charm)
+            rel.publish_rgw_ca_bundle("CA-PEM\n")
+            assert orch_harness.get_relation_data(rel_id, "microcloud")["rgw-ca-bundle"] == (
+                "CA-PEM\n"
+            )
+            members = rel.member_systems(orch_harness.model.get_relation("members", rel_id))
+            assert len(members) == 1
+            assert members[0].rgw_ca_bundle_sha256 == "deadbeef"
+            rel.publish_rgw_ca_bundle(None)
+            assert "rgw-ca-bundle" not in orch_harness.get_relation_data(rel_id, "microcloud")
+        finally:
+            orch_harness.cleanup()
+
+        mem_harness = ops.testing.Harness(
+            ops.CharmBase, meta=_META.replace("microcloud\n", "member\n", 1)
+        )
+        mrel_id = mem_harness.add_relation("orchestrator", "microcloud")
+        mem_harness.update_relation_data(mrel_id, "microcloud", {"rgw-ca-bundle": "CA-PEM\n"})
+        mem_harness.begin()
+        try:
+            rel = ClusterRelation(mem_harness.charm)
+            facts = rel.facts()
+            assert facts is not None and facts.rgw_ca_bundle == "CA-PEM\n"
+            rel.publish_rgw_ca_bundle_sha256("cafebabe")
+            assert (
+                mem_harness.get_relation_data(mrel_id, "member/0")["rgw-ca-bundle-sha256"]
+                == "cafebabe"
+            )
+        finally:
+            mem_harness.cleanup()
