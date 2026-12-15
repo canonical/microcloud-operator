@@ -4,18 +4,25 @@
 """Ceph RADOS Gateway (RGW) management for the MicroCloud charm.
 
 Each unit manages only its own gateway through MicroCeph's local control socket
-so TLS private keys never leave the host or appear on a command line.
+so TLS private keys never leave the host or appear on a command line. The
+orchestrator leader (pool owner) pins a single-unit endpoint when
+``ceph-rgw-endpoint`` is empty and manages the cluster-wide LXD
+``remote-objects`` ``cephobject`` storage pool.
 """
 
 import http.client
+import ipaddress
 import json
 import logging
 import ssl
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
 import ops
 
+import cluster_relation
+import lxd_cluster
 import microcloud
 import snap
 from cluster import ClusterCoordinator
@@ -32,8 +39,19 @@ logger = logging.getLogger(__name__)
 
 REQUIRED_CAPABILITIES = frozenset({"placement-rgw", "rgw-bind-address"})
 
+POOL_NAME = "remote-objects"
+_POOL_KEY_ENDPOINT = "cephobject.radosgw.endpoint"
+_POOL_KEY_CERT_FILE = "cephobject.radosgw.endpoint_cert_file"
+
 # Peer unit databag keys.
 _UNIT_KEY_STATE = "rgw-state"
+
+# Peer application databag keys (orchestrator leader owned).
+_APP_KEY_PINNED_UNIT = "rgw-pinned-unit"
+_APP_KEY_ENDPOINT = "rgw-endpoint"
+_APP_KEY_POOL_PRESENT = "rgw-pool-present"
+
+_PROBE_TIMEOUT = 5.0
 
 
 @dataclass
@@ -87,7 +105,35 @@ def _set(data: ops.RelationDataContent, key: str, value: str | None) -> None:
         data[key] = value
 
 
-_PROBE_TIMEOUT = 5.0
+def validate_endpoint(raw: str) -> tuple[str, str | None]:
+    """Validate ``ceph-rgw-endpoint`` and return ``(normalized_url, problem)``."""
+    value = raw.strip()
+    if not value:
+        return "", None
+    if any(ch.isspace() for ch in value):
+        return "", "ceph-rgw-endpoint must be an http or https URL"
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return "", "ceph-rgw-endpoint must be an http or https URL"
+    if parsed.username is not None or parsed.password is not None:
+        return "", "ceph-rgw-endpoint must be an http or https URL"
+    try:
+        _ = parsed.port
+    except ValueError:
+        return "", "ceph-rgw-endpoint must be an http or https URL"
+    return value, None
+
+
+def format_unit_endpoint(address: str, *, tls: bool) -> str:
+    """Return ``http(s)://<address>`` with IPv6 addresses bracketed."""
+    scheme = "https" if tls else "http"
+    bare = address.strip("[]")
+    try:
+        is_v6 = ipaddress.ip_address(bare).version == 6
+    except ValueError:
+        is_v6 = ":" in bare
+    host = f"[{bare}]" if is_v6 else bare
+    return f"{scheme}://{host}"
 
 
 def probe_rgw(bind_address: str, *, tls: bool, port: int, timeout: float = _PROBE_TIMEOUT) -> bool:
@@ -114,7 +160,7 @@ def probe_rgw(bind_address: str, *, tls: bool, port: int, timeout: float = _PROB
 
 
 class Rgw:
-    """Manages local RGW gateways on every orchestrator unit."""
+    """Manages local RGW gateways and the LXD ``remote-objects`` storage pool."""
 
     def __init__(
         self,
@@ -144,10 +190,15 @@ class Rgw:
             return "ceph-rgw is only supported on the orchestrator application"
         if not snap.channel(self._charm.config, "microceph"):
             return "ceph-rgw needs MicroCeph"
+        _, endpoint_problem = validate_endpoint(
+            str(self._charm.config.get("ceph-rgw-endpoint", ""))
+        )
+        if endpoint_problem:
+            return endpoint_problem
         return None
 
     def reconcile(self, *, is_orchestrator: bool) -> str | None:
-        """Enable, update, or disable this unit's local RGW service.
+        """Reconcile this unit's RGW service and, on the pool owner, ``remote-objects``.
 
         Returns a problem string (possibly ``Transient``) or None.
         """
@@ -204,6 +255,137 @@ class Rgw:
                 return f"Cannot enable RGW: {exc}"
             self._record_own_state(desired)
 
+        if self._charm.unit.is_leader():
+            return self._reconcile_pool()
+        return None
+
+    def _reconcile_pool(self) -> str | None:
+        """Pool owner picks the endpoint and creates or updates ``remote-objects``."""
+        relation = self._coordinator.relation
+        if relation is None:
+            return None
+        app_data = relation.data[self._charm.app]
+
+        live_units = self._live_peer_units(relation)
+        states = {
+            unit.name: state
+            for unit in live_units
+            if (state := UnitRgwState.from_json(relation.data.get(unit, {}).get(_UNIT_KEY_STATE)))
+            is not None
+            and state.bind_address
+            and state.ports
+        }
+
+        configured, _ = validate_endpoint(str(self._charm.config.get("ceph-rgw-endpoint", "")))
+        if configured:
+            endpoint = configured
+            _set(app_data, _APP_KEY_PINNED_UNIT, None)
+            _set(app_data, _APP_KEY_ENDPOINT, endpoint)
+        else:
+            pinned = app_data.get(_APP_KEY_PINNED_UNIT, "")
+            if pinned not in states:
+                pinned = next(iter(sorted(states)), "")
+            if not pinned:
+                return None
+            endpoint = format_unit_endpoint(states[pinned].bind_address, tls=False)
+            _set(app_data, _APP_KEY_PINNED_UNIT, pinned)
+            _set(app_data, _APP_KEY_ENDPOINT, endpoint)
+
+        expected = max(len(live_units), self._coordinator.expected_unit_count())
+        if len(states) < expected:
+            return None
+
+        try:
+            pool = lxd_cluster.storage_pool(POOL_NAME)
+            if pool is None or pool.get("status") != "Created":
+                members = [member.name for member in lxd_cluster.members()]
+                lxd_cluster.create_cephobject_pool(POOL_NAME, members, endpoint)
+            else:
+                current_config = pool.get("config") or {}
+                changes: dict[str, str] = {}
+                if current_config.get(_POOL_KEY_ENDPOINT) != endpoint:
+                    changes[_POOL_KEY_ENDPOINT] = endpoint
+                if current_config.get(_POOL_KEY_CERT_FILE):
+                    changes[_POOL_KEY_CERT_FILE] = ""
+                if changes:
+                    lxd_cluster.update_storage_pool_config(POOL_NAME, changes)
+        except lxd_cluster.LXDClusterUnavailableError as exc:
+            return Transient(f"Cannot reconcile {POOL_NAME}: {exc}")
+        except lxd_cluster.LXDClusterError as exc:
+            return f"Cannot reconcile {POOL_NAME}: {exc}"
+
+        _set(app_data, _APP_KEY_POOL_PRESENT, "true")
+        return None
+
+    def _reconcile_disabled(self, recorded: UnitRgwState | None) -> str | None:
+        relation = self._coordinator.relation
+        app_data = relation.data[self._charm.app] if relation is not None else None
+        pool_present = app_data is not None and app_data.get(_APP_KEY_POOL_PRESENT) == "true"
+
+        if not snap.is_installed("microceph"):
+            if self._charm.unit.is_leader() and pool_present:
+                problem = self._remove_pool(app_data)
+                if problem:
+                    return problem
+            if recorded is not None:
+                self._record_own_state(None)
+            return None
+
+        try:
+            have = self._client.has_rgw(microcloud.hostname())
+        except MicroCephAPIUnavailableError as exc:
+            if recorded is None and not pool_present:
+                return None
+            return Transient(f"Cannot query MicroCeph services: {exc}")
+        except MicroCephAPIError as exc:
+            if recorded is None and not pool_present:
+                return None
+            return f"Cannot query MicroCeph services: {exc}"
+
+        if self._charm.unit.is_leader() and (pool_present or have or recorded is not None):
+            problem = self._remove_pool(app_data)
+            if problem:
+                return problem
+            pool_present = False
+
+        if pool_present:
+            # Wait until the pool owner has removed remote-objects before
+            # stopping this unit's gateway.
+            return None
+
+        if have:
+            try:
+                self._client.disable_rgw()
+            except MicroCephAPIUnavailableError as exc:
+                return Transient(f"Cannot disable RGW: {exc}")
+            except MicroCephAPIError as exc:
+                return f"Cannot disable RGW: {exc}"
+
+        if recorded is not None:
+            self._record_own_state(None)
+        return None
+
+    def _remove_pool(self, app_data: ops.RelationDataContent | None) -> str | None:
+        """Delete ``remote-objects`` if it exists and has no buckets."""
+        try:
+            pool = lxd_cluster.storage_pool(POOL_NAME)
+            if pool is not None:
+                if app_data is not None:
+                    _set(app_data, _APP_KEY_POOL_PRESENT, "true")
+                if lxd_cluster.storage_pool_buckets(POOL_NAME):
+                    return f"{POOL_NAME} has buckets; delete them before disabling RGW"
+                lxd_cluster.delete_storage_pool(POOL_NAME)
+        except lxd_cluster.StoragePoolInUseError:
+            return f"{POOL_NAME} has buckets; delete them before disabling RGW"
+        except lxd_cluster.LXDClusterUnavailableError as exc:
+            return Transient(f"Cannot remove {POOL_NAME}: {exc}")
+        except lxd_cluster.LXDClusterError as exc:
+            return f"Cannot remove {POOL_NAME}: {exc}"
+
+        if app_data is not None:
+            _set(app_data, _APP_KEY_POOL_PRESENT, None)
+            _set(app_data, _APP_KEY_PINNED_UNIT, None)
+            _set(app_data, _APP_KEY_ENDPOINT, None)
         return None
 
     def health_problem(self, *, is_orchestrator: bool) -> str | None:
@@ -231,6 +413,16 @@ class Rgw:
         notes: list[str] = []
         if not state.chain_sha256:
             notes.append("RGW serves plain HTTP; integrate rgw-certificates")
+        if self._charm.unit.is_leader():
+            configured, _ = validate_endpoint(str(self._charm.config.get("ceph-rgw-endpoint", "")))
+            relation = self._coordinator.relation
+            pinned = (
+                relation.data[self._charm.app].get(_APP_KEY_PINNED_UNIT, "")
+                if relation is not None
+                else ""
+            )
+            if not configured and pinned:
+                notes.append("RGW endpoint is one unit; set ceph-rgw-endpoint for HA")
         return notes
 
     def status_details(self, *, is_orchestrator: bool) -> dict[str, str]:
@@ -245,6 +437,11 @@ class Rgw:
             details["rgw-bind-address"] = state.bind_address
         if state.ports:
             details["rgw-ports"] = ",".join(str(p) for p in state.ports)
+        relation = self._coordinator.relation
+        if relation is not None:
+            endpoint = relation.data[self._charm.app].get(_APP_KEY_ENDPOINT, "")
+            if endpoint:
+                details["rgw-endpoint"] = endpoint
         return details
 
     def _probe_serving(self, state: UnitRgwState) -> bool:
@@ -254,36 +451,12 @@ class Rgw:
             return self._probe(state.bind_address, tls=False, port=80)
         return False
 
-    def _reconcile_disabled(self, recorded: UnitRgwState | None) -> str | None:
-        if not snap.is_installed("microceph"):
-            if recorded is not None:
-                self._record_own_state(None)
-            return None
-
-        try:
-            have = self._client.has_rgw(microcloud.hostname())
-        except MicroCephAPIUnavailableError as exc:
-            # A cluster that never enabled RGW should not stall if MicroCeph's
-            # socket is momentarily unavailable.
-            if recorded is None:
-                return None
-            return Transient(f"Cannot query MicroCeph services: {exc}")
-        except MicroCephAPIError as exc:
-            if recorded is None:
-                return None
-            return f"Cannot query MicroCeph services: {exc}"
-
-        if have:
-            try:
-                self._client.disable_rgw()
-            except MicroCephAPIUnavailableError as exc:
-                return Transient(f"Cannot disable RGW: {exc}")
-            except MicroCephAPIError as exc:
-                return f"Cannot disable RGW: {exc}"
-
-        if recorded is not None:
-            self._record_own_state(None)
-        return None
+    def _live_peer_units(self, relation: ops.Relation) -> list[ops.Unit]:
+        present = cluster_relation.goal_state_units()
+        units = list(relation.units) + [self._charm.unit]
+        if present is not None:
+            units = [u for u in units if u.name in present or u == self._charm.unit]
+        return sorted(units, key=lambda u: u.name)
 
     def _own_state(self) -> UnitRgwState | None:
         relation = self._coordinator.relation

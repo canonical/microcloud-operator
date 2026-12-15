@@ -57,6 +57,10 @@ class ConstituentConflictError(LXDClusterError):
     """Raised when a constituent name is taken or already has a pending token."""
 
 
+class StoragePoolInUseError(LXDClusterError):
+    """Raised when a storage pool cannot be deleted because it is still in use."""
+
+
 @dataclass
 class Constituent:
     """Something an LXD member manages outside the cluster, such as a DPU."""
@@ -242,6 +246,85 @@ def storage_pools() -> dict[str, set[str]]:
         for pool in pools
         if isinstance(pool, dict) and pool.get("name")
     }
+
+
+def storage_pool(name: str) -> dict | None:
+    """Return the storage pool ``name``, or None if it does not exist."""
+    try:
+        raw = _query(f"/1.0/storage-pools/{name}")
+    except LXDClusterUnavailableError:
+        raise
+    except LXDClusterError as exc:
+        if "not found" in str(exc).lower():
+            return None
+        raise
+    if not isinstance(raw, dict):
+        raise LXDClusterError(f"Unexpected response for /1.0/storage-pools/{name}")
+    return raw
+
+
+def create_cephobject_pool(
+    name: str,
+    member_names: list[str],
+    endpoint: str,
+    cert_file: str = "",
+) -> None:
+    """Create the cluster-wide cephobject storage pool ``name`` idempotently."""
+    existing = storage_pool(name)
+    if existing is not None and existing.get("status") == "Created":
+        return
+
+    pending = set(existing.get("locations") or []) if existing else set()
+    for member in sorted(member_names):
+        if member in pending:
+            continue
+        try:
+            _query(
+                f"/1.0/storage-pools?target={member}",
+                "POST",
+                {"name": name, "driver": "cephobject"},
+            )
+        except LXDClusterUnavailableError:
+            raise
+        except LXDClusterError as exc:
+            detail = str(exc).lower()
+            if "already" not in detail:
+                raise
+
+    config = {"cephobject.radosgw.endpoint": endpoint}
+    if cert_file:
+        config["cephobject.radosgw.endpoint_cert_file"] = cert_file
+    _query("/1.0/storage-pools", "POST", {"name": name, "driver": "cephobject", "config": config})
+
+
+def update_storage_pool_config(name: str, changes: dict[str, str]) -> None:
+    """Update configuration keys on storage pool ``name``; empty string unsets a key."""
+    _query(f"/1.0/storage-pools/{name}", "PATCH", {"config": changes})
+
+
+def storage_pool_buckets(name: str) -> list[str]:
+    """Return every storage bucket path on pool ``name`` across all projects."""
+    raw = _query(f"/1.0/storage-pools/{name}/buckets?all-projects=true")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise LXDClusterError(f"Unexpected response for /1.0/storage-pools/{name}/buckets")
+    return [str(entry) for entry in raw]
+
+
+def delete_storage_pool(name: str) -> None:
+    """Delete storage pool ``name`` if it exists; raise StoragePoolInUseError if busy."""
+    try:
+        _query(f"/1.0/storage-pools/{name}", "DELETE")
+    except LXDClusterUnavailableError:
+        raise
+    except LXDClusterError as exc:
+        detail = str(exc).lower()
+        if "not found" in detail:
+            return
+        if "currently in use" in detail:
+            raise StoragePoolInUseError(str(exc)) from exc
+        raise
 
 
 def own_name() -> str:

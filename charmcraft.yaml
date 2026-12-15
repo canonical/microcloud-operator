@@ -293,6 +293,14 @@ config:
         (tentacle/candidate or later), and is only supported on the
         orchestrator application.
 
+    ceph-rgw-endpoint:
+      type: string
+      default: ""
+      description: >
+        URL of the shared RGW endpoint for LXD and S3 clients, such as
+        "https://s3.example.com". Leave empty to pin one unit's RGW as the
+        endpoint (non-HA).
+
     # ------------------------------------------------------------------
     # Storage options (apply to the "local"/"ceph" Juju storage volumes
     # declared under the top-level "storage:" key)
