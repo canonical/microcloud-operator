@@ -104,6 +104,25 @@ def test_publishes_the_member_and_cluster_address(harness, lxd):
     assert _local(harness, rel_id) == {"member": "node-1", "cluster-address": _CLUSTER}
 
 
+def test_pairs_units_from_multiple_applications_and_cleans_up_only_the_removed_one(harness, lxd):
+    first = _relate(harness, _dpu())
+    second = harness.add_relation("dpus", "dpus-b")
+    harness.add_relation_unit(second, "dpus-b/0")
+    harness.update_relation_data(second, "dpus-b/0", _dpu("node-1-dpu-1"))
+    relation = DPURelation(harness.charm)
+    relation.reconcile("node-1", _CLUSTER)
+
+    assert _tokens(harness, first).keys() == {"microcloud-dpu/0"}
+    assert _tokens(harness, second).keys() == {"dpus-b/0"}
+
+    harness.remove_relation(first)
+    assert relation.pending_cleanup()
+    relation.reconcile("node-1", _CLUSTER)
+    assert not relation.pending_cleanup()
+    assert lxd.removed == ["node-1-dpu-0"]
+    assert _tokens(harness, second).keys() == {"dpus-b/0"}
+
+
 def test_an_unbound_cluster_binding_publishes_no_cluster_address(harness, lxd):
     rel_id = _relate(harness)
     harness.update_relation_data(
@@ -219,6 +238,27 @@ def test_removing_the_relation_removes_every_constituent(harness, lxd):
     dpus.reconcile("node-1", _CLUSTER)
 
     assert sorted(lxd.removed) == ["node-1-dpu-0", "node-1-dpu-1"]
+    assert not dpus.pending_cleanup()
+
+
+def test_removing_the_relation_continues_after_one_removal_fails(harness, lxd):
+    rel_id, dpus = _joined(harness, lxd, _dpu(), _dpu("node-1-dpu-1"))
+    harness.remove_relation(rel_id)
+
+    def remove(name):
+        if name == "node-1-dpu-0":
+            raise lxd_cluster.LXDClusterError("boom")
+        lxd.remove_constituent(name)
+
+    with patch.object(lxd_cluster, "remove_constituent", side_effect=remove):
+        notes = dpus.reconcile("node-1", _CLUSTER)
+
+    assert notes == ["cannot remove DPU node-1-dpu-0"]
+    assert lxd.removed == ["node-1-dpu-1"]
+    assert dpus.pending_cleanup()
+
+    assert dpus.reconcile("node-1", _CLUSTER) == []
+    assert lxd.removed == ["node-1-dpu-1", "node-1-dpu-0"]
     assert not dpus.pending_cleanup()
 
 

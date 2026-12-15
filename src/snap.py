@@ -117,6 +117,27 @@ def runs_file(name: str, path: Path) -> bool:
         return False
 
 
+def services(name: str) -> dict[str, tuple[bool, bool]]:
+    """Return each service of snap ``name`` with whether it is enabled and active."""
+    try:
+        result = subprocess.run(
+            ["snap", "services", name],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = (getattr(exc, "stderr", "") or str(exc)).strip()
+        raise SnapError(f"Command snap services {name} failed: {detail}") from exc
+    out = {}
+    for line in result.stdout.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) >= 3:
+            out[fields[0]] = (fields[1] == "enabled", fields[2] == "active")
+    return out
+
+
 def install(name: str, channel: str) -> None:
     """Install (or refresh to) ``name`` at ``channel`` with a shared cohort.
 

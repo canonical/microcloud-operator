@@ -161,3 +161,20 @@ def test_ensure_snaps_installs_a_file_where_one_is_attached():
     install_file.assert_called_once_with("lxd", "6/stable", Path("/resources/lxd.snap"))
     install.assert_called_once_with("microcloud", "3/stable")
     assert [call.args[0] for call in hold.call_args_list] == ["lxd", "microcloud"]
+
+
+def test_services_parses_snap_services_output():
+    stdout = (
+        "Service         Startup   Current   Notes\n"
+        "microovn.bird   enabled   active    -\n"
+        "microovn.daemon disabled  inactive  -\n"
+    )
+    with patch("subprocess.run") as run:
+        run.return_value.stdout = stdout
+        assert snap.services("microovn") == {
+            "microovn.bird": (True, True),
+            "microovn.daemon": (False, False),
+        }
+
+    with patch("subprocess.run", side_effect=OSError("no snap")), pytest.raises(snap.SnapError):
+        snap.services("microovn")
