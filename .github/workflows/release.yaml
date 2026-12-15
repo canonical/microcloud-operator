@@ -19,10 +19,17 @@ jobs:
       contents: read
 
   release:
-    name: Release to Charmhub
+    name: Release ubuntu@${{ matrix.base }}:${{ matrix.arch }} to Charmhub
     needs: [ci]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      # Each packed charm is released by a job of its own.
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        base: ["24.04", "26.04"]
+        arch: ["amd64", "arm64"]
     permissions:
       # upload-charm creates a GitHub release and tag for each revision.
       contents: write
@@ -32,27 +39,26 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download packed charms
-        # Publish the exact artifacts CI packed and tested, rather than packing
+      - name: Download the packed charm
+        # Publish the exact artifact CI packed and tested, rather than packing
         # again and shipping bytes nothing tested.
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: microcloud-charm-*
-          merge-multiple: true
+          name: microcloud-charm-${{ matrix.base }}-${{ matrix.arch }}
 
-      - name: Collect charm paths
-        id: charms
+      - name: Find the charm file
+        id: charm
         run: |
           # nullglob so an unmatched glob expands to nothing rather than the
-          # literal pattern, letting the empty check below actually fire.
+          # literal pattern, letting the check below actually fire.
           shopt -s nullglob
           charms=(./*.charm)
-          if (( ${#charms[@]} == 0 )); then
-            echo "No charm artifacts were downloaded" >&2
+          if (( ${#charms[@]} != 1 )); then
+            echo "Expected one charm file in the artifact, found ${#charms[@]}" >&2
             exit 1
           fi
-          ls -l "${charms[@]}"
-          echo "paths=$(IFS=,; echo "${charms[*]}")" >> "${GITHUB_OUTPUT}"
+          ls -l "${charms[0]}"
+          echo "path=${charms[0]}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload and release
         # Pinned to the commit rather than 2.7.0: that tag still declares
@@ -63,7 +69,7 @@ jobs:
           credentials: ${{ secrets.CHARMHUB_TOKEN }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           channel: ${{ github.ref_name == 'main' && '3/edge' || '3/edge/eken' }}
-          built-charm-path: ${{ steps.charms.outputs.paths }}
+          built-charm-path: ${{ steps.charm.outputs.path }}
           charmcraft-channel: 4.x/stable
           # Only main revisions get a GitHub release, so dev builds never
           # become the repository's latest release.
