@@ -284,6 +284,15 @@ config:
       default: true
       description: Enable CephFS during cluster bootstrap.
 
+    ceph-rgw:
+      type: boolean
+      default: false
+      description: >
+        Run the Ceph RADOS Gateway (RGW) on every unit of this application.
+        Requires MicroCeph with placement-rgw and rgw-bind-address
+        (tentacle/candidate or later), and is only supported on the
+        orchestrator application.
+
     # ------------------------------------------------------------------
     # Storage options (apply to the "local"/"ceph" Juju storage volumes
     # declared under the top-level "storage:" key)

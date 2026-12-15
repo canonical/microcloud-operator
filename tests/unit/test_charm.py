@@ -21,6 +21,7 @@ _cos_agent_stub = ModuleType("charms.grafana_agent.v0.cos_agent")
 def _charm_stub():
     """Return a MicroCloudCharm stub that reconciles and reports problems as the charm does."""
     from charm import MicroCloudCharm
+    from rgw import Rgw
 
     stub = MagicMock(spec=MicroCloudCharm)
     stub.config = {}
@@ -35,6 +36,10 @@ def _charm_stub():
     stub._problem_status.side_effect = lambda problem: MicroCloudCharm._problem_status(
         stub, problem
     )
+    stub._rgw = MagicMock(spec=Rgw)
+    stub._rgw.enabled.return_value = False
+    stub._rgw.config_problem.return_value = None
+    stub._rgw.reconcile.return_value = None
     return stub
 
 
