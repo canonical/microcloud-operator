@@ -135,7 +135,9 @@ def build_preseed(inputs: PreseedInputs) -> dict:
 def _direct_storage(path: str, system: SystemEntry, *, encrypt: bool) -> dict:
     """Build a "systems[*].storage.local"/"...ceph[*]" entry for a device path."""
     entry: dict = {"path": path}
-    if system.storage_wipe:
+    # A name rather than a device path is a zpool the charm created, which
+    # LXD adopts and never wipes.
+    if system.storage_wipe and path.startswith("/"):
         entry["wipe"] = True
     if encrypt:
         entry["encrypt"] = True

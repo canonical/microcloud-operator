@@ -1,20 +1,23 @@
 # Copyright 2026 Canonical Ltd.
 # See LICENSE file for licensing details.
 
-"""Open this host's encrypted Ceph disks at boot with their keys from Vault.
+"""Open this host's encrypted storage at boot with its keys from Vault.
 
-The charm installs this script as /usr/lib/microcloud-storage-unlock/unlock.py
-next to vault_client.py and luks.py, and runs it from a systemd unit. It uses
-the Python standard library only.
+It opens each encrypted Ceph disk, and loads the key of the local zpool once
+LXD has imported it. The charm installs this script as
+/usr/lib/microcloud-storage-unlock/unlock.py next to vault_client.py, luks.py
+and zfs.py, and runs it from a systemd unit. It uses the Python standard
+library only.
 
 It reads its settings and the manifest of enrolled disks again on every
 attempt, so a new secret ID, CA or Vault URL reaches a service that is
 already retrying. It only ever reads keys: a new key could not open a disk
-that already has a header. It retries with backoff until every disk in the
-manifest is open, then exits. Nothing waits for it, so a Vault outage never
-holds up the boot. MicroCeph tries each OSD once when it starts and does not
-retry one whose disk is still closed, so the service restarts the OSDs after
-it opens a disk.
+that already has a header or a pool. It retries with backoff until every
+disk in the manifest is open and the pool's key is loaded, then exits.
+Nothing waits for it, so a Vault outage never holds up the boot. MicroCeph
+tries each OSD once when it starts and does not retry one whose disk is still
+closed, so the service restarts the OSDs after it opens a disk. LXD mounts the
+pool once its key is loaded.
 """
 
 import json
@@ -27,6 +30,7 @@ from pathlib import Path
 
 import luks
 import vault_client
+import zfs
 
 logger = logging.getLogger("microcloud-storage-unlock")
 
@@ -40,20 +44,30 @@ def unlock_once(
     client_factory: Callable[[str, str], vault_client.VaultClient] = vault_client.VaultClient,
     opened: list[str] | None = None,
 ) -> list[str]:
-    """Open every closed disk in the manifest. Returns why each one still is.
+    """Open everything in the manifest that is still locked. Returns why each one still is.
 
     Adds the UUID of each disk it opens to ``opened``.
     """
     config = json.loads((CONFIG_DIR / "config.json").read_text())
     manifest = json.loads((CONFIG_DIR / "manifest.json").read_text())
     closed = [uuid for uuid in manifest.get("luks", []) if not luks.is_open(uuid)]
-    if not closed:
-        return []
+    failures = []
+    local = False
+    if manifest.get("local"):
+        try:
+            # LXD imports the pool when it starts; until then there is no key to load.
+            if not zfs.pool_exists():
+                failures.append(f"zpool {zfs.POOL} not imported yet")
+            else:
+                local = zfs.key_unavailable()
+        except zfs.ZFSError as exc:
+            failures.append(str(exc))
+    if not closed and not local:
+        return failures
 
     client = client_factory(config["vault_url"], (CONFIG_DIR / "vault-ca.pem").read_text())
     client.login(config["role_id"], config["secret_id"])
 
-    failures = []
     for uuid in closed:
         path = f"{config['unit']}/luks/{uuid}"
         try:
@@ -73,6 +87,24 @@ def unlock_once(
             logger.info("Opened %s", luks.mapper_name(uuid))
             if opened is not None:
                 opened.append(uuid)
+
+    if local:
+        path = f"{config['unit']}/zfs/{zfs.POOL}"
+        try:
+            key = client.read_key(config["mount"], path, zfs.KEY_SIZE)
+            try:
+                zfs.load_key(key)
+            finally:
+                del key
+        except vault_client.VaultError as exc:
+            if exc.status == 404:
+                failures.append(f"key {config['mount']}/{path} missing from Vault")
+            else:
+                failures.append(str(exc))
+        except zfs.ZFSError as exc:
+            failures.append(f"{zfs.POOL}: {exc}")
+        else:
+            logger.info("Loaded the key of zpool %s", zfs.POOL)
     return failures
 
 
@@ -118,7 +150,7 @@ def run(
                 restart_pending = False
                 logger.info("Restarted %s", OSD_SERVICE)
         if not failures:
-            logger.info("All encrypted disks are open")
+            logger.info("All encrypted storage is open")
             return 0
         for failure in failures:
             logger.warning("%s; retrying in %ss", failure, delay)

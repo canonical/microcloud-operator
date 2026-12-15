@@ -322,9 +322,10 @@ config:
         How to encrypt disks attached via Juju storage: "none", "microceph"
         or "vault". With "microceph", MicroCeph encrypts Ceph disks with its
         own keys, and local storage stays unencrypted. With "vault", the
-        charm encrypts Ceph disks with LUKS2 and keeps their keys in Vault,
-        which needs the vault-kv relation; a unit with local storage blocks,
-        because the charm cannot encrypt it yet. Applies only to disks added
+        charm encrypts Ceph disks with LUKS2 and local storage with ZFS
+        native encryption, and keeps their keys in Vault. It needs Ubuntu
+        26.04, the vault-kv relation and, for local storage, an LXD channel
+        with the storage_zfs_encryption API extension. Applies only to disks added
         when a unit forms or joins the cluster, and to this application's
         disks only, including when it is a member application.
 

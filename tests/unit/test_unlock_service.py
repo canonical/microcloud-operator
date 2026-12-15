@@ -14,6 +14,7 @@ import vault
 from vault_client import VaultError
 
 KEY = bytes(range(128))
+ZFS_KEY = bytes(range(32))
 A, B = "aaaa-1111", "bbbb-2222"
 
 
@@ -57,6 +58,11 @@ class FakeClient:
             raise self.login_error
 
     def read_key(self, mount, path, size):
+        if path == "microcloud-0/zfs/local":
+            assert size == 32
+            if ZFS_KEY not in self.keys.values():
+                raise VaultError(f"No key at {mount}/{path}", 404)
+            return ZFS_KEY
         uuid = path.rsplit("/", 1)[1]
         assert path == f"microcloud-0/luks/{uuid}" and size == 128
         if uuid not in self.keys:
@@ -204,7 +210,12 @@ def test_install_copies_the_service_and_enables_it(tmp_path):
         patch("storage_unlock.subprocess.run") as run,
     ):
         storage_unlock.install()
-        assert sorted(p.name for p in lib.iterdir()) == ["luks.py", "unlock.py", "vault_client.py"]
+        assert sorted(p.name for p in lib.iterdir()) == [
+            "luks.py",
+            "unlock.py",
+            "vault_client.py",
+            "zfs.py",
+        ]
         assert (lib / "unlock.py").read_text() == Path(unlock_service.__file__).read_text()
         assert "ExecStart=/usr/bin/python3 -E -s" in unit.read_text()
         assert [c.args[0][1:] for c in run.call_args_list] == [
@@ -263,9 +274,81 @@ def test_service_module_uses_the_standard_library_and_its_neighbors_only():
         for node in ast.walk(tree)
         if isinstance(node, ast.ImportFrom) and node.module
     }
-    assert modules - sys.stdlib_module_names == {"luks", "vault_client"}
+    assert modules - sys.stdlib_module_names == {"luks", "vault_client", "zfs"}
     assert set(storage_unlock.FILES.values()) == {
         "unlock_service.py",
         "luks.py",
         "vault_client.py",
+        "zfs.py",
     }
+
+
+class _Pool:
+    """The local zpool on the fake host, and the mocked zfs calls."""
+
+    def __init__(self, exists=True, loaded=False):
+        self.exists = exists
+        self.loaded = loaded
+        self.keys = []
+
+
+@pytest.fixture
+def pool(config_dir):
+    (config_dir / "manifest.json").write_text(json.dumps({"luks": [], "local": True}))
+    state = _Pool()
+
+    def load_key(key):
+        state.keys.append(key)
+        state.loaded = True
+
+    with (
+        patch("unlock_service.zfs.pool_exists", side_effect=lambda: state.exists),
+        patch("unlock_service.zfs.key_unavailable", side_effect=lambda: not state.loaded),
+        patch("unlock_service.zfs.load_key", side_effect=load_key),
+    ):
+        yield state
+
+
+def test_loads_the_key_of_the_local_pool(pool, opened):
+    assert unlock_service.unlock_once(FakeClient(keys={"local": ZFS_KEY})) == []
+    assert pool.keys == [ZFS_KEY]
+
+
+def test_waits_for_lxd_to_import_the_pool(pool, opened):
+    pool.exists = False
+    client = FakeClient(login_error=AssertionError("must not log in"))
+    assert unlock_service.unlock_once(client) == ["zpool local not imported yet"]
+    assert pool.keys == []
+
+
+def test_a_loaded_pool_needs_no_vault(pool, opened):
+    pool.loaded = True
+    client = FakeClient(login_error=AssertionError("must not log in"))
+    assert unlock_service.unlock_once(client) == []
+
+
+def test_a_missing_pool_key_is_reported(pool, opened):
+    assert unlock_service.unlock_once(FakeClient(keys={})) == [
+        "key charm-microcloud-storage/microcloud-0/zfs/local missing from Vault"
+    ]
+    assert pool.keys == []
+
+
+def test_the_manifest_records_the_local_pool(config_dir):
+    assert storage_unlock.write_manifest(["u1"], local=True)
+    assert json.loads((config_dir / "manifest.json").read_text()) == {
+        "luks": ["u1"],
+        "local": True,
+    }
+    with (
+        patch("storage_unlock.luks.is_open", return_value=True),
+        patch("storage_unlock.zfs.pool_exists", return_value=True),
+        patch("storage_unlock.zfs.key_unavailable", return_value=True),
+    ):
+        assert storage_unlock.locked() == ["local"]
+    with (
+        patch("storage_unlock.luks.is_open", return_value=True),
+        patch("storage_unlock.zfs.pool_exists", return_value=True),
+        patch("storage_unlock.zfs.key_unavailable", return_value=False),
+    ):
+        assert storage_unlock.locked() == []

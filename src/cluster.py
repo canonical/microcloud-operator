@@ -36,6 +36,7 @@ _KEY_STORAGE_LOCAL_PATH = "microcloud-storage-local-path"
 _KEY_STORAGE_CEPH_PATHS = "microcloud-storage-ceph-paths"
 _KEY_STORAGE_WIPE = "microcloud-storage-wipe"
 _KEY_STORAGE_ENCRYPT = "microcloud-storage-encrypt"
+_KEY_STORAGE_ENCRYPTION = "microcloud-storage-encryption"
 _KEY_LOOPBACK_ADDRESSES = "microcloud-loopback-addresses"
 _KEY_READY = "microcloud-ready"
 _KEY_INITIALIZED = "microcloud-initialized"
@@ -69,6 +70,9 @@ class PeerSystem:
     storage_ceph_paths: list[str] = field(default_factory=list)
     storage_wipe: bool = False
     storage_encrypt: bool = False
+    # The storage-encryption mode the unit prepared its published storage
+    # for. Units of charms from before the option publish none.
+    storage_encryption: str = "none"
     # Network CIDR to this unit's address in it, for networks whose addresses sit on "lo".
     loopback_addresses: dict[str, str] = field(default_factory=dict)
     initialized: bool = False
@@ -134,6 +138,7 @@ def identity_fields(
     storage_encrypt: bool = False,
     loopback_addresses: dict[str, str] | None = None,
     initialized: bool = False,
+    storage_encryption: str = "none",
 ) -> dict[str, str]:
     """Return the databag fields that publish a unit's MicroCloud identity."""
     return {
@@ -145,6 +150,7 @@ def identity_fields(
         _KEY_STORAGE_CEPH_PATHS: json.dumps(storage_ceph_paths or []),
         _KEY_STORAGE_WIPE: "true" if storage_wipe else "false",
         _KEY_STORAGE_ENCRYPT: "true" if storage_encrypt else "false",
+        _KEY_STORAGE_ENCRYPTION: storage_encryption,
         _KEY_LOOPBACK_ADDRESSES: json.dumps(loopback_addresses or {}, sort_keys=True),
         # Whether this unit's own MicroCloud daemon is already clustered. The
         # leader reads this to tell a first bootstrap from growing an existing
@@ -178,6 +184,7 @@ def system_from_data(data: "ops.RelationDataContent | dict[str, str]") -> PeerSy
         storage_ceph_paths=storage_ceph_paths,
         storage_wipe=data.get(_KEY_STORAGE_WIPE) == "true",
         storage_encrypt=data.get(_KEY_STORAGE_ENCRYPT) == "true",
+        storage_encryption=data.get(_KEY_STORAGE_ENCRYPTION) or "none",
         loopback_addresses=loopback_addresses,
         initialized=data.get(_KEY_INITIALIZED) == "true",
     )
@@ -262,6 +269,7 @@ class ClusterCoordinator:
         storage_encrypt: bool = False,
         loopback_addresses: dict[str, str] | None = None,
         initialized: bool = False,
+        storage_encryption: str = "none",
     ) -> None:
         """Publish this unit's MicroCloud identity on the peer databag.
 
@@ -288,6 +296,7 @@ class ClusterCoordinator:
                 storage_encrypt=storage_encrypt,
                 loopback_addresses=loopback_addresses,
                 initialized=initialized,
+                storage_encryption=storage_encryption,
             )
         )
 

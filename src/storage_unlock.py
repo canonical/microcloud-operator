@@ -3,13 +3,15 @@
 
 """Install and drive the storage unlock service.
 
-The service (unlock_service.py) opens the unit's encrypted Ceph disks at
-boot. The charm copies it, with the modules it imports, out of the charm
-directory, so that a charm upgrade or removal never breaks a boot. The
-manifest lists the LUKS UUIDs the service opens.
+The service (unlock_service.py) opens the unit's encrypted Ceph disks and
+loads the key of its local pool at boot. The charm copies it, with the
+modules it imports, out of the charm directory, so that a charm upgrade or
+removal never breaks a boot. The manifest lists the LUKS UUIDs the service
+opens and whether the unit has an encrypted local pool.
 """
 
 import json
+import logging
 import os
 import subprocess
 import tempfile
@@ -17,6 +19,9 @@ from pathlib import Path
 
 import luks
 import vault
+import zfs
+
+logger = logging.getLogger(__name__)
 
 SERVICE = "microcloud-storage-unlock.service"
 LIB_DIR = Path("/usr/lib/microcloud-storage-unlock")
@@ -27,6 +32,7 @@ FILES = {
     "unlock.py": "unlock_service.py",
     "vault_client.py": "vault_client.py",
     "luks.py": "luks.py",
+    "zfs.py": "zfs.py",
 }
 
 UNIT = f"""\
@@ -109,23 +115,45 @@ def _manifest_file() -> Path:
     return vault.CONFIG_DIR / "manifest.json"
 
 
-def write_manifest(uuids: list[str]) -> bool:
-    """Record the LUKS UUIDs the service opens. True if they changed."""
-    content = json.dumps({"luks": sorted(uuids)}, indent=2) + "\n"
+def write_manifest(uuids: list[str], local: bool = False) -> bool:
+    """Record the LUKS UUIDs the service opens, and the local pool. True if they changed."""
+    content = json.dumps({"luks": sorted(uuids), "local": local}, indent=2) + "\n"
     try:
         return vault.write_private(_manifest_file(), content)
     except vault.VaultConfigError as exc:
         raise StorageUnlockError(str(exc)) from exc
 
 
+def _manifest() -> dict:
+    try:
+        manifest = json.loads(_manifest_file().read_text())
+    except (OSError, ValueError):
+        return {}
+    return manifest if isinstance(manifest, dict) else {}
+
+
+def has_manifest() -> bool:
+    """Return whether this unit enrolled any storage with the unlock service."""
+    return _manifest_file().exists()
+
+
 def enrolled() -> list[str]:
     """Return the LUKS UUIDs in the manifest."""
+    return list(_manifest().get("luks", []))
+
+
+def local_locked() -> bool:
+    """Return whether the enrolled local pool is imported with its key not loaded."""
+    if not _manifest().get("local"):
+        return False
     try:
-        return list(json.loads(_manifest_file().read_text()).get("luks", []))
-    except (OSError, ValueError):
-        return []
+        return zfs.pool_exists() and zfs.key_unavailable()
+    except zfs.ZFSError as exc:
+        logger.warning("Cannot read the key status of zpool %s: %s", zfs.POOL, exc)
+        return False
 
 
 def locked() -> list[str]:
-    """Return the enrolled LUKS UUIDs whose mapper is not open."""
-    return [uuid for uuid in enrolled() if not luks.is_open(uuid)]
+    """Return what the service still has to open: LUKS UUIDs, and the local pool."""
+    closed = [uuid for uuid in enrolled() if not luks.is_open(uuid)]
+    return closed + ([zfs.POOL] if local_locked() else [])

@@ -26,6 +26,9 @@ MODE_MICROCEPH = "microceph"
 MODE_VAULT = "vault"
 MODES = (MODE_NONE, MODE_MICROCEPH, MODE_VAULT)
 
+# The release whose kernel has the dm_crypt and ZFS modules vault mode needs.
+VAULT_RELEASE = "26.04"
+
 
 def uses_deprecated_option(config: Mapping[str, Any]) -> bool:
     """Return whether the deprecated "storage-encrypt" is set."""

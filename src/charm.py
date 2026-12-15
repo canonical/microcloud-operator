@@ -99,6 +99,8 @@ import storage_health
 import storage_unlock
 import vault
 import vault_client
+import zfs
+import zfs_encryption
 from cluster import (
     MODE_MEMBER,
     MODE_ORCHESTRATOR,
@@ -126,6 +128,14 @@ _MACHINE_TO_ARCH = {
     "armv7l": "armhf",
     "ppc64le": "ppc64el",
 }
+
+
+def host_release() -> str:
+    """Return the host's Ubuntu release, such as "26.04", or "" if it is unknown."""
+    try:
+        return platform.freedesktop_os_release().get("VERSION_ID", "")
+    except OSError:
+        return ""
 
 
 def host_architecture() -> str:
@@ -447,9 +457,15 @@ class MicroCloudCharm(ops.CharmBase):
             self.unit.status = self._problem_status(problem)
             return
 
-        # In vault mode, the LUKS mappers stand in for the disks.
-        storage_ceph_paths, problem = self._encrypted_ceph_paths(storage_ceph_paths, initialized)
+        # In vault mode, the LUKS mappers stand in for the Ceph disks, and the
+        # encrypted zpool's name for the local disk.
+        storage_local_path, storage_ceph_paths, problem = self._encrypted_storage(
+            self._storage_local_path(), storage_ceph_paths, initialized
+        )
         if problem:
+            if not initialized:
+                # What it published was for storage it can no longer offer.
+                self._withdraw_ready()
             self.unit.status = self._problem_status(problem)
             return
 
@@ -459,10 +475,11 @@ class MicroCloudCharm(ops.CharmBase):
             "address": self._network.bind_address(),
             "ovn_uplink_interface": ovn_uplink_interface,
             "ovn_underlay_ip": self._network.space_address("ovn-underlay"),
-            "storage_local_path": self._storage_local_path(),
+            "storage_local_path": storage_local_path,
             "storage_ceph_paths": storage_ceph_paths,
             "storage_wipe": bool(self.config.get("storage-wipe", True)),
             "storage_encrypt": encryption.encrypts_ceph(self.config),
+            "storage_encryption": encryption.resolve_mode(self.config)[0],
             "loopback_addresses": {
                 str(network): str(address) for network, address in addresses.items()
             },
@@ -1317,81 +1334,169 @@ class MicroCloudCharm(ops.CharmBase):
         notes = []
         if mode == encryption.MODE_MICROCEPH and self._storage_local_path():
             notes.append("local storage not encrypted")
-        enrolled = self._stored.storage_encryption_mode
+        enrolled = self._enrolled_mode()
         if enrolled and enrolled != mode:
             notes.append("storage encryption change applies to new units only")
         if enrolled == encryption.MODE_VAULT and self._vault.relation() is None:
             notes.append("Vault relation removed, boot unlock still configured")
         return notes
 
-    def _encrypted_ceph_paths(
-        self, paths: list[str], initialized: bool
-    ) -> tuple[list[str], str | None]:
-        """Return the paths to give MicroCloud for the Ceph disks in ``paths``.
+    def _enrolled_mode(self) -> str:
+        """Return the mode this unit's disks were enrolled with, "" before it joins.
 
-        In vault mode these are the LUKS mappers. Before the unit joins, this
-        encrypts and opens each disk. Once it has joined, it only reads each
-        disk's LUKS UUID, and starts the unlock service if a disk is closed.
-        Returns (paths, problem).
+        The unlock manifest is what the unit enrolled in vault mode, and
+        outlasts the charm's own state.
         """
-        if not paths or not snap.channel(self.config, "microceph"):
-            return paths, None
+        if storage_unlock.has_manifest():
+            return encryption.MODE_VAULT
+        return self._stored.storage_encryption_mode
+
+    def _encrypted_storage(
+        self, local: str, ceph: list[str], initialized: bool
+    ) -> tuple[str, list[str], str | None]:
+        """Return the local and Ceph paths to give MicroCloud for ``local`` and ``ceph``.
+
+        In vault mode these are the encrypted zpool's name and the LUKS
+        mappers. Before the unit joins, this checks every device, then
+        encrypts the Ceph disks and creates the pool. Once it has joined, it
+        only reads each disk's LUKS UUID, and starts the unlock service if
+        anything is still locked. Returns (local, ceph, problem).
+        """
+        if not snap.channel(self.config, "microceph"):
+            ceph_disks: list[str] = []
+        else:
+            ceph_disks = ceph
         if initialized:
-            if self._stored.storage_encryption_mode != encryption.MODE_VAULT:
-                return paths, None
-            return self._opened_ceph_paths(paths), None
+            if self._enrolled_mode() != encryption.MODE_VAULT:
+                return local, ceph, None
+            if storage_unlock.locked():
+                self._vault_notes.append("waiting for storage unlock")
+                try:
+                    storage_unlock.start()
+                except storage_unlock.StorageUnlockError as exc:
+                    logger.error("Cannot start the storage unlock service: %s", exc)
+            return (
+                zfs.POOL if local else "",
+                self._opened_ceph_paths(ceph_disks) if ceph_disks else ceph,
+                None,
+            )
 
         mode, _ = encryption.resolve_mode(self.config)
-        if mode != encryption.MODE_VAULT:
-            return paths, None
-        if self._storage_local_path():
-            return [], "storage-encryption=vault cannot encrypt local storage yet; detach it"
+        if mode != encryption.MODE_VAULT or not (local or ceph_disks):
+            return local, ceph, None
+        if host_release() != encryption.VAULT_RELEASE:
+            return "", [], f"storage-encryption=vault requires Ubuntu {encryption.VAULT_RELEASE}"
         if self._vault.relation() is None:
-            return [], "storage-encryption=vault requires the vault-kv relation"
-        if not shutil.which("cryptsetup"):
-            return [], "storage-encryption=vault requires cryptsetup"
+            return "", [], "storage-encryption=vault requires the vault-kv relation"
+        if ceph_disks and not shutil.which("cryptsetup"):
+            return "", [], "storage-encryption=vault requires cryptsetup"
+        if local:
+            problem = self._local_encryption_problem()
+            if problem:
+                return "", [], problem
 
         credentials = self._vault.credentials()
         if credentials is None:
-            return [], Transient("Waiting for Vault credentials")
+            return "", [], Transient("Waiting for Vault credentials")
         client = vault_client.VaultClient(credentials.url, credentials.ca_certificate)
         try:
             client.login(credentials.role_id, credentials.secret_id)
         except vault_client.VaultError as exc:
-            return [], Transient(f"Cannot reach Vault: {exc}")
+            return "", [], Transient(f"Cannot reach Vault: {exc}")
 
         try:
             storage_unlock.install()
             luks.protect_memory()
         except storage_unlock.StorageUnlockError as exc:
-            return [], str(exc)
+            return "", [], str(exc)
         except OSError as exc:
             logger.warning("Cannot lock memory before handling keys: %s", exc)
+
+        prefix = vault.key_prefix(self.unit.name)
+        wipe = bool(self.config.get("storage-wipe", True))
+
+        # Checked before the Ceph disks are enrolled: nothing is erased until
+        # every device has passed.
+        plan = None
+        if local:
+            plan, problem = zfs_encryption.check(
+                devices.stable_path(local), client, credentials.mount, prefix, wipe=wipe
+            )
+            if problem:
+                return "", [], problem
 
         def formatting(path: str) -> None:
             self.unit.status = ops.MaintenanceStatus(f"Encrypting {path}")
 
-        uuids, problem = ceph_encryption.enroll(
-            [devices.stable_path(path) for path in paths],
-            client,
-            credentials.mount,
-            vault.key_prefix(self.unit.name),
-            wipe=bool(self.config.get("storage-wipe", True)),
-            formatting=formatting,
-        )
-        if problem:
-            return [], problem
+        uuids: list[str] = []
+        if ceph_disks:
+            uuids, problem = ceph_encryption.enroll(
+                [devices.stable_path(path) for path in ceph_disks],
+                client,
+                credentials.mount,
+                prefix,
+                wipe=wipe,
+                formatting=formatting,
+            )
+            if problem:
+                return "", [], problem
+        if plan is not None:
+            if not plan.keep:
+                formatting(plan.device)
+            problem = zfs_encryption.enroll(plan, client, credentials.mount, prefix, wipe=wipe)
+            if problem:
+                return "", [], problem
 
-        # Before the mappers are published: the unit never offers a disk that
+        # Before the paths are published: the unit never offers storage that
         # its unlock service would not open at boot.
         try:
-            storage_unlock.write_manifest(uuids)
+            storage_unlock.write_manifest(uuids, local=plan is not None)
         except storage_unlock.StorageUnlockError as exc:
-            return [], str(exc)
-        return [luks.mapper_path(uuid) for uuid in uuids], None
+            return "", [], str(exc)
+        return (
+            zfs.POOL if plan is not None else "",
+            [luks.mapper_path(uuid) for uuid in uuids] if ceph_disks else ceph,
+            None,
+        )
+
+    def _local_encryption_problem(self) -> str | None:
+        """Return what keeps this unit from encrypting its local storage, or None.
+
+        LXD is otherwise installed after the unit publishes its identity, but
+        the pool is created before, with the LXD snap's ZFS tools, and only an
+        LXD with storage_zfs_encryption adopts it. A member application's
+        units install the channels its orchestrator published.
+        """
+        if self._is_orchestrator():
+            channels = self._install_channels()
+        else:
+            facts = self._relations.facts()
+            channels = facts.snap_channels if facts is not None else None
+        if channels is None:
+            return Transient("Waiting for the cluster's snap channels")
+        try:
+            snap.ensure_installed({"lxd": channels.get("lxd", "")}, self._snap_files())
+        except snap.SnapError as exc:
+            return f"Snap install: {exc}"
+        try:
+            _, extensions = lxd_cluster.server_version()
+        except lxd_cluster.LXDClusterUnavailableError as exc:
+            return Transient(f"Waiting for LXD: {exc}")
+        except lxd_cluster.LXDClusterError as exc:
+            return str(exc)
+        if zfs_encryption.EXTENSION not in extensions:
+            return (
+                f"LXD lacks {zfs_encryption.EXTENSION}; "
+                "set snap-channel-lxd to a channel that has it"
+            )
+        try:
+            zfs.tools_dir()
+        except zfs.ZFSError as exc:
+            return str(exc)
+        return None
 
     def _opened_ceph_paths(self, paths: list[str]) -> list[str]:
-        """Return the mapper of each enrolled disk in ``paths``, starting unlock if needed."""
+        """Return the mapper of each enrolled disk in ``paths``."""
         mappers = []
         for path in paths:
             try:
@@ -1400,13 +1505,6 @@ class MicroCloudCharm(ops.CharmBase):
                 logger.warning("Cannot read the LUKS header of %s: %s", path, exc)
                 uuid = None
             mappers.append(luks.mapper_path(uuid) if uuid else path)
-
-        if storage_unlock.locked():
-            self._vault_notes.append("waiting for storage unlock")
-            try:
-                storage_unlock.start()
-            except storage_unlock.StorageUnlockError as exc:
-                logger.error("Cannot start the storage unlock service: %s", exc)
         return mappers
 
     def _ensure_ceph_encryption(self, channels: dict[str, str]) -> str | None:

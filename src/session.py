@@ -48,6 +48,7 @@ from typing import Any
 
 import ops
 
+import encryption
 import microcloud
 import snap
 from cluster import ClusterCoordinator, JoinSession, PeerSystem
@@ -336,6 +337,11 @@ class JoinSessions:
         # Units already in the cluster have nothing left to get ready for,
         # and in a cluster formed outside Juju they never report ready.
         ready = bool(pending) and self._coordinator.all_ready(pending if initialized else None)
+        # A unit that has not caught up with a storage-encryption change still
+        # publishes storage prepared for the old mode.
+        mode, _ = encryption.resolve_mode(self._config)
+        if any(not system.initialized and system.storage_encryption != mode for system in pending):
+            ready = False
 
         # This application's own units are listed first. Member applications
         # wait for them only while they can be: not for a unit that is not
