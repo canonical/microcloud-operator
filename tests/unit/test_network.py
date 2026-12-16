@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 import ops
 import pytest
 
-from network import UnitNetwork
+from network import UnitNetwork, format_listen_address, parse_listen_ip
 
 
 def _network(*, config=None, binding=None):
@@ -322,3 +322,138 @@ class TestProvisionedAddresses:
         with _lo("fd2b:5d1a:7c93:3::5"):
             assert network.resolve_service_networks() is None
         assert network.space_address("ceph-public") == "fd2b:5d1a:7c93:3::5"
+
+
+class TestDPUAgentNetwork:
+    def test_unset_leaves_dpu_agent_address_empty(self):
+        network = _network(binding=_bound("10.22.2.10"))
+        with patch("network._interface_links") as links:
+            assert network.resolve_service_networks() is None
+        assert network.dpu_agent_address() == ""
+        links.assert_not_called()
+
+    def test_selects_single_ipv4_address_on_host_interface(self):
+        network = _network(config={"dpu-agent-network": "10.22.2.0/24"})
+        links = [
+            {
+                "ifname": "lo",
+                "addr_info": [
+                    {"family": "inet", "scope": "global", "local": "10.22.2.99", "prefixlen": 32}
+                ],
+            },
+            {
+                "ifname": "eno1",
+                "addr_info": [
+                    {"family": "inet", "scope": "global", "local": "10.22.2.10", "prefixlen": 24},
+                    {"family": "inet", "scope": "global", "local": "192.0.2.1", "prefixlen": 24},
+                ],
+            },
+        ]
+        with patch("network._interface_links", return_value=links) as mock_links:
+            assert network.resolve_service_networks() is None
+        mock_links.assert_called_once_with(4)
+        assert network.dpu_agent_address() == "10.22.2.10"
+
+    def test_selects_single_ipv6_address_on_host_interface(self):
+        network = _network(config={"dpu-agent-network": "fd2b:5d1a:7c93::/64"})
+        links = [
+            {
+                "ifname": "lo",
+                "addr_info": [
+                    {
+                        "family": "inet6",
+                        "scope": "global",
+                        "local": "fd2b:5d1a:7c93::99",
+                        "prefixlen": 128,
+                    }
+                ],
+            },
+            {
+                "ifname": "bond0",
+                "addr_info": [
+                    {
+                        "family": "inet6",
+                        "scope": "global",
+                        "local": "fd2b:5d1a:7c93::10",
+                        "prefixlen": 64,
+                    },
+                    {
+                        "family": "inet6",
+                        "scope": "link",
+                        "local": "fe80::1",
+                        "prefixlen": 64,
+                    },
+                ],
+            },
+        ]
+        with patch("network._interface_links", return_value=links) as mock_links:
+            assert network.resolve_service_networks() is None
+        mock_links.assert_called_once_with(6)
+        assert network.dpu_agent_address() == "fd2b:5d1a:7c93::10"
+
+    @pytest.mark.parametrize(
+        "value",
+        ["10.22.2.10", "10.22.2.10/24", "fd2b:5d1a:7c93::1/64", "not-a-cidr"],
+    )
+    def test_rejects_invalid_cidr(self, value):
+        network = _network(config={"dpu-agent-network": value})
+        problem = network.resolve_service_networks()
+        assert problem == f"dpu-agent-network: {value!r} is not a valid IPv4 or IPv6 CIDR"
+        assert network.dpu_agent_address() == ""
+
+    def test_blocks_when_zero_or_multiple_addresses_match(self):
+        network = _network(config={"dpu-agent-network": "10.22.2.0/24"})
+        with patch("network._interface_links", return_value=[]):
+            assert "found 0" in network.resolve_service_networks()
+        assert network.dpu_agent_address() == ""
+
+        links = [
+            {
+                "ifname": "eno1",
+                "addr_info": [
+                    {"family": "inet", "scope": "global", "local": "10.22.2.10", "prefixlen": 24},
+                    {"family": "inet", "scope": "global", "local": "10.22.2.11", "prefixlen": 24},
+                ],
+            }
+        ]
+        with patch("network._interface_links", return_value=links):
+            assert "found 2" in network.resolve_service_networks()
+        assert network.dpu_agent_address() == ""
+
+    def test_blocks_when_address_is_tentative(self):
+        network = _network(config={"dpu-agent-network": "fd2b:5d1a:7c93::/64"})
+        links = [
+            {
+                "ifname": "bond0",
+                "addr_info": [
+                    {
+                        "family": "inet6",
+                        "scope": "global",
+                        "local": "fd2b:5d1a:7c93::10",
+                        "prefixlen": 64,
+                        "tentative": True,
+                    }
+                ],
+            }
+        ]
+        with patch("network._interface_links", return_value=links):
+            assert "not ready" in network.resolve_service_networks()
+
+    def test_format_listen_address(self):
+        assert format_listen_address("10.22.2.10", 8443) == "10.22.2.10:8443"
+        assert format_listen_address("fd2b:5d1a:7c93::10", 8443) == "[fd2b:5d1a:7c93::10]:8443"
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("10.22.2.10:8443", "10.22.2.10"),
+            ("10.22.2.10", "10.22.2.10"),
+            ("[fd2b:5d1a:7c93::10]:8443", "fd2b:5d1a:7c93::10"),
+            ("[fd2b:0000::0010]", "fd2b::10"),
+            ("fd2b:5d1a:7c93::10", "fd2b:5d1a:7c93::10"),
+            ("", ""),
+            ("host.example.com:8443", ""),
+        ],
+    )
+    def test_parse_listen_ip(self, raw, expected):
+        assert parse_listen_ip(raw) == expected

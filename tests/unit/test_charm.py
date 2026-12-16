@@ -31,6 +31,8 @@ def _charm_stub():
     stub._ovn_access.before_formation.return_value = None
     stub._ovn_access.reconcile.return_value = None
     stub._stored.transient_since = 0.0
+    stub._stored.dpu_agent_address = ""
+    stub._reconcile_dpu_agent_address.return_value = None
     stub._reconcile_unit.side_effect = lambda: MicroCloudCharm._reconcile_unit(stub)
     stub._problem_status.side_effect = lambda problem: MicroCloudCharm._problem_status(
         stub, problem
@@ -1778,12 +1780,13 @@ class TestClusteredReconcile:
     def test_dpu_reconcile_runs_before_ovn_access(self):
         stub = self._stub()
         order = []
+        stub._reconcile_dpu_agent_address.side_effect = lambda: order.append("dpu_agent_address")
         stub._reconcile_dpus.side_effect = lambda: order.append("dpus")
         stub._ovn_access.reconcile.side_effect = lambda: order.append("ovn")
 
         self._reconcile(stub)
 
-        assert order == ["dpus", "ovn"]
+        assert order == ["dpu_agent_address", "dpus", "ovn"]
 
     def test_transient_ovn_wait_does_not_hide_blocking_problem(self):
         stub = self._stub()
@@ -2502,6 +2505,8 @@ class TestDPUs:
         stub._dpus = MagicMock(spec=DPURelation)
         stub._network = MagicMock(spec=UnitNetwork)
         stub._network.bind_address.return_value = "fd2b:5d1a:7c93:101::10"
+        stub._network.dpu_agent_address.return_value = ""
+        stub._stored.dpu_agent_address = ""
         return stub
 
     def test_pairs_dpus_with_the_provisioned_cluster_address(self):
@@ -2523,15 +2528,174 @@ class TestDPUs:
         }
         with patch("loopback._run", return_value=json.dumps([lo])):
             assert stub._network.resolve_service_networks() is None
-        with patch.object(lxd_cluster, "own_name", return_value="node-1"):
+        with (
+            patch.object(lxd_cluster, "own_name", return_value="node-1"),
+            patch.object(lxd_cluster, "server_config", return_value={}),
+        ):
             assert MicroCloudCharm._reconcile_dpus(stub) is None
         stub._dpus.reconcile.assert_called_once_with("node-1", address)
+
+    def test_pairs_dpus_with_dpu_agent_network_address_when_configured(self):
+        from charm import MicroCloudCharm
+
+        stub = self._stub()
+        stub._network.dpu_agent_address.return_value = "10.22.2.10"
+        with (
+            patch.object(lxd_cluster, "own_name", return_value="node-1"),
+            patch.object(
+                lxd_cluster,
+                "server_config",
+                return_value={lxd_cluster.DPU_AGENT_ADDRESS_KEY: "10.22.2.10:8443"},
+            ),
+        ):
+            assert MicroCloudCharm._reconcile_dpus(stub) is None
+        stub._dpus.reconcile.assert_called_once_with("node-1", "10.22.2.10")
+
+    @pytest.mark.parametrize(
+        ("lxd_value", "expected_ip"),
+        [("10.22.2.99:9443", "10.22.2.99"), ("[fd00:cafe::99]:8443", "fd00:cafe::99")],
+    )
+    def test_publishes_effective_lxd_dpu_agent_address_when_option_is_unset(
+        self, lxd_value, expected_ip
+    ):
+        from charm import MicroCloudCharm
+
+        stub = self._stub()
+        with (
+            patch.object(lxd_cluster, "own_name", return_value="node-1"),
+            patch.object(
+                lxd_cluster,
+                "server_config",
+                return_value={lxd_cluster.DPU_AGENT_ADDRESS_KEY: lxd_value},
+            ),
+        ):
+            assert MicroCloudCharm._reconcile_dpus(stub) is None
+        stub._dpus.reconcile.assert_called_once_with("node-1", expected_ip)
 
     def test_an_lxd_error_does_not_block_the_unit(self):
         from charm import MicroCloudCharm
 
         stub = self._stub()
         stub._dpus.reconcile.side_effect = lxd_cluster.LXDClusterError("Not Found")
-        with patch.object(lxd_cluster, "own_name", return_value="node-1"):
+        with (
+            patch.object(lxd_cluster, "own_name", return_value="node-1"),
+            patch.object(lxd_cluster, "server_config", return_value={}),
+        ):
             assert MicroCloudCharm._reconcile_dpus(stub) is None
         assert stub._dpu_notes == ["cannot pair DPUs; see juju debug-log"]
+
+    @pytest.mark.parametrize(
+        ("ip", "expected"),
+        [("10.22.2.10", "10.22.2.10:8443"), ("fd2b:5d1a:7c93::10", "[fd2b:5d1a:7c93::10]:8443")],
+    )
+    def test_sets_core_dpu_agent_address_on_lxd(self, ip, expected):
+        from charm import MicroCloudCharm
+
+        stub = self._stub()
+        stub._network.dpu_agent_address.return_value = ip
+        with (
+            patch.object(
+                lxd_cluster,
+                "server_version",
+                return_value=("6.7", {lxd_cluster.DPU_AGENT_ADDRESS_EXTENSION}),
+            ),
+            patch.object(lxd_cluster, "server_config", return_value={}),
+            patch.object(lxd_cluster, "update_server_config") as update,
+        ):
+            assert MicroCloudCharm._reconcile_dpu_agent_address(stub) is None
+        update.assert_called_once_with({lxd_cluster.DPU_AGENT_ADDRESS_KEY: expected})
+        assert stub._stored.dpu_agent_address == expected
+
+    def test_core_dpu_agent_address_is_idempotent(self):
+        from charm import MicroCloudCharm
+
+        stub = self._stub()
+        stub._network.dpu_agent_address.return_value = "10.22.2.10"
+        with (
+            patch.object(
+                lxd_cluster,
+                "server_version",
+                return_value=("6.7", {lxd_cluster.DPU_AGENT_ADDRESS_EXTENSION}),
+            ),
+            patch.object(
+                lxd_cluster,
+                "server_config",
+                return_value={lxd_cluster.DPU_AGENT_ADDRESS_KEY: "10.22.2.10:8443"},
+            ),
+            patch.object(lxd_cluster, "update_server_config") as update,
+        ):
+            assert MicroCloudCharm._reconcile_dpu_agent_address(stub) is None
+        update.assert_not_called()
+
+    def test_blocks_when_lxd_lacks_core_dpu_agent_address_extension(self):
+        from charm import MicroCloudCharm
+
+        stub = self._stub()
+        stub._network.dpu_agent_address.return_value = "10.22.2.10"
+        with (
+            patch.object(lxd_cluster, "server_version", return_value=("6.7", set())),
+            patch.object(lxd_cluster, "update_server_config") as update,
+        ):
+            problem = MicroCloudCharm._reconcile_dpu_agent_address(stub)
+        assert problem is not None
+        assert lxd_cluster.DPU_AGENT_ADDRESS_KEY in problem
+        update.assert_not_called()
+
+    def test_unsets_core_dpu_agent_address_only_if_charm_applied_it(self):
+        from charm import MicroCloudCharm
+
+        stub = self._stub()
+        stub._stored.dpu_agent_address = "10.22.2.10:8443"
+        with (
+            patch.object(
+                lxd_cluster,
+                "server_config",
+                return_value={lxd_cluster.DPU_AGENT_ADDRESS_KEY: "10.22.2.10:8443"},
+            ),
+            patch.object(lxd_cluster, "update_server_config") as update,
+        ):
+            assert MicroCloudCharm._reconcile_dpu_agent_address(stub) is None
+        update.assert_called_once_with({lxd_cluster.DPU_AGENT_ADDRESS_KEY: ""})
+        assert stub._stored.dpu_agent_address == ""
+
+        # A manual operator override is left alone when clearing the option.
+        stub._stored.dpu_agent_address = "10.22.2.10:8443"
+        with (
+            patch.object(
+                lxd_cluster,
+                "server_config",
+                return_value={lxd_cluster.DPU_AGENT_ADDRESS_KEY: "10.22.2.99:9443"},
+            ),
+            patch.object(lxd_cluster, "update_server_config") as update,
+        ):
+            assert MicroCloudCharm._reconcile_dpu_agent_address(stub) is None
+        update.assert_not_called()
+        assert stub._stored.dpu_agent_address == ""
+
+    def test_unset_option_with_no_prior_value_does_not_call_lxd(self):
+        from charm import MicroCloudCharm
+
+        stub = self._stub()
+        with (
+            patch.object(lxd_cluster, "server_version") as version,
+            patch.object(lxd_cluster, "server_config") as config,
+            patch.object(lxd_cluster, "update_server_config") as update,
+        ):
+            assert MicroCloudCharm._reconcile_dpu_agent_address(stub) is None
+        version.assert_not_called()
+        config.assert_not_called()
+        update.assert_not_called()
+
+    def test_lxd_unavailable_returns_transient(self):
+        from charm import MicroCloudCharm
+        from problems import Transient
+
+        stub = self._stub()
+        stub._network.dpu_agent_address.return_value = "10.22.2.10"
+        with patch.object(
+            lxd_cluster,
+            "server_version",
+            side_effect=lxd_cluster.LXDClusterUnavailableError("timeout"),
+        ):
+            problem = MicroCloudCharm._reconcile_dpu_agent_address(stub)
+        assert isinstance(problem, Transient)

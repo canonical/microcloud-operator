@@ -4,6 +4,8 @@
 """This unit's network: addresses and subnets from Juju space bindings or config, and its OVN uplink."""
 
 import ipaddress
+import json
+import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -22,11 +24,86 @@ NETWORK_OPTIONS = {
     "ovn-underlay": "ovn-underlay-network",
 }
 
+DPU_AGENT_NETWORK_OPTION = "dpu-agent-network"
+
 # Spaces whose option may also be a /56 pool. The host's own addresses use
 # the pool's first /64, its slot 0; the other 255 /64s are left for per-OSD
 # addresses.
 POOL_BINDINGS = frozenset({"ceph-public", "ceph-internal"})
 POOL_PREFIXLEN = 56
+
+
+class NetworkError(Exception):
+    """Raised when the machine's interface addresses cannot be read or used."""
+
+
+def _interface_links(version: int) -> list[dict]:
+    """Read global IPv4 or IPv6 addresses from iproute2."""
+    flag = "-4" if version == 4 else "-6"
+    command = ("ip", "-json", flag, "address", "show", "scope", "global")
+    try:
+        stdout = subprocess.run(
+            command, capture_output=True, check=True, text=True, timeout=30
+        ).stdout
+    except subprocess.CalledProcessError as exc:
+        raise NetworkError(f"{' '.join(command)}: {exc.stderr.strip()}") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise NetworkError(f"{' '.join(command)}: {exc}") from exc
+    try:
+        return json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise NetworkError(f"ip address show: {exc}") from exc
+
+
+def select_interface_address(
+    network: ipaddress.IPv4Network | ipaddress.IPv6Network,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Select exactly one global address in ``network`` on a non-loopback host interface."""
+    family = "inet" if network.version == 4 else "inet6"
+    found: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for link in _interface_links(network.version):
+        ifname = link.get("ifname", "")
+        if ifname == "lo":
+            continue
+        for info in link.get("addr_info", []):
+            if info.get("family") != family or info.get("scope") != "global":
+                continue
+            address = ipaddress.ip_address(info["local"])
+            if address in network:
+                if info.get("tentative") or info.get("dadfailed"):
+                    raise NetworkError(f"{address} on {ifname} is not ready")
+                found.append(address)
+    if len(found) != 1:
+        raise NetworkError(
+            f"Expected one global address in {network} on a host interface, found {len(found)}"
+        )
+    return found[0]
+
+
+def format_listen_address(address: str, port: int) -> str:
+    """Format an IP address and port as a canonical LXD listen address."""
+    parsed = ipaddress.ip_address(address)
+    host = f"[{parsed}]" if parsed.version == 6 else str(parsed)
+    return f"{host}:{port}"
+
+
+def parse_listen_ip(address: str) -> str:
+    """Return the canonical bare IP from a LXD listen address, or "" if empty or not an IP."""
+    raw = address.strip()
+    if not raw:
+        return ""
+    host = raw
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1:
+            return ""
+        host = raw[1:end]
+    elif raw.count(":") == 1:
+        host, _ = raw.split(":", 1)
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        return ""
 
 
 def per_host_value(raw: str, option: str) -> tuple[str, str | None]:
@@ -69,6 +146,7 @@ class UnitNetwork:
         self._model = model
         self._config = config
         self._selected: dict[ipaddress.IPv6Network, ipaddress.IPv6Address] = {}
+        self._dpu_agent_address: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
 
     def bind_address(self) -> str:
         """Return the MicroCloud session address for this unit."""
@@ -129,6 +207,18 @@ class UnitNetwork:
             return None
         return network
 
+    def configured_dpu_agent_network(
+        self,
+    ) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+        """Return the IPv4 or IPv6 subnet configured for DPU agent communication, or None."""
+        raw = str(self._config.get(DPU_AGENT_NETWORK_OPTION, "")).strip()
+        if not raw or "/" not in raw:
+            return None
+        try:
+            return ipaddress.ip_network(raw, strict=True)
+        except ValueError:
+            return None
+
     def resolve_service_networks(self) -> str | None:
         """Return a problem if a space's network option cannot be used.
 
@@ -136,6 +226,7 @@ class UnitNetwork:
         address does not participate in their selection.
         """
         self._selected = {}
+        self._dpu_agent_address = None
         networks = []
         for binding_name, option in NETWORK_OPTIONS.items():
             raw = str(self._config.get(option, "")).strip()
@@ -151,7 +242,21 @@ class UnitNetwork:
             self._selected = loopback.select_provisioned(networks)
         except loopback.LoopbackError as exc:
             return str(exc)
+
+        raw_dpu = str(self._config.get(DPU_AGENT_NETWORK_OPTION, "")).strip()
+        if raw_dpu:
+            dpu_network = self.configured_dpu_agent_network()
+            if dpu_network is None:
+                return f"{DPU_AGENT_NETWORK_OPTION}: {raw_dpu!r} is not a valid IPv4 or IPv6 CIDR"
+            try:
+                self._dpu_agent_address = select_interface_address(dpu_network)
+            except NetworkError as exc:
+                return str(exc)
         return None
+
+    def dpu_agent_address(self) -> str:
+        """Return this unit's resolved host IP for DPU agent communication, or "" if unset."""
+        return str(self._dpu_agent_address) if self._dpu_agent_address is not None else ""
 
     def space_address(self, binding_name: str) -> str:
         """Return this unit's address in the given space, if any.
