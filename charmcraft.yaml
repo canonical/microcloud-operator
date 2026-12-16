@@ -137,7 +137,8 @@ provides:
     interface: microcloud_cluster
     optional: true
   # The DPUs in this unit's host, each a microcloud-dpu unit. The DPU agents
-  # accept LXD only from this unit's selected cluster address.
+  # accept LXD only from this unit's DPU agent address (from dpu-agent-network
+  # when configured, or its selected cluster address otherwise).
   dpus:
     interface: lxd_dpu
     optional: true
@@ -405,6 +406,23 @@ config:
         IPv6 /64 of the OVN underlay network. When set, it replaces the
         "ovn-underlay" binding, as "ceph-public-network" does for the public
         network.
+
+    # ------------------------------------------------------------------
+    # DPU agent pairing (used when DPUs communicate with LXD over a
+    # dedicated network such as OAM rather than the cluster network)
+    # ------------------------------------------------------------------
+    dpu-agent-network:
+      type: string
+      default: ""
+      description: >
+        IPv4 or IPv6 subnet in CIDR notation (e.g. "10.22.2.0/24" or
+        "fd2b:5d1a:7c93::/64") containing this host's address for LXD DPU
+        agent communication (typically the OAM subnet). When set, each unit
+        selects its provisioned global non-loopback address in this subnet,
+        configures LXD's per-member "core.dpu_agent_address" listener on it,
+        and publishes it to related "microcloud-dpu" units. Requires an LXD
+        build with the "core_dpu_agent_address" API extension. When empty,
+        DPU agents pair over the unit's cluster address.
 
     # ------------------------------------------------------------------
     # Observability options (used only when cos-agent is related)
