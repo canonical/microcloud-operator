@@ -418,7 +418,7 @@ config:
         IPv4 or IPv6 subnet in CIDR notation (e.g. "10.22.2.0/24" or
         "fd2b:5d1a:7c93::/64") containing this host's address for LXD DPU
         agent communication (typically the OAM subnet). When set, each unit
-        selects its provisioned global non-loopback address in this subnet,
+        selects its provisioned global address in this subnet,
         configures LXD's per-member "core.dpu_agent_address" listener on it,
         and publishes it to related "microcloud-dpu" units. Requires an LXD
         build with the "core_dpu_agent_address" API extension. When empty,

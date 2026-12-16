@@ -58,13 +58,11 @@ def _interface_links(version: int) -> list[dict]:
 def select_interface_address(
     network: ipaddress.IPv4Network | ipaddress.IPv6Network,
 ) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
-    """Select exactly one global address in ``network`` on a non-loopback host interface."""
+    """Select exactly one global address in ``network`` on any host interface."""
     family = "inet" if network.version == 4 else "inet6"
     found: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
     for link in _interface_links(network.version):
         ifname = link.get("ifname", "")
-        if ifname == "lo":
-            continue
         for info in link.get("addr_info", []):
             if info.get("family") != family or info.get("scope") != "global":
                 continue

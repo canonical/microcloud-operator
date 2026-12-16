@@ -132,7 +132,7 @@ Replace a failure domain's last member before removing it. The leader only check
 
 The [`microcloud-dpu`](https://github.com/canonical/microcloud-dpu-operator) charm runs the LXD DPU agent on each BlueField DPU of a host. Relate it on the `dpus` endpoint.
 
-By default, LXD gives each DPU the host's cluster address in its join token (from `microcloud-internal-network` when configured, or the `cluster` binding), and the agent accepts LXD from that address only. To pair DPU agents over a dedicated network such as OAM instead, set `dpu-agent-network` to that subnet's IPv4 or IPv6 CIDR (e.g. `10.22.2.0/24` or `fd2b:5d1a:7c93::/64`). Each unit then selects its provisioned global non-loopback host IP in that subnet, configures LXD's per-member `core.dpu_agent_address` listener on it (port `8443`), and publishes that IP to related `microcloud-dpu` units. This requires an LXD build with the `core_dpu_agent_address` API extension.
+By default, LXD gives each DPU the host's cluster address in its join token (from `microcloud-internal-network` when configured, or the `cluster` binding), and the agent accepts LXD from that address only. To pair DPU agents over a dedicated network such as OAM instead, set `dpu-agent-network` to that subnet's IPv4 or IPv6 CIDR (e.g. `10.22.2.0/24` or `fd2b:5d1a:7c93::/64`). Each unit then selects its provisioned global host IP in that subnet, configures LXD's per-member `core.dpu_agent_address` listener on it (port `8443`), and publishes that IP to related `microcloud-dpu` units. This requires an LXD build with the `core_dpu_agent_address` API extension.
 
 With Juju-managed networks, bind both charms to the matching space as shown below.
 
