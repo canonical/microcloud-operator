@@ -26,8 +26,17 @@ provides:
 _CLUSTER = "fd2b:5d1a:7c93:101::10"
 
 
-def _token(name="node-1-dpu-0", expires_at="2026-12-10T18:00:00.123456789Z"):
-    data = {"client_name": name, "secret": "s3cr3t", "expires_at": expires_at}
+def _token(
+    name="node-1-dpu-0",
+    expires_at="2026-12-10T18:00:00.123456789Z",
+    address=f"[{_CLUSTER}]:8443",
+):
+    data = {
+        "client_name": name,
+        "secret": "s3cr3t",
+        "expires_at": expires_at,
+        "addresses": [address],
+    }
     return base64.b64encode(json.dumps(data).encode()).decode()
 
 
@@ -39,6 +48,7 @@ class FakeLXD:
         self.issued: list[str] = []
         self.removed: list[str] = []
         self.conflicts: set[str] = set()
+        self.token_address: str = f"[{_CLUSTER}]:8443"
 
     def trust(self, name, member="node-1", reachable=True):
         self.constituents.append(
@@ -53,7 +63,7 @@ class FakeLXD:
         if name in self.conflicts:
             raise lxd_cluster.ConstituentConflictError(f'A constituent named "{name}" exists')
         self.issued.append(name)
-        return _token(name)
+        return _token(name, address=self.token_address)
 
 
 @pytest.fixture
@@ -168,6 +178,39 @@ def test_a_pending_token_is_not_issued_again(harness, lxd):
 
     assert lxd.issued == ["node-1-dpu-0"]
     assert list(_tokens(harness, rel_id)) == ["microcloud-dpu/0"]
+
+
+def test_a_pending_token_is_revoked_and_reissued_when_pairing_address_changes(harness, lxd):
+    rel_id = _relate(harness, _dpu())
+    dpus = DPURelation(harness.charm)
+    dpus.reconcile("node-1", _CLUSTER)
+    old_secret_id = _tokens(harness, rel_id)["microcloud-dpu/0"]
+
+    lxd.token_address = "10.22.2.10:8443"
+    dpus.reconcile("node-1", "10.22.2.10")
+
+    assert lxd.removed == ["node-1-dpu-0"]
+    assert lxd.issued == ["node-1-dpu-0", "node-1-dpu-0"]
+    new_secret_id = _tokens(harness, rel_id)["microcloud-dpu/0"]
+    assert new_secret_id != old_secret_id
+    with pytest.raises(ops.SecretNotFoundError):
+        harness.model.get_secret(id=old_secret_id).get_content()
+    new_token = harness.model.get_secret(id=new_secret_id).get_content(refresh=True)["token"]
+    assert lxd_cluster.token_addresses(new_token) == ["10.22.2.10:8443"]
+    assert _local(harness, rel_id)["cluster-address"] == "10.22.2.10"
+
+
+def test_changing_pairing_address_does_not_remove_an_already_trusted_constituent(harness, lxd):
+    _relate(harness, _dpu())
+    dpus = DPURelation(harness.charm)
+    dpus.reconcile("node-1", _CLUSTER)
+    lxd.trust("node-1-dpu-0")
+
+    lxd.token_address = "10.22.2.10:8443"
+    dpus.reconcile("node-1", "10.22.2.10")
+
+    assert lxd.removed == []
+    assert lxd.issued == ["node-1-dpu-0"]
 
 
 def test_a_joined_dpu_has_its_secret_removed(harness, lxd):

@@ -14,9 +14,11 @@ member it belongs to), ``address`` (its agent's address) and, once it has
 joined, ``joined``.
 
 Each MicroCloud unit publishes ``member`` (its LXD member name),
-``cluster-address`` (its selected cluster address, which LXD
-advertises in join tokens and the DPU agents accept LXD from) and ``tokens``: a JSON object that maps each DPU unit
-waiting to join to the ID of a secret holding its join token.
+``cluster-address`` (the host IP that LXD advertises in join tokens and that
+the DPU agents accept LXD from — the host's IP in ``dpu-agent-network`` when
+configured, or its selected cluster address otherwise) and ``tokens``: a JSON
+object that maps each DPU unit waiting to join to the ID of a secret holding
+its join token.
 
 The DPU application publishes ``ovn-northbound``, ``ovn-southbound`` and
 ``ovn-client``, the ID of a secret with the CA and client credentials.
@@ -39,6 +41,7 @@ import ops
 
 import lxd_cluster
 from cluster import readable
+from network import parse_listen_ip
 
 logger = logging.getLogger(__name__)
 
@@ -223,7 +226,14 @@ class DPURelation(ops.Object):
             if dpu.name in stale:
                 continue
             try:
-                self._pair(relation, dpu, owned, tokens[relation.id], existing.get(dpu.name))
+                self._pair(
+                    relation,
+                    dpu,
+                    owned,
+                    tokens[relation.id],
+                    existing.get(dpu.name),
+                    cluster_address,
+                )
             except lxd_cluster.LXDClusterError as exc:
                 logger.error("Cannot pair %s: %s", dpu.name, exc)
                 self._notes.append(f"cannot pair DPU {dpu.name}")
@@ -245,6 +255,7 @@ class DPURelation(ops.Object):
         owned: dict[str, str],
         tokens: dict[str, str],
         constituent: lxd_cluster.Constituent | None,
+        cluster_address: str,
     ) -> None:
         """Move one DPU on towards trusted, updating ``owned`` and ``tokens`` in place."""
         unit = dpu.unit.name
@@ -260,7 +271,18 @@ class DPURelation(ops.Object):
             if constituent is not None and constituent.trusted and dpu.joined:
                 self._remove_secret(pending)
                 del tokens[unit]
-            return
+                return
+            if constituent is None and not self._token_matches_address(pending, cluster_address):
+                logger.info(
+                    "Revoking stale join token for %s; pairing address is now %s",
+                    dpu.name,
+                    cluster_address,
+                )
+                self._remove_constituent(dpu.name)
+                self._remove_secret(pending)
+                del tokens[unit]
+            else:
+                return
 
         if constituent is not None:
             if dpu.joined:
@@ -362,6 +384,26 @@ class DPURelation(ops.Object):
     def _remove_constituent(name: str) -> None:
         logger.info("Removing constituent %s", name)
         lxd_cluster.remove_constituent(name)
+
+    def _token_matches_address(self, secret_id: str, address: str) -> bool:
+        """Return True if the pending token in ``secret_id`` advertises ``address``."""
+        target = parse_listen_ip(address)
+        if not target:
+            return True
+        try:
+            secret = self._charm.model.get_secret(id=secret_id)
+            token = secret.get_content(refresh=True).get(_TOKEN_FIELD, "")
+        except ops.SecretNotFoundError:
+            return False
+        except ops.ModelError:
+            return True
+        if not token:
+            return False
+        try:
+            token_ips = {parse_listen_ip(addr) for addr in lxd_cluster.token_addresses(token)}
+        except lxd_cluster.LXDClusterError:
+            return False
+        return target in token_ips
 
     def _remove_secret(self, secret_id: str) -> None:
         with contextlib.suppress(ops.SecretNotFoundError):

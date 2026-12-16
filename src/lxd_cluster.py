@@ -29,6 +29,10 @@ CONTROL_PLANE_EXTENSION = "clustering_control_plane"
 # hold the role, counting offline ones.
 CONTROL_PLANE_MIN_HOLDERS = 3
 
+DPU_AGENT_ADDRESS_KEY = "core.dpu_agent_address"
+DPU_AGENT_ADDRESS_EXTENSION = "core_dpu_agent_address"
+DPU_AGENT_DEFAULT_PORT = 8443
+
 
 class LXDClusterError(Exception):
     """Raised when an LXD cluster API call fails."""
@@ -387,3 +391,14 @@ def token_expiry(token: str) -> datetime:
         return datetime.fromisoformat(expires_at)
     except ValueError as exc:
         raise LXDClusterError("Cannot read the join token's expiry") from exc
+
+
+def token_addresses(token: str) -> list[str]:
+    """Return the addresses embedded in a base64-encoded LXD join token."""
+    try:
+        addresses = json.loads(base64.b64decode(token, validate=True)).get("addresses")
+    except (binascii.Error, ValueError, AttributeError, TypeError) as exc:
+        raise LXDClusterError("Cannot read the join token's addresses") from exc
+    if not isinstance(addresses, list):
+        return []
+    return [str(address) for address in addresses]

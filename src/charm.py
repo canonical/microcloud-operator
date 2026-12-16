@@ -105,7 +105,7 @@ from cluster_relation import ClusterRelation, OrchestratorFacts
 from control_plane import ControlPlane
 from dpu_relation import DPUS, DPURelation
 from failure_domains import FailureDomains
-from network import UnitNetwork
+from network import UnitNetwork, format_listen_address, parse_listen_ip
 from observability import ALERT_RULES_DIR, DASHBOARD_DIRS, Observability
 from problems import Transient, problem_status
 
@@ -150,6 +150,7 @@ class MicroCloudCharm(ops.CharmBase):
             worker_session="",
             lxd_join_since=0.0,
             transient_since=0.0,
+            dpu_agent_address="",
         )
         # Set while a hook reports a transient problem; see _reconcile.
         self._transient_seen = False
@@ -970,6 +971,8 @@ class MicroCloudCharm(ops.CharmBase):
                     if not problem and not self._join_pending and current is None:
                         problem = self._storage_problem()
                     if not problem:
+                        problem = self._reconcile_dpu_agent_address()
+                    if not problem:
                         problem = self._reconcile_dpus()
                     ovn_problem = self._ovn_access.reconcile()
                     if ovn_problem and (not problem or not isinstance(ovn_problem, Transient)):
@@ -991,19 +994,66 @@ class MicroCloudCharm(ops.CharmBase):
         if not self._status_held:
             self._set_status(initialized=microcloud.is_initialized())
 
+    def _reconcile_dpu_agent_address(self) -> str | None:
+        """Configure LXD's per-member core.dpu_agent_address listener when dpu-agent-network is set.
+
+        Must run before _reconcile_dpus so constituent join tokens advertise the
+        configured DPU agent address rather than cluster.https_address. When the
+        option is cleared, unsets core.dpu_agent_address only if LXD still holds
+        the value this unit applied.
+        """
+        address = self._network.dpu_agent_address()
+        applied = str(self._stored.dpu_agent_address or "")
+        if not address and not applied:
+            return None
+
+        try:
+            if address:
+                _, extensions = lxd_cluster.server_version()
+                if lxd_cluster.DPU_AGENT_ADDRESS_EXTENSION not in extensions:
+                    return (
+                        f"LXD does not support {lxd_cluster.DPU_AGENT_ADDRESS_KEY}; "
+                        "update snap-channel-lxd"
+                    )
+                wanted = format_listen_address(address, lxd_cluster.DPU_AGENT_DEFAULT_PORT)
+                current = lxd_cluster.server_config()
+                if current.get(lxd_cluster.DPU_AGENT_ADDRESS_KEY, "") != wanted:
+                    lxd_cluster.update_server_config({lxd_cluster.DPU_AGENT_ADDRESS_KEY: wanted})
+                self._stored.dpu_agent_address = wanted
+            else:
+                current = lxd_cluster.server_config()
+                if current.get(lxd_cluster.DPU_AGENT_ADDRESS_KEY, "") == applied:
+                    lxd_cluster.update_server_config({lxd_cluster.DPU_AGENT_ADDRESS_KEY: ""})
+                self._stored.dpu_agent_address = ""
+        except lxd_cluster.LXDClusterUnavailableError as exc:
+            logger.warning("Cannot configure %s: %s", lxd_cluster.DPU_AGENT_ADDRESS_KEY, exc)
+            return Transient(f"Cannot configure {lxd_cluster.DPU_AGENT_ADDRESS_KEY}: {exc}")
+        except lxd_cluster.LXDClusterError as exc:
+            logger.error("Cannot configure %s: %s", lxd_cluster.DPU_AGENT_ADDRESS_KEY, exc)
+            return f"Cannot configure {lxd_cluster.DPU_AGENT_ADDRESS_KEY}: {exc}"
+        return None
+
     def _reconcile_dpus(self) -> str | None:
         """Pair the DPUs in this unit's host, once its LXD is a cluster member."""
         if not self._dpus.relations() and not self._dpus.pending_cleanup():
             return None
         try:
             member = lxd_cluster.own_name()
+            lxd_dpu_agent = lxd_cluster.server_config().get(lxd_cluster.DPU_AGENT_ADDRESS_KEY, "")
         except lxd_cluster.LXDClusterError as exc:
-            problem = f"Cannot read the LXD member name: {exc}"
+            problem = f"Cannot read the LXD member configuration: {exc}"
             if isinstance(exc, lxd_cluster.LXDClusterUnavailableError):
                 return Transient(problem)
             return problem
+        # Publish the effective LXD listener address so a manual core.dpu_agent_address
+        # override preserved on LXD matches the DPU firewall rule.
+        dpu_address = (
+            parse_listen_ip(lxd_dpu_agent)
+            or self._network.dpu_agent_address()
+            or self._network.bind_address()
+        )
         try:
-            self._dpu_notes = self._dpus.reconcile(member, self._network.bind_address())
+            self._dpu_notes = self._dpus.reconcile(member, dpu_address)
         except lxd_cluster.LXDClusterError as exc:
             # The cluster runs without its DPUs; this must not block the unit.
             logger.error("Cannot pair DPUs: %s", exc)
