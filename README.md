@@ -130,7 +130,11 @@ Replace a failure domain's last member before removing it. The leader only check
 
 ## DPUs
 
-The [`microcloud-dpu`](https://github.com/canonical/microcloud-dpu-operator) charm runs the LXD DPU agent on each BlueField DPU of a host. Relate it on the `dpus` endpoint. LXD gives each DPU the host's cluster address in its join token, and the agent accepts LXD from that address only. The host uses the provisioned address selected by `microcloud-internal-network` when configured. With Juju-managed networks, bind both charms to the internal space as shown below.
+The [`microcloud-dpu`](https://github.com/canonical/microcloud-dpu-operator) charm runs the LXD DPU agent on each BlueField DPU of a host. Relate it on the `dpus` endpoint.
+
+By default, LXD gives each DPU the host's cluster address in its join token (from `microcloud-internal-network` when configured, or the `cluster` binding), and the agent accepts LXD from that address only. To pair DPU agents over a dedicated network such as OAM instead, set `dpu-agent-network` to that subnet's IPv4 or IPv6 CIDR (e.g. `10.22.2.0/24` or `fd2b:5d1a:7c93::/64`). Each unit then selects its provisioned global non-loopback host IP in that subnet, configures LXD's per-member `core.dpu_agent_address` listener on it (port `8443`), and publishes that IP to related `microcloud-dpu` units. This requires an LXD build with the `core_dpu_agent_address` API extension.
+
+With Juju-managed networks, bind both charms to the matching space as shown below.
 
 ```sh
 juju deploy <charm> microcloud ... --bind cluster=internal
@@ -150,7 +154,7 @@ Pairing problems appear in the unit status without blocking the unit. For exampl
 * `DPU name <name> is taken`: LXD already has a constituent or a pending token with that name that this unit didn't issue. Remove it, or wait for the token to expire.
 * `cannot pair DPU <name>`, `cannot remove DPU <name>` or `cannot pair DPUs; see juju debug-log`: the LXD call failed.
 
-Each MicroCloud unit publishes `member` (its LXD member name), `cluster-address` (the host's selected cluster address, which LXD advertises in join tokens and the only source the DPU agents accept) and `tokens` (the secret ID per DPU unit waiting to join). Each DPU unit publishes `name`, `host`, `address` and, once joined, `joined`.
+Each MicroCloud unit publishes `member` (its LXD member name), `cluster-address` (the host IP that LXD advertises in join tokens and the only source the DPU agents accept — the unit's `dpu-agent-network` IP when configured, otherwise its selected cluster address) and `tokens` (the secret ID per DPU unit waiting to join). Each DPU unit publishes `name`, `host`, `address` and, once joined, `joined`.
 
 ### DPU-hosted OVN
 
