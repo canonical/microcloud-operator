@@ -338,7 +338,7 @@ class TestDPUAgentNetwork:
             {
                 "ifname": "lo",
                 "addr_info": [
-                    {"family": "inet", "scope": "global", "local": "10.22.2.99", "prefixlen": 32}
+                    {"family": "inet", "scope": "host", "local": "127.0.0.1", "prefixlen": 8}
                 ],
             },
             {
@@ -362,8 +362,8 @@ class TestDPUAgentNetwork:
                 "addr_info": [
                     {
                         "family": "inet6",
-                        "scope": "global",
-                        "local": "fd2b:5d1a:7c93::99",
+                        "scope": "host",
+                        "local": "::1",
                         "prefixlen": 128,
                     }
                 ],
@@ -385,6 +385,27 @@ class TestDPUAgentNetwork:
                     },
                 ],
             },
+        ]
+        with patch("network._interface_links", return_value=links) as mock_links:
+            assert network.resolve_service_networks() is None
+        mock_links.assert_called_once_with(6)
+        assert network.dpu_agent_address() == "fd2b:5d1a:7c93::10"
+
+    def test_accepts_global_address_on_loopback(self):
+        network = _network(config={"dpu-agent-network": "fd2b:5d1a:7c93::/64"})
+        links = [
+            {
+                "ifname": "lo",
+                "addr_info": [
+                    {"family": "inet6", "scope": "host", "local": "::1", "prefixlen": 128},
+                    {
+                        "family": "inet6",
+                        "scope": "global",
+                        "local": "fd2b:5d1a:7c93::10",
+                        "prefixlen": 128,
+                    },
+                ],
+            }
         ]
         with patch("network._interface_links", return_value=links) as mock_links:
             assert network.resolve_service_networks() is None
