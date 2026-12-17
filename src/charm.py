@@ -83,6 +83,7 @@ import ops
 from charms.grafana_agent.v0.cos_agent import COSAgentProvider
 from charms.loki_k8s.v1.loki_push_api import LokiPushApiConsumer
 
+import ceph_client
 import loopback
 import lxd_cluster
 import lxd_proxy
@@ -622,6 +623,28 @@ class MicroCloudCharm(ops.CharmBase):
                 logger.warning("Cannot read the cluster facts for member units: %s", exc)
 
         secret_ids = {} if held_back else self._coordinator.grant_passphrase(relations)
+        ceph_config: ceph_client.CephClientConfig | None = None
+        ceph_secret_ids: dict[int, str] = {}
+        has_ceph_pools = bool(
+            {"ceph", "cephfs"} & set(storage)
+            if storage is not None
+            else any(
+                {"ceph", "cephfs"} & set(self._relations.published_storage(relation) or ())
+                for relation in relations
+            )
+        )
+        # Re-read even on held_back=True: a grow session that just ended on
+        # this leader may have added a Ceph monitor whose address must reach
+        # non-MicroCeph members straight away.
+        if initialized and has_ceph_pools and snap.is_installed("microceph"):
+            try:
+                ceph_config, keyring = ceph_client.read_microceph_client()
+            except ceph_client.CephClientError as exc:
+                logger.warning("Cannot read Ceph client config for member units: %s", exc)
+            else:
+                ceph_secret_ids = self._coordinator.grant_ceph_keyring(relations, keyring)
+
+        clear_ceph_client = storage is not None and not has_ceph_pools
         for relation in relations:
             self._relations.publish_facts(
                 relation,
@@ -632,6 +655,9 @@ class MicroCloudCharm(ops.CharmBase):
                 storage=storage,
                 secret_id=secret_ids.get(relation.id),
                 session_timeout=int(self.config.get("session-timeout", 300)),
+                ceph_client=ceph_config,
+                ceph_secret_id=ceph_secret_ids.get(relation.id),
+                clear_ceph_client=clear_ceph_client,
             )
 
     def _record_cluster_channels(self) -> None:
