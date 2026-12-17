@@ -62,6 +62,10 @@ _KEY_CLUSTER_FINGERPRINT = "cluster-fingerprint"
 _KEY_CLUSTER_STORAGE = "cluster-storage"
 _KEY_SESSION_TIMEOUT = "session-timeout"
 _KEY_JOIN_FAILURES = "join-failures"
+_KEY_RGW_CA_BUNDLE = "rgw-ca-bundle"
+
+# Unit data, member unit.
+_KEY_RGW_CA_BUNDLE_SHA256 = "rgw-ca-bundle-sha256"
 
 # Application data, member leader.
 _KEY_UNITS = "units"
@@ -90,6 +94,7 @@ class MemberSystem:
     ready: bool = False
     service_versions: dict[str, str] = field(default_factory=dict)
     fingerprint: str = ""
+    rgw_ca_bundle_sha256: str = ""
 
 
 @dataclass
@@ -106,6 +111,7 @@ class OrchestratorFacts:
     session: JoinSession | None = None
     session_timeout: int = 300
     failures: JoinFailures = field(default_factory=JoinFailures)
+    rgw_ca_bundle: str = ""
 
 
 def candidate_signatures(systems: list[MemberSystem]) -> dict[str, str]:
@@ -306,6 +312,7 @@ class ClusterRelation:
                     ready=is_ready(data),
                     service_versions=_str_dict(_loads(data.get(_KEY_SERVICE_VERSIONS), {})),
                     fingerprint=data.get(_KEY_CLUSTER_FINGERPRINT, ""),
+                    rgw_ca_bundle_sha256=data.get(_KEY_RGW_CA_BUNDLE_SHA256, ""),
                 )
             )
         return systems
@@ -346,6 +353,13 @@ class ClusterRelation:
             ),
         )
 
+    def publish_rgw_ca_bundle(self, bundle: str | None) -> None:
+        """Orchestrator leader publishes the RGW CA bundle on every "members" relation."""
+        if not self._charm.unit.is_leader():
+            return
+        for relation in self.members_relations():
+            _set(relation.data[self._charm.app], _KEY_RGW_CA_BUNDLE, bundle)
+
     # ------------------------------------------------------------------
     # Member side
     # ------------------------------------------------------------------
@@ -372,7 +386,15 @@ class ClusterRelation:
             session=JoinSession.from_json(data.get(APP_KEY_SESSION)),
             session_timeout=timeout,
             failures=_parse_failures(data.get(_KEY_JOIN_FAILURES)),
+            rgw_ca_bundle=data.get(_KEY_RGW_CA_BUNDLE, ""),
         )
+
+    def publish_rgw_ca_bundle_sha256(self, digest: str | None) -> None:
+        """Member unit records the SHA-256 of the RGW CA bundle it wrote locally."""
+        relation = self.orchestrator_relation()
+        if relation is None:
+            return
+        _set(relation.data[self._charm.unit], _KEY_RGW_CA_BUNDLE_SHA256, digest)
 
     def publish_member(
         self,

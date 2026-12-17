@@ -281,4 +281,9 @@ run "endpoints_use_the_cc008_shape" {
     condition     = output.provides.dpus.endpoint == "dpus"
     error_message = "dpus should be exposed for relating microcloud-dpu"
   }
+
+  assert {
+    condition     = output.requires.rgw_certificates.endpoint == "rgw-certificates"
+    error_message = "rgw_certificates should be exposed for relating a TLS provider"
+  }
 }

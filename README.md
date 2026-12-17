@@ -182,3 +182,22 @@ After its LXD joins the cluster, the MicroCloud leader sets the cluster-wide key
 | `OVN from both the hosts and the DPUs` | The cluster has formed with host MicroOVN services, and a DPU application publishes an OVN connection. |
 | `OVN from more than one DPU application` | Multiple related DPU applications publish OVN connections. |
 | `Relate the DPU OVN provider to the MicroCloud orchestrator` | A DPU provider publishes OVN data to a MicroCloud member application. |
+
+## Ceph RADOS Gateway
+
+Set `ceph-rgw=true` on the orchestrator application to run the Ceph RADOS Gateway (RGW) on every unit of that application and create the cluster-wide LXD `remote-objects` (`cephobject`) storage pool for S3 buckets. Member applications cannot set `ceph-rgw=true`; their LXD members still use `remote-objects` through the shared endpoint.
+
+```sh
+juju config microcloud ceph-rgw=true ceph-rgw-endpoint=https://s3.example.com
+juju deploy self-signed-certificates --channel=1/stable
+juju integrate microcloud:rgw-certificates self-signed-certificates
+```
+
+This needs a MicroCeph snap that advertises the `placement-rgw` and `rgw-bind-address` capabilities. Until those reach `tentacle/stable`, deploy with `snap-channel-microceph=tentacle/candidate` (or attach a MicroCeph snap file with `juju attach-resource`).
+
+Each unit manages only its own gateway through MicroCeph's local control socket and binds RGW to its `ceph-public` address.
+
+* **`ceph-rgw-endpoint`**: shared `http` or `https` URL for LXD and S3 clients, such as a load balancer or anycast address. When left empty, the leader pins one unit's `ceph-public` address as the endpoint and adds `RGW endpoint is one unit; set ceph-rgw-endpoint for HA` to its status. If that unit is removed, the leader moves `remote-objects` to another unit; external S3 clients must update their URL.
+* **`rgw-certificates`** (`tls-certificates` v4): issues a certificate per unit, writes the union of serving CAs to `/var/snap/lxd/common/microcloud/rgw-ca.crt` on every orchestrator and member unit, and points `remote-objects` at it via `cephobject.radosgw.endpoint_cert_file`. Without the relation, RGW serves plain HTTP on port 80; an `https` `ceph-rgw-endpoint` with no relation is valid for a load balancer that terminates TLS using a certificate trusted by the system store.
+* **Renewals and relation removal**: certificates renew at 90% of their validity and are installed one unit at a time under a leader-held rotation lock in peer data. During a CA rotation, every LXD member writes the combined CA bundle before the first unit switches. Removing `rgw-certificates` never falls back to plain HTTP: existing units keep serving their last certificate and report its expiry date, and any new unit blocks until the relation is restored.
+* **Disabling RGW**: setting `ceph-rgw=false` removes `remote-objects` before stopping RGW on the units. If buckets still exist in any LXD project, the leader blocks with `remote-objects has buckets; delete them before disabling RGW` and leaves RGW running until they are deleted.

@@ -40,5 +40,10 @@ output "requires" {
       name     = juju_application.microcloud.name
       endpoint = "orchestrator"
     }
+    rgw_certificates = {
+      kind     = "endpoint"
+      name     = juju_application.microcloud.name
+      endpoint = "rgw-certificates"
+    }
   }
 }

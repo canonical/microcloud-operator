@@ -108,6 +108,7 @@ from failure_domains import FailureDomains
 from network import UnitNetwork, format_listen_address, parse_listen_ip
 from observability import ALERT_RULES_DIR, DASHBOARD_DIRS, Observability
 from problems import Transient, problem_status
+from rgw import RGW_CERTIFICATES, Rgw
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +174,7 @@ class MicroCloudCharm(ops.CharmBase):
             self._relations,
         )
         self._observability = Observability(self.config, self.app.name)
+        self._rgw = Rgw(self, self._coordinator, self._relations, self._network)
 
         # Set once the deploy path reports a transitional status of its own,
         # so the generic status at the end of reconciliation does not
@@ -225,6 +227,16 @@ class MicroCloudCharm(ops.CharmBase):
         ):
             self.framework.observe(event, self._on_cluster_relation_changed)
         self.framework.observe(self.on.secret_changed, self._on_cluster_relation_changed)
+        rgw_cert_events = self.on[RGW_CERTIFICATES]
+        for event in (
+            rgw_cert_events.relation_joined,
+            rgw_cert_events.relation_changed,
+            rgw_cert_events.relation_broken,
+        ):
+            self.framework.observe(event, self._on_cluster_relation_changed)
+        self.framework.observe(
+            self._rgw.certs.on.certificate_available, self._on_cluster_relation_changed
+        )
         self.framework.observe(self.on.secret_expired, self._on_secret_expired)
         self.framework.observe(self.on.stop, self._on_stop)
         self.framework.observe(self.on.remove, self._on_remove)
@@ -424,6 +436,11 @@ class MicroCloudCharm(ops.CharmBase):
 
         if mode_problem:
             self.unit.status = self._problem_status(mode_problem)
+            return
+
+        rgw_problem = self._rgw.config_problem(is_orchestrator=self._is_orchestrator())
+        if rgw_problem:
+            self.unit.status = self._problem_status(rgw_problem)
             return
 
         # Set by the orchestrator's leader while systems wait to join.
@@ -977,6 +994,8 @@ class MicroCloudCharm(ops.CharmBase):
                     ovn_problem = self._ovn_access.reconcile()
                     if ovn_problem and (not problem or not isinstance(ovn_problem, Transient)):
                         problem = ovn_problem
+                    if not problem and not self._join_pending and current is None:
+                        problem = self._rgw.reconcile(is_orchestrator=self._is_orchestrator())
                 else:
                     problem = self._await_lxd_join()
 
@@ -1342,7 +1361,12 @@ class MicroCloudCharm(ops.CharmBase):
 
     def _set_status(self, *, initialized: bool) -> None:
         if not initialized:
-            self.unit.status = ops.WaitingStatus("Waiting for cluster to form")
+            message = (
+                "Waiting to join the cluster before enabling RGW"
+                if self._rgw.enabled()
+                else "Waiting for cluster to form"
+            )
+            self.unit.status = ops.WaitingStatus(message)
             return
 
         message = "Cluster ready"
@@ -1358,6 +1382,14 @@ class MicroCloudCharm(ops.CharmBase):
                 self.unit.status = ops.BlockedStatus("; ".join(problems))
                 return
             message += "; observability active"
+
+        rgw_problem = self._rgw.health_problem(is_orchestrator=self._is_orchestrator())
+        if rgw_problem:
+            self.unit.status = ops.BlockedStatus(rgw_problem)
+            return
+
+        for note in self._rgw.status_notes(is_orchestrator=self._is_orchestrator()):
+            message += f"; {note}"
 
         for note in self._dpu_notes:
             message += f"; {note}"
@@ -1411,6 +1443,7 @@ class MicroCloudCharm(ops.CharmBase):
                 )
             except microcloud.MicroCloudError as exc:
                 result["microcloud-members-error"] = str(exc)
+            result.update(self._rgw.status_details(is_orchestrator=self._is_orchestrator()))
         event.set_results(result)
 
     def _on_dump_metrics_config(self, event: ops.ActionEvent) -> None:

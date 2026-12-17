@@ -76,6 +76,8 @@ charm-libs:
     version: "0"
   - lib: loki-k8s.loki_push_api
     version: "1"
+  - lib: tls-certificates-interface.tls_certificates
+    version: "4"
 
 parts:
   charm:
@@ -150,6 +152,10 @@ requires:
     optional: true
   logging:
     interface: loki_push_api
+    limit: 1
+    optional: true
+  rgw-certificates:
+    interface: tls-certificates
     limit: 1
     optional: true
 
@@ -284,6 +290,23 @@ config:
       type: boolean
       default: true
       description: Enable CephFS during cluster bootstrap.
+
+    ceph-rgw:
+      type: boolean
+      default: false
+      description: >
+        Run the Ceph RADOS Gateway (RGW) on every unit of this application.
+        Requires MicroCeph with placement-rgw and rgw-bind-address
+        (tentacle/candidate or later), and is only supported on the
+        orchestrator application.
+
+    ceph-rgw-endpoint:
+      type: string
+      default: ""
+      description: >
+        URL of the shared RGW endpoint for LXD and S3 clients, such as
+        "https://s3.example.com". Leave empty to pin one unit's RGW as the
+        endpoint (non-HA).
 
     # ------------------------------------------------------------------
     # Storage options (apply to the "local"/"ceph" Juju storage volumes
