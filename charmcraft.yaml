@@ -311,12 +311,23 @@ config:
         joins the cluster, and to this application's disks only, including
         when it is a member application.
 
+    storage-encryption:
+      type: string
+      default: "none"
+      description: |
+        How to encrypt disks attached via Juju storage: "none" or "microceph".
+        With "microceph", MicroCeph encrypts Ceph disks with its own keys, and
+        local storage stays unencrypted. Applies only to disks added when a
+        unit forms or joins the cluster, and to this application's disks
+        only, including when it is a member application.
+
     storage-encrypt:
       type: boolean
       default: false
-      description: >
-        Encrypt disks attached via Juju storage. Applies to this application's
-        disks only, including when it is a member application.
+      description: |
+        Deprecated: use storage-encryption. With storage-encryption left at
+        "none", true means "microceph", which never encrypted local storage.
+        Combined with any other storage-encryption value, the unit blocks.
 
     # ------------------------------------------------------------------
     # OVN uplink preseed options

@@ -611,16 +611,15 @@ class JoinSessions:
     def _peer_entries(self, systems: list[PeerSystem]) -> list[SystemEntry]:
         """Return the preseed entries of this application's own units.
 
-        "storage-wipe" and "storage-encrypt" are read from the config here.
-        They are the same for every unit of the application, and what a unit
-        published lags behind a config change until that unit's next hook.
+        "storage-wipe" is read from the config here. It is the same for every
+        unit of the application, and what a unit published lags behind a
+        config change until that unit's next hook. Each unit's own encrypt
+        flag is kept: it published that flag in the hook that prepared
+        MicroCeph to encrypt, so a unit that has not caught up with a change
+        is not asked to encrypt before it can.
         """
         wipe = bool(self._config.get("storage-wipe", True))
-        encrypt = bool(self._config.get("storage-encrypt", False))
-        return [
-            replace(entry, storage_wipe=wipe, storage_encrypt=encrypt)
-            for entry in _system_entries(systems)
-        ]
+        return [replace(entry, storage_wipe=wipe) for entry in _system_entries(systems)]
 
     def join(self, passphrase: str) -> str | None:
         """Joiner side: dial in to the published join session if listed in it.

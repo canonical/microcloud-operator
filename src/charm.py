@@ -83,6 +83,7 @@ import ops
 from charms.grafana_agent.v0.cos_agent import COSAgentProvider
 from charms.loki_k8s.v1.loki_push_api import LokiPushApiConsumer
 
+import encryption
 import loopback
 import lxd_cluster
 import lxd_proxy
@@ -151,6 +152,14 @@ class MicroCloudCharm(ops.CharmBase):
             lxd_join_since=0.0,
             transient_since=0.0,
             dpu_agent_address="",
+            storage_encrypt_warned=False,
+            # The encryption mode the unit's disks were enrolled with, recorded
+            # once it has joined; "" before then.
+            storage_encryption_mode="",
+            # The mode this unit last published its storage with before joining.
+            storage_encryption_published="",
+            # Set from connecting microceph:dm-crypt until MicroCeph restarts.
+            microceph_restart_pending=False,
         )
         # Set while a hook reports a transient problem; see _reconcile.
         self._transient_seen = False
@@ -370,6 +379,12 @@ class MicroCloudCharm(ops.CharmBase):
         limit = int(self.config.get("session-timeout", 300)) + session.SESSION_GRACE
         return problem_status(problem, now - float(self._stored.transient_since), limit)
 
+    def _withdraw_ready(self) -> None:
+        """Take back this unit's readiness to join, which it might already have signalled."""
+        self._coordinator.publish_ready(ready=False)
+        self._relations.publish_member({}, ready=False)
+        self._sessions.stand_down(None)
+
     def _reconcile_unit(self) -> None:
         """Drive deployment or observe-only mode, then set status."""
         initialized = microcloud.is_initialized()
@@ -381,10 +396,7 @@ class MicroCloudCharm(ops.CharmBase):
         if not initialized:
             ovn_problem = self._ovn_access.before_formation()
             if ovn_problem:
-                # This unit might already have signalled it could join.
-                self._coordinator.publish_ready(ready=False)
-                self._relations.publish_member({}, ready=False)
-                self._sessions.stand_down(None)
+                self._withdraw_ready()
                 self.unit.status = self._problem_status(ovn_problem)
                 return
 
@@ -400,6 +412,14 @@ class MicroCloudCharm(ops.CharmBase):
 
         addresses = self._network.service_addresses()
 
+        # The options only decide how disks are enrolled before a unit joins:
+        # a joined unit reports a problem with them and carries on.
+        problem = self._check_storage_encryption(initialized)
+        if problem and not initialized:
+            self._withdraw_ready()
+            self.unit.status = self._problem_status(problem)
+            return
+
         storage_ceph_paths, problem = self._storage_ceph_paths()
         if problem:
             self.unit.status = self._problem_status(problem)
@@ -414,7 +434,7 @@ class MicroCloudCharm(ops.CharmBase):
             "storage_local_path": self._storage_local_path(),
             "storage_ceph_paths": storage_ceph_paths,
             "storage_wipe": bool(self.config.get("storage-wipe", True)),
-            "storage_encrypt": bool(self.config.get("storage-encrypt", False)),
+            "storage_encrypt": encryption.encrypts_ceph(self.config),
             "loopback_addresses": {
                 str(network): str(address) for network, address in addresses.items()
             },
@@ -789,6 +809,10 @@ class MicroCloudCharm(ops.CharmBase):
         except snap.SnapError as exc:
             return f"Snap install: {exc}", None
 
+        problem = self._ensure_ceph_encryption(channels)
+        if problem:
+            return problem, None
+
         if not microcloud.waitready(timeout=60):
             self._hold_status(ops.WaitingStatus("Waiting for microcloud daemon"))
             return None, None
@@ -1140,6 +1164,10 @@ class MicroCloudCharm(ops.CharmBase):
             except snap.SnapError as exc:
                 return f"Snap install: {exc}"
 
+            problem = self._ensure_ceph_encryption(channels)
+            if problem:
+                return problem
+
         if not microcloud.waitready(timeout=60):
             self._hold_status(ops.WaitingStatus("Waiting for microcloud daemon"))
             return None
@@ -1216,6 +1244,74 @@ class MicroCloudCharm(ops.CharmBase):
                 source = own.get(cidr)
                 if source and not loopback.reachable(source, target):
                     return f"Waiting for {system.name} to answer on {target}"
+        return None
+
+    def _storage_encryption_notes(self) -> list[str]:
+        """Return what the active status says about this unit's disk encryption."""
+        mode, problem = encryption.resolve_mode(self.config)
+        if problem:
+            return [problem]
+
+        notes = []
+        if mode == encryption.MODE_MICROCEPH and self._storage_local_path():
+            notes.append("local storage not encrypted")
+        enrolled = self._stored.storage_encryption_mode
+        if enrolled and enrolled != mode:
+            notes.append("storage encryption change applies to new units only")
+        return notes
+
+    def _ensure_ceph_encryption(self, channels: dict[str, str]) -> str | None:
+        """Let MicroCeph encrypt disks, before any is added, when it is asked to.
+
+        "microceph disk add --encrypt" needs the dm-crypt interface, which the
+        snap does not connect on its own. Only called before the unit joins,
+        since the daemon restarts to pick the interface up.
+        """
+        if not channels.get("microceph") or not encryption.encrypts_ceph(self.config):
+            return None
+        try:
+            if not snap.plug_connected("microceph:dm-crypt"):
+                snap.connect("microceph:dm-crypt")
+                # Kept until the restart succeeds: a later hook finds the plug
+                # connected, and must still restart the daemon.
+                self._stored.microceph_restart_pending = True
+            if self._stored.microceph_restart_pending:
+                snap.restart("microceph.daemon")
+                self._stored.microceph_restart_pending = False
+                if not snap.wait_for_daemon("microceph", timeout=60):
+                    return Transient("Waiting for MicroCeph to restart")
+        except snap.SnapError as exc:
+            return f"Snap connect: {exc}"
+        return None
+
+    def _check_storage_encryption(self, initialized: bool) -> str | None:
+        """Return the problem with the encryption options, or None.
+
+        Logs once while the deprecated "storage-encrypt" is in use. Records
+        the mode once the unit has joined: the one it last published its
+        storage with, since its disks were enrolled with it and a later
+        change only applies to new units. A unit that joined before the
+        option existed records what "storage-encrypt" maps to.
+        """
+        mode, problem = encryption.resolve_mode(self.config)
+        if problem:
+            return problem
+
+        # The mode the unit published its storage with is the one its join
+        # session used, even if the config changed while the session ran.
+        if not initialized:
+            self._stored.storage_encryption_published = mode
+        elif not self._stored.storage_encryption_mode:
+            self._stored.storage_encryption_mode = (
+                self._stored.storage_encryption_published or mode
+            )
+
+        deprecated = encryption.uses_deprecated_option(self.config)
+        if deprecated and not self._stored.storage_encrypt_warned:
+            logger.warning(
+                "storage-encrypt is deprecated; set storage-encryption=microceph instead"
+            )
+        self._stored.storage_encrypt_warned = deprecated
         return None
 
     def _storage_local_path(self) -> str:
@@ -1360,6 +1456,9 @@ class MicroCloudCharm(ops.CharmBase):
             message += "; observability active"
 
         for note in self._dpu_notes:
+            message += f"; {note}"
+
+        for note in self._storage_encryption_notes():
             message += f"; {note}"
 
         # The leader alone reports control-plane coverage, so it shows once.

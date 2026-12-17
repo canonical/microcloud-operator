@@ -80,10 +80,14 @@ def build_preseed(inputs: PreseedInputs) -> dict:
 
         storage: dict = {}
         if sys_entry.storage_local_path:
-            storage["local"] = _direct_storage(sys_entry.storage_local_path, sys_entry)
+            # MicroCloud ignores "encrypt" on local storage, so it is never sent.
+            storage["local"] = _direct_storage(
+                sys_entry.storage_local_path, sys_entry, encrypt=False
+            )
         if inputs.with_ceph and sys_entry.storage_ceph_paths:
             storage["ceph"] = [
-                _direct_storage(path, sys_entry) for path in sys_entry.storage_ceph_paths
+                _direct_storage(path, sys_entry, encrypt=sys_entry.storage_encrypt)
+                for path in sys_entry.storage_ceph_paths
             ]
         if storage:
             entry["storage"] = storage
@@ -128,12 +132,12 @@ def build_preseed(inputs: PreseedInputs) -> dict:
     return doc
 
 
-def _direct_storage(path: str, system: SystemEntry) -> dict:
+def _direct_storage(path: str, system: SystemEntry, *, encrypt: bool) -> dict:
     """Build a "systems[*].storage.local"/"...ceph[*]" entry for a device path."""
     entry: dict = {"path": path}
     if system.storage_wipe:
         entry["wipe"] = True
-    if system.storage_encrypt:
+    if encrypt:
         entry["encrypt"] = True
     return entry
 

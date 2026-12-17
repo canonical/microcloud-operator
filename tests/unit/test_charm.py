@@ -34,9 +34,12 @@ def _charm_stub():
     stub._stored.dpu_agent_address = ""
     stub._reconcile_dpu_agent_address.return_value = None
     stub._reconcile_unit.side_effect = lambda: MicroCloudCharm._reconcile_unit(stub)
+    stub._withdraw_ready.side_effect = lambda: MicroCloudCharm._withdraw_ready(stub)
     stub._problem_status.side_effect = lambda problem: MicroCloudCharm._problem_status(
         stub, problem
     )
+    stub._check_storage_encryption.return_value = None
+    stub._ensure_ceph_encryption.return_value = None
     return stub
 
 
@@ -231,9 +234,152 @@ class TestPreseed:
 
         assert doc["systems"][0]["storage"]["ceph"] == [{"path": "/dev/sdb", "wipe": True}]
         assert doc["systems"][1]["storage"] == {
-            "local": {"path": "/dev/sdc", "encrypt": True},
+            "local": {"path": "/dev/sdc"},
             "ceph": [{"path": "/dev/sdd", "encrypt": True}],
         }
+
+    def test_encrypt_is_never_sent_for_local_storage(self):
+        """MicroCloud drops it for local storage, so sending it only misleads."""
+        from preseed import SystemEntry, build_preseed
+
+        doc = build_preseed(
+            self._inputs(
+                systems=[
+                    SystemEntry(
+                        name="node1",
+                        address="10.0.0.1",
+                        storage_local_path="/dev/sdc",
+                        storage_encrypt=True,
+                    ),
+                ],
+            )
+        )
+
+        assert doc["systems"][0]["storage"] == {"local": {"path": "/dev/sdc"}}
+
+
+class TestStorageEncryptionNotes:
+    def _notes(self, config, local="", enrolled=""):
+        from charm import MicroCloudCharm
+
+        stub = MagicMock(spec=MicroCloudCharm)
+        stub.config = config
+        stub._storage_local_path.return_value = local
+        stub._stored.storage_encryption_mode = enrolled
+        return MicroCloudCharm._storage_encryption_notes(stub)
+
+    def test_local_storage_is_reported_unencrypted_in_microceph_mode(self):
+        notes = self._notes({"storage-encryption": "microceph"}, local="/dev/sdb")
+        assert notes == ["local storage not encrypted"]
+
+    def test_nothing_to_report_without_local_storage(self):
+        assert self._notes({"storage-encryption": "microceph"}) == []
+
+    def test_nothing_to_report_without_encryption(self):
+        assert self._notes({"storage-encryption": "none"}, local="/dev/sdb") == []
+
+    def test_a_changed_mode_applies_to_new_units_only(self):
+        notes = self._notes({"storage-encryption": "microceph"}, enrolled="none")
+        assert notes == ["storage encryption change applies to new units only"]
+
+    def test_an_unchanged_mode_is_not_reported(self):
+        assert self._notes({"storage-encrypt": True}, enrolled="microceph") == []
+
+
+class TestEnsureCephEncryption:
+    def _ensure(self, config, channels=None, connected=False, error=None, stored=None, ready=True):
+        from charm import MicroCloudCharm
+
+        stub = MagicMock(spec=MicroCloudCharm)
+        stub.config = config
+        stub._stored = (
+            stored if stored is not None else SimpleNamespace(microceph_restart_pending=False)
+        )
+        with (
+            patch("charm.snap.plug_connected", return_value=connected) as plug_connected,
+            patch("charm.snap.connect") as connect,
+            patch("charm.snap.restart") as restart,
+            patch("charm.snap.wait_for_daemon", return_value=ready),
+        ):
+            if error:
+                connect.side_effect = error
+            problem = MicroCloudCharm._ensure_ceph_encryption(
+                stub, channels if channels is not None else {"microceph": "tentacle/stable"}
+            )
+        return problem, plug_connected, connect, restart
+
+    def test_a_failed_restart_is_retried_once_the_plug_is_connected(self):
+        import snap
+
+        stored = SimpleNamespace(microceph_restart_pending=False)
+        with (
+            patch("charm.snap.plug_connected", return_value=False),
+            patch("charm.snap.connect"),
+            patch("charm.snap.restart", side_effect=snap.SnapError("timeout")),
+        ):
+            from charm import MicroCloudCharm
+
+            stub = MagicMock(spec=MicroCloudCharm)
+            stub.config = {"storage-encryption": "microceph"}
+            stub._stored = stored
+            assert MicroCloudCharm._ensure_ceph_encryption(
+                stub, {"microceph": "tentacle/stable"}
+            ) == ("Snap connect: timeout")
+        assert stored.microceph_restart_pending
+
+        problem, _, connect, restart = self._ensure(
+            {"storage-encryption": "microceph"}, connected=True, stored=stored
+        )
+        assert problem is None
+        connect.assert_not_called()
+        restart.assert_called_once_with("microceph.daemon")
+        assert not stored.microceph_restart_pending
+
+    def test_waits_for_microceph_after_the_restart(self):
+        from problems import Transient
+
+        problem, *_ = self._ensure({"storage-encryption": "microceph"}, ready=False)
+        assert problem == "Waiting for MicroCeph to restart"
+        assert isinstance(problem, Transient)
+
+    def test_connects_and_restarts_in_microceph_mode(self):
+        problem, _, connect, restart = self._ensure({"storage-encryption": "microceph"})
+        assert problem is None
+        connect.assert_called_once_with("microceph:dm-crypt")
+        restart.assert_called_once_with("microceph.daemon")
+
+    def test_deprecated_option_also_connects(self):
+        _, _, connect, _ = self._ensure({"storage-encrypt": True})
+        connect.assert_called_once_with("microceph:dm-crypt")
+
+    def test_leaves_a_connected_plug_alone(self):
+        problem, _, connect, restart = self._ensure(
+            {"storage-encryption": "microceph"}, connected=True
+        )
+        assert problem is None
+        connect.assert_not_called()
+        restart.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("config", "channels"),
+        [
+            ({"storage-encryption": "none"}, None),
+            ({"storage-encryption": "microceph"}, {"microceph": ""}),
+        ],
+    )
+    def test_does_nothing_without_microceph_encryption(self, config, channels):
+        _, plug_connected, connect, _ = self._ensure(config, channels)
+        plug_connected.assert_not_called()
+        connect.assert_not_called()
+
+    def test_reports_a_failed_connection(self):
+        import snap
+
+        problem, _, _, restart = self._ensure(
+            {"storage-encryption": "microceph"}, error=snap.SnapError("no slot")
+        )
+        assert problem == "Snap connect: no slot"
+        restart.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -614,6 +760,71 @@ options:
             harness.cleanup()
 
 
+class TestCheckStorageEncryption:
+    def _check(self, config, warned=False, initialized=False, enrolled="", published=""):
+        from charm import MicroCloudCharm
+
+        stub = MagicMock(spec=MicroCloudCharm)
+        stub.config = config
+        stub._stored.storage_encrypt_warned = warned
+        stub._stored.storage_encryption_mode = enrolled
+        stub._stored.storage_encryption_published = published
+        return MicroCloudCharm._check_storage_encryption(stub, initialized), stub
+
+    def test_records_the_mode_the_unit_published_before_joining(self):
+        _, stub = self._check({"storage-encryption": "none"})
+        assert stub._stored.storage_encryption_published == "none"
+
+        # The config changed while the join session ran.
+        _, stub = self._check(
+            {"storage-encryption": "microceph"}, initialized=True, published="none"
+        )
+        assert stub._stored.storage_encryption_mode == "none"
+
+    def test_records_the_mode_once_joined(self):
+        _, stub = self._check({"storage-encryption": "microceph"}, initialized=True)
+        assert stub._stored.storage_encryption_mode == "microceph"
+
+    def test_does_not_record_before_joining(self):
+        _, stub = self._check({"storage-encryption": "microceph"})
+        assert stub._stored.storage_encryption_mode == ""
+
+    def test_keeps_the_recorded_mode(self):
+        _, stub = self._check(
+            {"storage-encryption": "none"}, initialized=True, enrolled="microceph"
+        )
+        assert stub._stored.storage_encryption_mode == "microceph"
+
+    def test_a_unit_joined_before_the_option_records_what_storage_encrypt_meant(self):
+        _, stub = self._check({"storage-encrypt": True}, initialized=True)
+        assert stub._stored.storage_encryption_mode == "microceph"
+
+    def test_default_is_no_problem(self):
+        problem, stub = self._check({"storage-encryption": "none", "storage-encrypt": False})
+        assert problem is None
+        assert stub._stored.storage_encrypt_warned is False
+
+    def test_deprecated_option_is_logged_once(self, caplog):
+        config = {"storage-encryption": "none", "storage-encrypt": True}
+
+        problem, stub = self._check(config)
+        assert problem is None
+        assert stub._stored.storage_encrypt_warned is True
+        assert "storage-encrypt is deprecated" in caplog.text
+
+        caplog.clear()
+        self._check(config, warned=True)
+        assert "storage-encrypt is deprecated" not in caplog.text
+
+    def test_deprecated_option_with_a_mode_blocks(self):
+        problem, _ = self._check({"storage-encryption": "microceph", "storage-encrypt": True})
+        assert problem == "storage-encrypt is deprecated; unset it"
+
+    def test_unknown_mode_blocks(self):
+        problem, _ = self._check({"storage-encryption": "luks", "storage-encrypt": False})
+        assert problem == "storage-encryption must be one of none, microceph, not 'luks'"
+
+
 class TestStorageProblem:
     def _check(self, *, ceph=(), microceph="tentacle/stable", error=None):
         from charm import MicroCloudCharm
@@ -669,6 +880,42 @@ class TestProvisionedServiceAddresses:
         stub._sessions.stand_down.assert_called_once_with(None)
         stub._reconcile_orchestrator.assert_not_called()
         stub._reconcile_member.assert_not_called()
+
+    def test_an_encryption_problem_withdraws_readiness_before_formation(self):
+        from charm import MicroCloudCharm
+
+        stub = _charm_stub()
+        stub._network = MagicMock(spec=UnitNetwork)
+        stub._coordinator = MagicMock()
+        stub._relations = MagicMock()
+        stub._sessions = MagicMock()
+        stub._ovn_access.before_formation.return_value = None
+        stub._network.ovn_uplink_interface.return_value = ("", None)
+        stub._network.resolve_service_networks.return_value = None
+        stub._check_storage_encryption.return_value = "storage-encrypt is deprecated; unset it"
+        with patch("charm.microcloud.is_initialized", return_value=False):
+            MicroCloudCharm._reconcile(stub)
+
+        assert stub.unit.status == ops.BlockedStatus("storage-encrypt is deprecated; unset it")
+        stub._coordinator.publish_ready.assert_called_once_with(ready=False)
+        stub._sessions.stand_down.assert_called_once_with(None)
+
+    def test_an_encryption_problem_does_not_stop_a_joined_unit(self):
+        from charm import MicroCloudCharm
+
+        stub = _charm_stub()
+        stub._network = MagicMock(spec=UnitNetwork)
+        stub._coordinator = MagicMock()
+        stub._network.ovn_uplink_interface.return_value = ("", None)
+        stub._network.resolve_service_networks.return_value = None
+        stub._network.service_addresses.return_value = {}
+        stub._storage_ceph_paths.return_value = ([], None)
+        stub._check_storage_encryption.return_value = "storage-encrypt is deprecated; unset it"
+        with patch("charm.microcloud.is_initialized", return_value=True):
+            MicroCloudCharm._reconcile(stub)
+
+        stub._coordinator.publish_identity.assert_called_once()
+        stub._coordinator.publish_ready.assert_not_called()
 
     def test_provisioned_addresses_pass_to_peers(self):
         from charm import MicroCloudCharm
@@ -1321,17 +1568,25 @@ class TestJoinSessions:
         assert dialing.call_args.args[1][1] == passphrase
         assert passphrase != session.session_passphrase("secret", "an-earlier-session")
 
-    def test_initiator_takes_wipe_and_encrypt_of_its_own_units_from_the_config(self):
-        """What a unit published lags behind a config change until its next hook."""
-        node1 = self._system("node1", "10.0.0.2")
-        sessions = self._leader(systems=[node1])
-        sessions._config = {"session-timeout": 300, "storage-wipe": True, "storage-encrypt": True}
+    def test_initiator_takes_wipe_from_the_config_and_encrypt_from_each_unit(self):
+        """A unit is asked to encrypt only once it has prepared MicroCeph to."""
+        from dataclasses import replace
+
+        caught_up = replace(self._system("node1", "10.0.0.2"), storage_encrypt=True)
+        lagging = self._system("node2", "10.0.0.3")
+        sessions = self._leader(systems=[caught_up, lagging])
+        sessions._config = {
+            "session-timeout": 300,
+            "storage-wipe": True,
+            "storage-encryption": "microceph",
+        }
         sessions._preseed_inputs = MagicMock(side_effect=lambda *args: args[2])
 
-        _, start, _ = self._lead(sessions, initialized=True, pending=[node1])
+        _, start, _ = self._lead(sessions, initialized=True, pending=[caught_up, lagging])
 
-        [entry] = start.call_args.args[1]
-        assert (entry.name, entry.storage_wipe, entry.storage_encrypt) == ("node1", True, True)
+        entries = {entry.name: entry for entry in start.call_args.args[1]}
+        assert (entries["node1"].storage_wipe, entries["node1"].storage_encrypt) == (True, True)
+        assert (entries["node2"].storage_wipe, entries["node2"].storage_encrypt) == (True, False)
 
     def test_leader_still_reports_forming_once_it_has_joined(self):
         """The leader is clustered well before the joiners it lists have finished."""

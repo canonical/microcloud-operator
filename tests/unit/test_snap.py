@@ -178,3 +178,24 @@ def test_services_parses_snap_services_output():
 
     with patch("subprocess.run", side_effect=OSError("no snap")), pytest.raises(snap.SnapError):
         snap.services("microovn")
+
+
+_CONNECTIONS = (
+    "Interface  Plug                Slot        Notes\n"
+    "block-devices  microceph:block-devices  :block-devices  -\n"
+    "{dm_crypt}\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("line", "connected"),
+    [
+        ("dm-crypt  microceph:dm-crypt  :dm-crypt  manual", True),
+        ("dm-crypt  microceph:dm-crypt  -  -", False),
+        ("", False),
+    ],
+)
+def test_plug_connected(line, connected):
+    with patch("snap._run", return_value=_CONNECTIONS.format(dm_crypt=line)) as run:
+        assert snap.plug_connected("microceph:dm-crypt") is connected
+    run.assert_called_once_with(["snap", "connections", "microceph"])
