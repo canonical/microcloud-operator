@@ -308,7 +308,8 @@ config:
         Ceph public address for the OSDs on that node, for example
         '{"0": "fd00:0:0:401::/64", "1": "fd00:0:0:402::/64"}'. Set it
         together with ceph-internal-numa-networks, for the same NUMA nodes;
-        both empty turns NUMA steering off.
+        both empty turns NUMA steering off (clearing them removes the per-OSD
+        options and mgr/mds pins and restarts affected OSDs).
 
 
         The machine's deployment puts one address per NUMA node and Ceph
@@ -321,7 +322,8 @@ config:
         addresses of ceph-public-network and ceph-internal-network. A disk
         with no NUMA information counts as node 0. Every OSD also gets
         ms_bind_before_connect, so that outgoing connections leave from the
-        bound address. OSDs whose options change are restarted one at a time.
+        bound address. OSDs whose options change are restarted at most one per
+        hook.
         A unit whose host has no steered address at all reports "NUMA
         steering disabled" in its status. No /64 may overlap another one or
         ceph-public-network or ceph-internal-network.

@@ -30,7 +30,7 @@ server on the host are pinned to the unsteered public address, since Ceph
 would otherwise bind them to the newest address in its networks.
 
 Ceph reads these options when an OSD starts, so an OSD whose options change
-is restarted, one at a time, and only while every other OSD is up.
+is restarted, at most one per hook, and only while every other OSD is up.
 """
 
 import ipaddress
@@ -39,7 +39,7 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Hashable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -60,6 +60,10 @@ RESTART_TIMEOUT = 300
 NumaNetworks = dict[str, dict[int, ipaddress.IPv6Network]]
 
 
+# The per-OSD options managed by NUMA steering.
+OSD_STEERING_OPTIONS = ("public_addr", "cluster_addr", "osd_numa_node")
+
+
 class SteeringError(Exception):
     """Raised when the disks or Ceph cannot be read or changed."""
 
@@ -69,27 +73,69 @@ class SteeringError(Exception):
 # ----------------------------------------------------------------------
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """YAML SafeLoader that rejects duplicate keys within a mapping."""
+
+
+def _construct_unique_mapping(
+    loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False
+) -> dict[Any, Any]:
+    if not isinstance(node, yaml.MappingNode):
+        raise yaml.constructor.ConstructorError(
+            None, None, f"expected a mapping node, but found {node.id}", node.start_mark
+        )
+    loader.flatten_mapping(node)
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if not isinstance(key, Hashable):
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                "found unhashable key",
+                key_node.start_mark,
+            )
+        if key in mapping:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"duplicate key {key!r}",
+                key_node.start_mark,
+            )
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeyLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
+)
+
+
 def _parse_map(option: str, raw: str) -> tuple[dict[int, ipaddress.IPv6Network], str | None]:
     """Parse one NUMA network map: a JSON or YAML map of NUMA node to IPv6 /64."""
     try:
-        parsed = yaml.safe_load(raw)
+        # Same safe constructor set as yaml.safe_load, rejecting duplicate keys.
+        parsed = yaml.load(raw, Loader=_UniqueKeyLoader)
     except yaml.YAMLError as exc:
         return {}, f"Cannot parse {option}: {exc}"
     if not isinstance(parsed, dict):
         return {}, f"{option} must map each NUMA node to an IPv6 /64"
 
-    found = {}
+    found: dict[int, ipaddress.IPv6Network] = {}
     for key, value in parsed.items():
         # YAML reads an unquoted 0 as an int, JSON gives "0"; neither may be a bool.
         if isinstance(key, bool) or not re.fullmatch(r"[0-9]+", str(key)):
             return {}, f"{option}: NUMA node {key!r} is not a non-negative integer"
+        node = int(str(key))
+        if node in found:
+            return {}, f"{option}: duplicate NUMA node {node}"
         try:
             network = ipaddress.ip_network(str(value))
         except ValueError:
             network = None
         if not isinstance(network, ipaddress.IPv6Network) or network.prefixlen != NUMA_PREFIXLEN:
             return {}, f"{option}: {value!r} for NUMA node {key} is not an IPv6 /64"
-        found[int(str(key))] = network
+        found[node] = network
     return found, None
 
 
@@ -278,14 +324,15 @@ def bindings(
 def changes(
     wanted: list[Binding],
     current: Mapping[int, Mapping[str, str]],
-    running_bind: Mapping[int, bool],
+    running: Mapping[int, Mapping[str, str] | None],
 ) -> dict[int, Change]:
     """Return what to change on each OSD that needs a restart.
 
     ``current`` holds each OSD's options in Ceph's configuration and
-    ``running_bind`` whether its daemon runs with ``ms_bind_before_connect``.
-    An OSD whose daemon does not yet run with it needs a restart even if its
-    own options are right.
+    ``running`` holds each OSD daemon's live configuration (from
+    ``running_osd_options``), or None if the daemon could not be asked.
+    An OSD whose daemon does not yet run with ``ms_bind_before_connect`` or
+    the wanted addresses needs a restart even if its stored config matches.
     """
     found = {}
     for binding in wanted:
@@ -294,8 +341,48 @@ def changes(
         remove = (
             ("osd_numa_node",) if binding.numa_node is None and "osd_numa_node" in have else ()
         )
-        if diff or remove or not running_bind.get(binding.osd, False):
+        live = running.get(binding.osd)
+        if live is None:
+            needs_restart = True
+        else:
+            want_numa = str(binding.numa_node) if binding.numa_node is not None else "-1"
+            needs_restart = (
+                live.get(BIND_BEFORE_CONNECT) != "true"
+                or not _same("public_addr", live.get("public_addr"), binding.public_addr)
+                or not _same("cluster_addr", live.get("cluster_addr"), binding.cluster_addr)
+                or live.get("osd_numa_node", "-1") != want_numa
+            )
+        if diff or remove or needs_restart:
             found[binding.osd] = Change(diff, remove)
+    return found
+
+
+def unbind_changes(
+    osds: Iterable[int],
+    current: Mapping[int, Mapping[str, str]],
+    running: Mapping[int, Mapping[str, str] | None],
+) -> dict[int, Change]:
+    """Return what to remove on each OSD to undo NUMA steering bindings.
+
+    Checks both stored options and live daemon config so a hook interrupted
+    between ``config rm`` and restart still restarts the OSD onto unpinned
+    defaults.
+    """
+    found = {}
+    for osd in sorted(osds):
+        have = current.get(osd, {})
+        remove = tuple(option for option in OSD_STEERING_OPTIONS if option in have)
+        live = running.get(osd)
+        if live is None:
+            needs_restart = True
+        else:
+            needs_restart = (
+                live.get("public_addr", "-") not in ("", "-")
+                or live.get("cluster_addr", "-") not in ("", "-")
+                or live.get("osd_numa_node", "-1") not in ("", "-1")
+            )
+        if remove or needs_restart:
+            found[osd] = Change({}, remove)
     return found
 
 
@@ -347,11 +434,21 @@ def local_disks(hostname: str) -> dict[int, str]:
     """Return the OSD number and device path of each OSD on ``hostname``."""
     listed = _json("microceph", "disk", "list", "--json")
     disks = listed.get("ConfiguredDisks") if isinstance(listed, dict) else None
-    return {
-        int(disk["osd"]): str(disk["path"])
-        for disk in disks or []
-        if isinstance(disk, dict) and disk.get("location") == hostname and "osd" in disk
-    }
+    found: dict[int, str] = {}
+    for disk in disks or []:
+        if not isinstance(disk, dict) or disk.get("location") != hostname or "osd" not in disk:
+            continue
+        try:
+            osd = int(disk["osd"])
+        except (TypeError, ValueError) as exc:
+            raise SteeringError(
+                f"Unexpected OSD id {disk['osd']!r} in microceph disk list"
+            ) from exc
+        path = disk.get("path")
+        if not isinstance(path, str) or not path:
+            raise SteeringError(f"Missing device path for osd.{osd} in microceph disk list")
+        found[osd] = path
+    return found
 
 
 def public_networks() -> list[ipaddress.IPv6Network]:
@@ -463,6 +560,28 @@ def pin_daemon(daemon: str, hostname: str, public: str) -> None:
     _run("microceph.ceph", "config", "set", f"{daemon}.{hostname}", "public_addr", public)
 
 
+def unpin_daemon(daemon: str, hostname: str) -> None:
+    """Remove ``public_addr`` for this host's ``daemon``."""
+    _run("microceph.ceph", "config", "rm", f"{daemon}.{hostname}", "public_addr")
+
+
+def daemon_unpins(
+    hostname: str,
+    dump: Mapping[str, Mapping[str, str]],
+    running: Mapping[str, str | None],
+) -> tuple[list[str], list[str]]:
+    """Return the daemons whose ``public_addr`` pin to remove, and those to restart."""
+    to_remove = []
+    to_restart = []
+    for daemon in PUBLIC_DAEMONS:
+        if "public_addr" in dump.get(f"{daemon}.{hostname}", {}):
+            to_remove.append(daemon)
+        live = running.get(daemon)
+        if live is not None and live not in ("", "-"):
+            to_restart.append(daemon)
+    return to_remove, to_restart
+
+
 def restart_daemon(daemon: str) -> None:
     """Restart this host's ``daemon``; MicroCeph runs one of each per host."""
     _run("snap", "restart", f"microceph.{daemon}", timeout=180)
@@ -492,19 +611,31 @@ def ensure_bind_before_connect(dump: Mapping[str, Mapping[str, str]]) -> None:
         _run("microceph.ceph", "config", "set", "osd", BIND_BEFORE_CONNECT, "true")
 
 
-def runs_bind_before_connect(osd: int) -> bool:
-    """Return True if ``osd.<n>``'s daemon runs with ``ms_bind_before_connect``.
-
-    False also when the daemon cannot be asked, for example while it is down.
-    """
-    result = subprocess.run(
-        ["microceph.ceph", "config", "show", f"osd.{osd}", BIND_BEFORE_CONNECT],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    return result.returncode == 0 and result.stdout.strip() == "true"
+def running_osd_options(osd: int) -> dict[str, str] | None:
+    """Return the live configuration of ``osd.<n>``, or None if it cannot be asked."""
+    try:
+        result = subprocess.run(
+            ["microceph.ceph", "config", "show", f"osd.{osd}", "--format", "json"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SteeringError(f"microceph.ceph config show osd.{osd} failed: {exc}") from exc
+    if result.returncode != 0:
+        return None
+    try:
+        entries = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(entries, list):
+        return None
+    return {
+        str(entry["name"]): str(entry["value"])
+        for entry in entries
+        if isinstance(entry, dict) and "name" in entry and "value" in entry
+    }
 
 
 def apply(osd: int, change: Change) -> None:
@@ -530,11 +661,33 @@ def down_osds() -> list[int]:
     """Return the OSDs that are in the cluster but not up."""
     dump = _json("microceph.ceph", "osd", "dump", "--format", "json")
     osds = dump.get("osds") if isinstance(dump, dict) else None
-    return sorted(
-        int(osd["osd"])
-        for osd in osds or []
-        if isinstance(osd, dict) and osd.get("in") == 1 and osd.get("up") != 1
-    )
+    found: list[int] = []
+    for osd in osds or []:
+        if not isinstance(osd, dict) or osd.get("in") != 1 or osd.get("up") == 1:
+            continue
+        try:
+            found.append(int(osd["osd"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise SteeringError(f"Unexpected OSD entry {osd!r} in ceph osd dump") from exc
+    return sorted(found)
+
+
+def _stop_process(osd: int) -> None:
+    """Send SIGTERM to ``osd.<n>``'s process, treating "not running" as already stopped."""
+    try:
+        result = subprocess.run(
+            ["pkill", "-TERM", "-f", f"^ceph-osd --cluster ceph --id {osd}$"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SteeringError(f"pkill -TERM -f failed: {exc}") from exc
+    if result.returncode not in (0, 1):
+        raise SteeringError(
+            f"pkill -TERM -f failed (rc={result.returncode}): {result.stderr.strip()}"
+        )
 
 
 def restart(osd: int, timeout: float = RESTART_TIMEOUT) -> None:
@@ -542,9 +695,10 @@ def restart(osd: int, timeout: float = RESTART_TIMEOUT) -> None:
 
     MicroCeph runs every OSD of the host from one service, which starts any
     OSD that is not running when it is reloaded. Stopping this OSD's process
-    and reloading the service restarts only this OSD.
+    and reloading the service restarts only this OSD. If the process is
+    already stopped, ``pkill`` exits 1 and the reload starts it back up.
     """
-    _run("pkill", "-TERM", "-f", f"^ceph-osd --cluster ceph --id {osd}$")
+    _stop_process(osd)
     deadline = time.monotonic() + timeout
     while _process_running(osd):
         if time.monotonic() > deadline:

@@ -72,6 +72,11 @@ class TestNumaNetworks:
             ('{"0": "fd00:0:0:401::/56", "1": "fd00:0:0:402::/64"}', "is not an IPv6 /64"),
             ('{"0": "10.0.0.0/24", "1": "fd00:0:0:402::/64"}', "is not an IPv6 /64"),
             ('{"0": "fd00:0:0:401::1/64", "1": "fd00:0:0:402::/64"}', "is not an IPv6 /64"),
+            ('{"7": "fd00:0:0:401::/64", "007": "fd00:0:0:402::/64"}', "duplicate NUMA node 7"),
+            ('{0: "fd00:0:0:401::/64", "0": "fd00:0:0:402::/64"}', "duplicate NUMA node 0"),
+            ('{"0": "fd00:0:0:401::/64", "0": "fd00:0:0:402::/64"}', "duplicate key"),
+            ("0: fd00:0:0:401::/64\n0: fd00:0:0:402::/64\n", "duplicate key"),
+            ('{[0]: "fd00:0:0:401::/64"}', "Cannot parse ceph-public-numa-networks"),
         ],
     )
     def test_rejects_a_bad_map(self, value, problem):
@@ -246,12 +251,25 @@ class TestBindings:
         ]
 
 
-class TestChanges:
-    BOUND = {1: True}
+def _live(
+    binding: Binding, *, bind_before_connect: bool = True, **overrides: str
+) -> dict[str, str]:
+    """Return a daemon's live config dict matching ``binding``."""
+    options = {
+        "ms_bind_before_connect": "true" if bind_before_connect else "false",
+        "public_addr": f"v2:[{binding.public_addr}]:0/0",
+        "cluster_addr": f"v2:[{binding.cluster_addr}]:0/0",
+    }
+    if binding.numa_node is not None:
+        options["osd_numa_node"] = str(binding.numa_node)
+    options.update(overrides)
+    return options
 
+
+class TestChanges:
     def test_options_of_a_steered_osd(self):
         wanted = [Binding(1, "fd00:0:0:401::6", "fd00:0:0:301::6", 0)]
-        assert steering.changes(wanted, {}, self.BOUND) == {
+        assert steering.changes(wanted, {}, {1: _live(wanted[0])}) == {
             1: Change(
                 {
                     "public_addr": "fd00:0:0:401::6",
@@ -270,15 +288,48 @@ class TestChanges:
                 "osd_numa_node": "1",
             }
         }
-        assert steering.changes(wanted, current, self.BOUND) == {1: Change({}, ("osd_numa_node",))}
+        assert steering.changes(wanted, current, {1: _live(wanted[0])}) == {
+            1: Change({}, ("osd_numa_node",))
+        }
 
     def test_a_bound_osd_is_left_alone(self):
         wanted = [Binding(1, "fd00:0:0:401::6", "fd00:0:0:301::6", 0)]
-        assert steering.changes(wanted, {1: wanted[0].options()}, self.BOUND) == {}
+        assert steering.changes(wanted, {1: wanted[0].options()}, {1: _live(wanted[0])}) == {}
 
     def test_an_osd_not_running_with_bind_before_connect_is_restarted(self):
         wanted = [Binding(1, "fd00:0:0:401::6", "fd00:0:0:301::6", 0)]
-        assert steering.changes(wanted, {1: wanted[0].options()}, {1: False}) == {1: Change()}
+        live = _live(wanted[0], bind_before_connect=False)
+        assert steering.changes(wanted, {1: wanted[0].options()}, {1: live}) == {1: Change()}
+
+    @pytest.mark.parametrize(
+        "stale",
+        [
+            {"public_addr": "v2:[fd00:0:0:400::6]:0/0"},
+            {"cluster_addr": "v2:[fd00:0:0:300::6]:0/0"},
+            {"osd_numa_node": "-1"},
+            {"osd_numa_node": "1"},
+        ],
+    )
+    def test_an_osd_with_stale_live_options_is_restarted(self, stale):
+        """A hook dying between apply and restart still triggers a restart."""
+        wanted = [Binding(1, "fd00:0:0:401::6", "fd00:0:0:301::6", 0)]
+        live = _live(wanted[0], **stale)
+        assert steering.changes(wanted, {1: wanted[0].options()}, {1: live}) == {1: Change()}
+
+    def test_an_osd_missing_live_numa_node_is_restarted(self):
+        wanted = [Binding(1, "fd00:0:0:401::6", "fd00:0:0:301::6", 0)]
+        live = _live(wanted[0])
+        del live["osd_numa_node"]
+        assert steering.changes(wanted, {1: wanted[0].options()}, {1: live}) == {1: Change()}
+
+    def test_an_unsteered_osd_still_running_with_a_numa_pin_is_restarted(self):
+        wanted = [Binding(1, "fd00:0:0:400::6", "fd00:0:0:300::6")]
+        live = _live(wanted[0], osd_numa_node="1")
+        assert steering.changes(wanted, {1: wanted[0].options()}, {1: live}) == {1: Change()}
+
+    def test_a_down_osd_with_matching_config_is_restarted(self):
+        wanted = [Binding(1, "fd00:0:0:401::6", "fd00:0:0:301::6", 0)]
+        assert steering.changes(wanted, {1: wanted[0].options()}, {1: None}) == {1: Change()}
 
     @pytest.mark.parametrize(
         "have",
@@ -291,16 +342,53 @@ class TestChanges:
     def test_an_address_matches_as_ceph_stores_it(self, have):
         wanted = [Binding(1, "fd00:0:0:400:0:1:0:8", "fd00:300::6")]
         current = {1: {"public_addr": have, "cluster_addr": "fd00:300::6"}}
-        assert steering.changes(wanted, current, self.BOUND) == {}
+        assert steering.changes(wanted, current, {1: _live(wanted[0], public_addr=have)}) == {}
 
     def test_a_different_address_still_differs(self):
         wanted = [Binding(1, "fd00:400::7", "fd00:300::7")]
         current = {
             1: {"public_addr": "v2:[fd00:400::6]:0/0", "cluster_addr": "v2:[fd00:300::7]:0/0"}
         }
-        assert steering.changes(wanted, current, self.BOUND) == {
+        assert steering.changes(wanted, current, {1: _live(wanted[0])}) == {
             1: Change({"public_addr": "fd00:400::7"})
         }
+
+
+class TestUnbindChanges:
+    def test_removes_stored_steering_options(self):
+        current = {
+            1: {
+                "public_addr": "v2:[fd00:0:0:401::6]:0/0",
+                "cluster_addr": "v2:[fd00:0:0:301::6]:0/0",
+                "osd_numa_node": "0",
+                "other_option": "keep",
+            }
+        }
+        assert steering.unbind_changes([1], current, {1: {"ms_bind_before_connect": "true"}}) == {
+            1: Change({}, ("public_addr", "cluster_addr", "osd_numa_node"))
+        }
+
+    @pytest.mark.parametrize(
+        "live",
+        [
+            {"public_addr": "v2:[fd00:0:0:401::6]:0/0"},
+            {"cluster_addr": "v2:[fd00:0:0:301::6]:0/0"},
+            {"osd_numa_node": "0"},
+            None,
+        ],
+    )
+    def test_restarts_osd_when_stored_options_are_gone_but_live_state_remains(self, live):
+        assert steering.unbind_changes([1], {1: {}}, {1: live}) == {1: Change()}
+
+    @pytest.mark.parametrize(
+        "live",
+        [
+            {"ms_bind_before_connect": "true"},
+            {"public_addr": "-", "cluster_addr": "-", "osd_numa_node": "-1"},
+        ],
+    )
+    def test_leaves_already_unbound_osd_alone(self, live):
+        assert steering.unbind_changes([1], {1: {}}, {1: live}) == {}
 
 
 class TestOutsidePublicNetwork:
@@ -375,6 +463,23 @@ class TestDaemonPins:
             assert steering.running_public_addr("mds.node1") is None
 
 
+class TestDaemonUnpins:
+    def test_removes_stored_pins_and_restarts_pinned_daemons(self):
+        dump = {
+            "mgr.node1": {"public_addr": "v2:[fd00:0:0:400::6]:0/0"},
+            "mds.node1": {"public_addr": "v2:[fd00:0:0:400::6]:0/0"},
+        }
+        running = {"mgr": "v2:[fd00:0:0:400::6]:0/0", "mds": "-"}
+        assert steering.daemon_unpins("node1", dump, running) == (["mgr", "mds"], ["mgr"])
+
+    def test_restarts_daemon_still_running_with_pin_after_config_rm(self):
+        running = {"mgr": "v2:[fd00:0:0:400::6]:0/0", "mds": None}
+        assert steering.daemon_unpins("node1", {}, running) == ([], ["mgr"])
+
+    def test_clean_daemons_are_left_alone(self):
+        assert steering.daemon_unpins("node1", {}, {"mgr": "-", "mds": None}) == ([], [])
+
+
 class TestPublicNetworks:
     def test_reads_a_list(self):
         done = _completed("fd00:0:0:400::/64, fd00:0:0:401::/64\n")
@@ -420,6 +525,20 @@ class TestCeph:
                 3: "/dev/disk/by-id/c",
             }
 
+    @pytest.mark.parametrize(
+        ("disk", "match"),
+        [
+            ({"osd": "not-an-int", "path": "/dev/a", "location": "node1"}, "Unexpected OSD id"),
+            ({"osd": 1, "location": "node1"}, "Missing device path for osd.1"),
+            ({"osd": 1, "path": "", "location": "node1"}, "Missing device path for osd.1"),
+        ],
+    )
+    def test_local_disks_rejects_malformed_entries(self, disk, match):
+        listed = {"ConfiguredDisks": [disk]}
+        with patch("steering.subprocess.run", return_value=_completed(json.dumps(listed))):
+            with pytest.raises(SteeringError, match=match):
+                steering.local_disks("node1")
+
     def test_config_dump_by_section(self):
         dump = [
             {"section": "global", "name": "public_network", "value": "fd00:400::/64"},
@@ -450,19 +569,45 @@ class TestCeph:
         else:
             run.assert_not_called()
 
-    @pytest.mark.parametrize(
-        ("done", "running"),
-        [(_completed("true\n"), True), (_completed("false\n"), False), (_completed("", 2), False)],
-    )
-    def test_runs_bind_before_connect(self, done, running):
+    def test_running_osd_options(self):
+        entries = [
+            {"name": "ms_bind_before_connect", "value": "true"},
+            {"name": "public_addr", "value": "v2:[fd00:0:0:401::6]:0/0"},
+            {"name": "osd_numa_node", "value": "0"},
+        ]
+        done = _completed(json.dumps(entries))
         with patch("steering.subprocess.run", return_value=done) as run:
-            assert steering.runs_bind_before_connect(3) is running
+            assert steering.running_osd_options(3) == {
+                "ms_bind_before_connect": "true",
+                "public_addr": "v2:[fd00:0:0:401::6]:0/0",
+                "osd_numa_node": "0",
+            }
         assert run.call_args.args[0] == [
             "microceph.ceph",
             "config",
             "show",
             "osd.3",
-            "ms_bind_before_connect",
+            "--format",
+            "json",
+        ]
+
+    @pytest.mark.parametrize(
+        "done",
+        [_completed("", 2), _completed("not-json"), _completed("{}")],
+    )
+    def test_running_osd_options_returns_none_when_unavailable(self, done):
+        with patch("steering.subprocess.run", return_value=done):
+            assert steering.running_osd_options(3) is None
+
+    def test_unpin_daemon(self):
+        with patch("steering.subprocess.run", return_value=_completed()) as run:
+            steering.unpin_daemon("mgr", "node1")
+        assert list(run.call_args.args[0]) == [
+            "microceph.ceph",
+            "config",
+            "rm",
+            "mgr.node1",
+            "public_addr",
         ]
 
     def test_apply_sets_then_removes(self):
@@ -484,6 +629,12 @@ class TestCeph:
         with patch("steering.subprocess.run", return_value=_completed(json.dumps(dump))):
             assert steering.down_osds() == [1]
 
+    def test_down_osds_rejects_malformed_entry(self):
+        dump = {"osds": [{"up": 0, "in": 1}]}
+        with patch("steering.subprocess.run", return_value=_completed(json.dumps(dump))):
+            with pytest.raises(SteeringError, match="Unexpected OSD entry"):
+                steering.down_osds()
+
     def test_a_failing_command_raises(self):
         error = subprocess.CalledProcessError(1, ["microceph"], stderr="no daemon\n")
         with patch("steering.subprocess.run", side_effect=error):
@@ -500,22 +651,40 @@ class TestOkToStop:
 
 
 class TestRestart:
-    def test_stops_the_osd_then_reloads_the_service(self):
+    @pytest.mark.parametrize("pkill_rc", [0, 1])
+    def test_stops_the_osd_then_reloads_the_service(self, pkill_rc):
+        """Exits 1 from pkill means the process is already stopped; reload starts it."""
         with (
+            patch("steering.subprocess.run", return_value=_completed("", pkill_rc)) as sub_run,
             patch("steering._run") as run,
-            patch("steering._process_running", side_effect=[True, False]),
+            patch(
+                "steering._process_running",
+                side_effect=[True, False] if pkill_rc == 0 else [False],
+            ),
             patch("steering.down_osds", side_effect=[[2], []]),
             patch("steering.time.sleep"),
         ):
             steering.restart(2)
 
+        assert sub_run.call_args.args[0] == [
+            "pkill",
+            "-TERM",
+            "-f",
+            "^ceph-osd --cluster ceph --id 2$",
+        ]
         assert [c.args for c in run.call_args_list] == [
-            ("pkill", "-TERM", "-f", "^ceph-osd --cluster ceph --id 2$"),
             ("snap", "restart", "--reload", "microceph.osd"),
         ]
 
+    def test_raises_when_pkill_errors(self):
+        error = subprocess.CompletedProcess([], 2, "", "syntax error")
+        with patch("steering.subprocess.run", return_value=error):
+            with pytest.raises(SteeringError, match="pkill -TERM -f failed"):
+                steering.restart(2)
+
     def test_gives_up_when_the_osd_does_not_come_back(self):
         with (
+            patch("steering.subprocess.run", return_value=_completed("", 0)),
             patch("steering._run"),
             patch("steering._process_running", return_value=False),
             patch("steering.down_osds", return_value=[2]),

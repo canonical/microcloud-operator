@@ -2745,7 +2745,7 @@ class TestOsdSteering:
         disks=None,
         present=None,
         current=None,
-        running=True,
+        running=None,
         down=(),
         ok_to_stop=True,
         dump_error=None,
@@ -2753,6 +2753,7 @@ class TestOsdSteering:
         public_networks=("fd00:0:0:400::/64", "fd00:0:0:401::/64", "fd00:0:0:402::/64"),
         daemons=None,
         selected=None,
+        steering_active=False,
     ):
         import ipaddress
         from unittest.mock import MagicMock
@@ -2762,6 +2763,11 @@ class TestOsdSteering:
 
         stub = MagicMock(spec=MicroCloudCharm)
         stub._steering_note = ""
+        stub._stored.osd_steering_active = steering_active
+        stub._unbind_osds = lambda hostname: MicroCloudCharm._unbind_osds(stub, hostname)
+        stub._apply_one_osd_change = lambda pending, *, action: (
+            MicroCloudCharm._apply_one_osd_change(stub, pending, action=action)
+        )
         stub.config = {
             "snap-channel-microceph": "squid",
             "ceph-public-network": "fd00:0:0:400::/64",
@@ -2774,7 +2780,19 @@ class TestOsdSteering:
         stub._network.bind_address = lambda: bind_address
         disks = {1: "/dev/a", 2: "/dev/b"} if disks is None else disks
         present = self.PRESENT if present is None else present
-        dump = {f"osd.{osd}": options for osd, options in (current or {}).items()}
+        current = current or {}
+        dump = {f"osd.{osd}": options for osd, options in current.items()}
+        if running is None:
+            # By default, assume each OSD runs with whatever is in its stored
+            # config plus ms_bind_before_connect=true (matching already-applied OSDs).
+            def _running_for(osd):
+                opts = {"ms_bind_before_connect": "true", **current.get(osd, {})}
+                return opts
+        else:
+
+            def _running_for(osd):
+                return running.get(osd)
+
         if selected is None:
             selected = {
                 "fd00:0:0:400::/64": "fd00:0:0:400::6",
@@ -2785,7 +2803,7 @@ class TestOsdSteering:
 
         with (
             patch("charm.microcloud.hostname", return_value="node1"),
-            patch("charm.steering.local_disks", return_value=disks),
+            patch("charm.steering.local_disks", return_value=disks) as local_disks,
             patch("charm.steering.numa_node", side_effect={"/dev/a": 0, "/dev/b": 1}.get),
             patch(
                 "charm.loopback.host_addresses",
@@ -2799,18 +2817,21 @@ class TestOsdSteering:
             patch(
                 "charm.steering.config_dump",
                 **({"side_effect": dump_error} if dump_error else {"return_value": dump}),
-            ),
+            ) as config_dump,
             patch("charm.steering.public_networks", return_value=public_networks),
             patch("charm.steering.ensure_bind_before_connect") as ensure_bind,
-            patch("charm.steering.runs_bind_before_connect", return_value=running),
+            patch("charm.steering.running_osd_options", side_effect=_running_for),
             patch("charm.steering.down_osds", return_value=list(down)),
-            patch("charm.steering.ok_to_stop", return_value=ok_to_stop),
+            patch("charm.steering.ok_to_stop", return_value=ok_to_stop) as ok_stop,
             patch("charm.steering.apply") as apply,
             patch("charm.steering.restart") as restart,
         ):
             assert stub._network.resolve_service_networks() is None
             problem = MicroCloudCharm._osd_steering_problem(stub)
         stub.ensure_bind = ensure_bind
+        stub.config_dump = config_dump
+        stub.local_disks = local_disks
+        stub.ok_to_stop = ok_stop
         return stub, problem, apply, restart
 
     def _pins(self, running, dump=None):
@@ -2832,23 +2853,64 @@ class TestOsdSteering:
             )
         return [c.args[0] for c in pin.call_args_list], [c.args[0] for c in restart.call_args_list]
 
-    @pytest.mark.parametrize(
-        "config",
-        [
-            {"ceph-public-numa-networks": "", "ceph-internal-numa-networks": ""},
-            {"snap-channel-microceph": ""},
-        ],
-    )
-    def test_does_nothing_unless_asked(self, config):
-        _, problem, apply, restart = self._run(config=config)
+    def _unpins(self, running, dump=None):
+        """Run _unpin_public_daemons with ``running`` as each daemon's running public_addr."""
+        from unittest.mock import MagicMock
+
+        from charm import MicroCloudCharm
+
+        with (
+            patch(
+                "charm.steering.running_public_addr",
+                side_effect=lambda who: running.get(who.split(".")[0]),
+            ),
+            patch("charm.steering.unpin_daemon") as unpin,
+            patch("charm.steering.restart_daemon") as restart,
+        ):
+            MicroCloudCharm._unpin_public_daemons(
+                MagicMock(spec=MicroCloudCharm), "node1", dump or {}
+            )
+        return [c.args[0] for c in unpin.call_args_list], [
+            c.args[0] for c in restart.call_args_list
+        ]
+
+    def test_does_nothing_when_maps_are_empty_and_steering_was_never_active(self):
+        stub, problem, apply, restart = self._run(
+            config={"ceph-public-numa-networks": "", "ceph-internal-numa-networks": ""}
+        )
         assert problem is None
         apply.assert_not_called()
         restart.assert_not_called()
+        stub.config_dump.assert_not_called()
+        stub.local_disks.assert_not_called()
+        assert stub._steering_note == ""
 
-    def test_restarts_each_osd_with_its_numa_node_options(self):
+    def test_reports_status_note_when_maps_set_without_microceph(self):
+        stub, problem, apply, restart = self._run(config={"snap-channel-microceph": ""})
+        assert problem is None
+        apply.assert_not_called()
+        restart.assert_not_called()
+        assert stub._steering_note == "NUMA steering ignored: MicroCeph is disabled"
+
+    def test_no_status_note_when_both_maps_and_microceph_are_empty(self):
+        stub, problem, apply, restart = self._run(
+            config={
+                "snap-channel-microceph": "",
+                "ceph-public-numa-networks": "",
+                "ceph-internal-numa-networks": "",
+            }
+        )
+        assert problem is None
+        apply.assert_not_called()
+        restart.assert_not_called()
+        assert stub._steering_note == ""
+
+    def test_restarts_at_most_one_osd_per_hook(self):
+        import ops
+
         stub, problem, apply, restart = self._run()
         assert problem is None
-        assert [c.args[0] for c in apply.call_args_list] == [1, 2]
+        assert [c.args[0] for c in apply.call_args_list] == [1]
         assert apply.call_args_list[0].args[1] == steering.Change(
             {
                 "public_addr": "fd00:0:0:401::6",
@@ -2856,16 +2918,57 @@ class TestOsdSteering:
                 "osd_numa_node": "0",
             }
         )
-        assert apply.call_args_list[1].args[1].set["public_addr"] == "fd00:0:0:402::6"
-        assert [c.args for c in restart.call_args_list] == [(1,), (2,)]
+        assert [c.args for c in restart.call_args_list] == [(1,)]
         stub.ensure_bind.assert_called_once()
+        stub._hold_status.assert_called_once_with(ops.WaitingStatus("Waiting to steer osd.2"))
+        assert stub._stored.osd_steering_active is True
         assert stub._steering_note == ""
+
+        # Next hook steers the remaining OSD and stops holding status.
+        current = {1: steering.Binding(1, "fd00:0:0:401::6", "fd00:0:0:301::6", 0).options()}
+        stub2, problem2, apply2, restart2 = self._run(current=current, steering_active=True)
+        assert problem2 is None
+        assert [c.args[0] for c in apply2.call_args_list] == [2]
+        assert apply2.call_args_list[0].args[1] == steering.Change(
+            {
+                "public_addr": "fd00:0:0:402::6",
+                "cluster_addr": "fd00:0:0:302::6",
+                "osd_numa_node": "1",
+            }
+        )
+        assert [c.args for c in restart2.call_args_list] == [(2,)]
+        stub2._hold_status.assert_not_called()
 
     def test_an_osd_already_bound_is_left_alone(self):
         current = {1: steering.Binding(1, "fd00:0:0:401::6", "fd00:0:0:301::6", 0).options()}
         _, problem, apply, restart = self._run(current=current)
         assert problem is None
         assert [c.args for c in restart.call_args_list] == [(2,)]
+
+    def test_restarts_osd_whose_live_address_differs_from_stored_config(self):
+        current = {
+            1: steering.Binding(1, "fd00:0:0:401::6", "fd00:0:0:301::6", 0).options(),
+            2: steering.Binding(2, "fd00:0:0:402::6", "fd00:0:0:302::6", 1).options(),
+        }
+        running = {
+            1: {
+                "ms_bind_before_connect": "true",
+                "public_addr": "v2:[fd00:0:0:400::6]:0/0",
+                "cluster_addr": "v2:[fd00:0:0:301::6]:0/0",
+                "osd_numa_node": "0",
+            },
+            2: {
+                "ms_bind_before_connect": "true",
+                "public_addr": "v2:[fd00:0:0:402::6]:0/0",
+                "cluster_addr": "v2:[fd00:0:0:302::6]:0/0",
+                "osd_numa_node": "1",
+            },
+        }
+        stub, problem, apply, restart = self._run(current=current, running=running)
+        assert problem is None
+        assert apply.call_args_list[0].args == (1, steering.Change())
+        assert [c.args for c in restart.call_args_list] == [(1,)]
+        stub._hold_status.assert_not_called()
 
     def test_options_as_ceph_stores_them_are_not_set_again(self):
         """Ceph keeps an address as an address vector, not as it was set."""
@@ -2888,7 +2991,8 @@ class TestOsdSteering:
         assert problem is None
         assert [c.args[1].set for c in apply.call_args_list] == [
             {"public_addr": "fd00:0:0:400::6", "cluster_addr": "fd00:0:0:300::6"}
-        ] * 2
+        ]
+        assert [c.args for c in restart.call_args_list] == [(1,)]
         assert stub._steering_note == "NUMA steering disabled on node1"
 
     def test_provisioned_mode_binds_the_selected_unsteered_addresses(self):
@@ -2904,7 +3008,7 @@ class TestOsdSteering:
         assert problem is None
         assert [c.args[1].set for c in apply.call_args_list] == [
             {"public_addr": public, "cluster_addr": internal}
-        ] * 2
+        ]
         assert stub._steering_note == "NUMA steering disabled on node1"
 
     def test_keeps_public_addresses_that_cephs_public_network_does_not_cover(self):
@@ -2917,17 +3021,90 @@ class TestOsdSteering:
                 "cluster_addr": "fd00:0:0:301::6",
                 "osd_numa_node": "0",
             },
-            {
-                "public_addr": "fd00:0:0:400::6",
-                "cluster_addr": "fd00:0:0:302::6",
-                "osd_numa_node": "1",
-            },
         ]
+        assert [c.args for c in restart.call_args_list] == [(1,)]
         assert stub._steering_note == (
             "Ceph's public_network does not cover the steered public addresses "
             "fd00:0:0:401::6, fd00:0:0:402::6"
         )
         stub._pin_public_daemons.assert_not_called()
+
+    def test_clearing_maps_unbinds_osds_one_per_hook_and_unpins_daemons(self):
+        import ops
+
+        empty_maps = {"ceph-public-numa-networks": "", "ceph-internal-numa-networks": ""}
+        bound = {
+            1: steering.Binding(1, "fd00:0:0:401::6", "fd00:0:0:301::6", 0).options(),
+            2: steering.Binding(2, "fd00:0:0:402::6", "fd00:0:0:302::6", 1).options(),
+        }
+
+        # Hook 1 unpins mgr/mds, unbinds osd.1, and waits for osd.2.
+        stub1, problem1, apply1, restart1 = self._run(
+            config=empty_maps, current=bound, steering_active=True
+        )
+        assert problem1 is None
+        stub1._unpin_public_daemons.assert_called_once()
+        assert apply1.call_args_list[0].args == (
+            1,
+            steering.Change({}, ("public_addr", "cluster_addr", "osd_numa_node")),
+        )
+        assert [c.args for c in restart1.call_args_list] == [(1,)]
+        stub1._hold_status.assert_called_once_with(ops.WaitingStatus("Waiting to unbind osd.2"))
+        assert stub1._stored.osd_steering_active is True
+
+        # Hook 2 unbinds osd.2 and clears osd_steering_active.
+        remaining = {2: bound[2]}
+        stub2, problem2, apply2, restart2 = self._run(
+            config=empty_maps, current=remaining, steering_active=True
+        )
+        assert problem2 is None
+        assert apply2.call_args_list[0].args == (
+            2,
+            steering.Change({}, ("public_addr", "cluster_addr", "osd_numa_node")),
+        )
+        assert [c.args for c in restart2.call_args_list] == [(2,)]
+        stub2._hold_status.assert_not_called()
+        assert stub2._stored.osd_steering_active is False
+
+    def test_clearing_maps_without_osds_still_unpins_daemons_and_clears_state(self):
+        empty_maps = {"ceph-public-numa-networks": "", "ceph-internal-numa-networks": ""}
+        stub, problem, apply, restart = self._run(
+            config=empty_maps, disks={}, steering_active=True
+        )
+        assert problem is None
+        stub._unpin_public_daemons.assert_called_once()
+        apply.assert_not_called()
+        restart.assert_not_called()
+        assert stub._stored.osd_steering_active is False
+
+    def test_reports_an_unbind_error(self):
+        empty_maps = {"ceph-public-numa-networks": "", "ceph-internal-numa-networks": ""}
+        _, problem, _, restart = self._run(
+            config=empty_maps,
+            dump_error=steering.SteeringError("boom"),
+            steering_active=True,
+        )
+        assert problem == "Cannot unbind the Ceph OSDs: boom"
+        restart.assert_not_called()
+
+    def test_recovers_an_already_down_local_osd_first(self):
+        import ops
+
+        stub, problem, apply, restart = self._run(down=[2], ok_to_stop=False)
+        assert problem is None
+        assert [c.args[0] for c in apply.call_args_list] == [2]
+        assert [c.args for c in restart.call_args_list] == [(2,)]
+        stub.ok_to_stop.assert_not_called()
+        stub._hold_status.assert_called_once_with(ops.WaitingStatus("Waiting to steer osd.1"))
+
+    def test_unpinning_removes_pins_and_restarts_pinned_daemons(self):
+        dump = {
+            "mgr.node1": {"public_addr": "v2:[fd00:0:0:400::6]:0/0"},
+            "mds.node1": {"public_addr": "v2:[fd00:0:0:400::6]:0/0"},
+        }
+        removed, restarted = self._unpins({"mgr": "v2:[fd00:0:0:400::6]:0/0", "mds": "-"}, dump)
+        assert removed == ["mgr", "mds"]
+        assert restarted == ["mgr"]
 
     def test_pins_the_other_daemons_once_public_network_covers_the_numa_subnets(self):
         stub, problem, _, _ = self._run()
