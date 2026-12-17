@@ -30,6 +30,8 @@ def _charm_stub():
     stub._ovn_access = MagicMock()
     stub._ovn_access.before_formation.return_value = None
     stub._ovn_access.reconcile.return_value = None
+    stub._check_microceph_mode.return_value = None
+    stub._is_microceph_member.return_value = True
     stub._stored.transient_since = 0.0
     stub._stored.dpu_agent_address = ""
     stub._reconcile_dpu_agent_address.return_value = None
@@ -625,6 +627,7 @@ class TestStorageProblem:
         with (
             patch("charm.microcloud.hostname", return_value="node1"),
             patch("charm.lxd_cluster.own_name", return_value="member1"),
+            patch("charm.snap.is_installed", return_value=bool(microceph)),
             patch("charm.storage_health.problems", return_value=[]) as problems,
         ):
             if error:
@@ -2043,6 +2046,11 @@ class TestMemberReconcile:
         stub._hold_status.side_effect = lambda status: setattr(stub.unit, "status", status)
         stub._coordinator = MagicMock()
         stub._coordinator.cluster_mode.return_value = mode
+        stub._coordinator.microceph_member.return_value = True
+        stub._is_microceph_member.side_effect = lambda: MicroCloudCharm._is_microceph_member(stub)
+        stub._sync_ceph_client.side_effect = lambda *args, **kwargs: (
+            MicroCloudCharm._sync_ceph_client(stub, *args, **kwargs)
+        )
         stub._network = MagicMock(spec=UnitNetwork)
         stub._relations = MagicMock(spec=ClusterRelation)
         stub._relations.orchestrator_relation.return_value = (
@@ -2227,6 +2235,203 @@ class TestMemberReconcile:
             "still joining, or a member of another MicroCloud"
         )
 
+    def test_non_microceph_member_syncs_ceph_client_and_joins_without_microceph(self):
+        from ceph_client import CephClientConfig
+        from cluster_relation import OrchestratorFacts
+
+        ceph_cfg = CephClientConfig(
+            fsid="a2f5dde8-b470-4a84-8826-4a52abe373ab",
+            monitors="[fd2b:5d1a:7c93:400::11]",
+            ipv4=False,
+            ipv6=True,
+        )
+        facts = OrchestratorFacts(
+            snap_channels={
+                "lxd": "6/stable",
+                "microcloud": "3/stable",
+                "microceph": "tentacle/stable",
+            },
+            service_versions={"lxd": "6.9", "microcloud": "3.2", "microceph": "20.2.1"},
+            initialized=True,
+            storage=["ceph", "cephfs"],
+            ceph_client=ceph_cfg,
+            ceph_secret_id="secret:ceph-1",
+        )
+        stub = self._stub(facts=facts)
+        stub.config = {"snap-channel-microceph": ""}
+        stub._coordinator.microceph_member.return_value = False
+        stub._relations.ceph_keyring.return_value = "KEY=="
+
+        with (
+            patch("charm.snap.is_installed", return_value=False),
+            patch("charm.ceph_client.sync_host_files") as sync_files,
+        ):
+            problem, ensure_installed, _ = self._reconcile(stub)
+
+        assert problem is None
+        ensure_installed.assert_called_once_with({"lxd": "6/stable", "microcloud": "3/stable"}, {})
+        sync_files.assert_called_once_with(ceph_cfg, "KEY==")
+        stub._relations.publish_member.assert_any_call({}, ready=True)
+        assert stub._sessions.join_member.call_args.kwargs["microceph_member"] is False
+
+    def test_non_microceph_member_waits_for_ceph_client_config_when_ceph_pools_exist(self):
+        from cluster_relation import OrchestratorFacts
+
+        facts = OrchestratorFacts(
+            snap_channels={"lxd": "6/stable", "microceph": "tentacle/stable"},
+            service_versions={"lxd": "6.9", "microceph": "20.2.1"},
+            initialized=True,
+            storage=["ceph"],
+        )
+        stub = self._stub(facts=facts)
+        stub.config = {"snap-channel-microceph": ""}
+        stub._coordinator.microceph_member.return_value = False
+
+        with patch("charm.snap.is_installed", return_value=False):
+            problem, _, _ = self._reconcile(stub, versions={"lxd": "6.9"})
+
+        assert problem is None
+        assert stub.unit.status == ops.WaitingStatus("Waiting for Ceph client configuration")
+        stub._relations.publish_member.assert_any_call({}, ready=False)
+        stub._sessions.join_member.assert_not_called()
+
+    def test_non_microceph_member_skips_ceph_client_when_cluster_has_no_ceph_pools(self):
+        from cluster_relation import OrchestratorFacts
+
+        facts = OrchestratorFacts(
+            snap_channels={"lxd": "6/stable", "microceph": "tentacle/stable"},
+            service_versions={"lxd": "6.9", "microceph": "20.2.1"},
+            initialized=True,
+            storage=[],
+        )
+        stub = self._stub(facts=facts)
+        stub.config = {"snap-channel-microceph": ""}
+        stub._coordinator.microceph_member.return_value = False
+
+        with (
+            patch("charm.snap.is_installed", return_value=False),
+            patch("charm.ceph_client.sync_host_files") as sync_files,
+        ):
+            problem, _, _ = self._reconcile(stub, versions={"lxd": "6.9"})
+
+        assert problem is None
+        sync_files.assert_not_called()
+        stub._sessions.join_member.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("config", "system_patch", "microceph_installed", "expected"),
+        [
+            (
+                {"snap-channel-microceph": ""},
+                {"storage_ceph_paths": ["/dev/sdb"]},
+                False,
+                "ceph storage attached but MicroCeph is disabled on this application",
+            ),
+            (
+                {"snap-channel-microceph": "", "ceph-internal-network": "fd00:3::/64"},
+                {},
+                False,
+                "ceph-internal-network cannot be set when MicroCeph is disabled",
+            ),
+            (
+                {"snap-channel-microceph": ""},
+                {},
+                True,
+                "microceph snap is installed while snap-channel-microceph is empty; "
+                "remove it before joining",
+            ),
+        ],
+    )
+    def test_non_microceph_member_guards(
+        self, config, system_patch, microceph_installed, expected
+    ):
+        stub = self._stub()
+        stub.config = config
+        stub._coordinator.microceph_member.return_value = False
+        system = {**self._SYSTEM, **system_patch}
+
+        with patch("charm.snap.is_installed", return_value=microceph_installed):
+            problem, ensure_installed, _ = self._reconcile(stub, system=system)
+
+        assert problem == expected
+        ensure_installed.assert_not_called()
+        stub._sessions.join_member.assert_not_called()
+
+    def test_clustered_non_microceph_member_syncs_monitor_updates_and_preserves_files_on_detach(
+        self,
+    ):
+        from ceph_client import CephClientConfig
+        from charm import MicroCloudCharm
+        from cluster_relation import OrchestratorFacts
+
+        ceph_cfg = CephClientConfig(
+            fsid="a2f5dde8-b470-4a84-8826-4a52abe373ab",
+            monitors="[fd2b:5d1a:7c93:400::11],[fd2b:5d1a:7c93:400::12]",
+            ipv4=False,
+            ipv6=True,
+        )
+        stub = self._stub(
+            facts=OrchestratorFacts(
+                fingerprint="aaaa", ceph_client=ceph_cfg, ceph_secret_id="secret:ceph-1"
+            )
+        )
+        stub.config = {"snap-channel-microceph": ""}
+        stub._coordinator.microceph_member.return_value = False
+        stub._relations.ceph_keyring.return_value = "KEY=="
+
+        with (
+            patch("charm.snap.is_installed", return_value=False),
+            patch("charm.ceph_client.sync_host_files") as sync_files,
+            patch("charm.lxd_cluster.is_clustered", return_value=True),
+            patch("charm.lxd_cluster.certificate_fingerprint", return_value="aaaa"),
+        ):
+            assert MicroCloudCharm._reconcile_member_clustered(stub) is None
+
+        sync_files.assert_called_once_with(ceph_cfg, "KEY==")
+
+        # Removing the orchestrator relation leaves /etc/ceph untouched.
+        stub._relations.facts.return_value = None
+        with (
+            patch("charm.snap.is_installed", return_value=False),
+            patch("charm.ceph_client.sync_host_files") as sync_detached,
+        ):
+            assert MicroCloudCharm._reconcile_member_clustered(stub) is None
+        sync_detached.assert_not_called()
+
+        # When cluster storage becomes local-only, stale Ceph files are not rewritten.
+        stub._relations.facts.return_value = OrchestratorFacts(
+            fingerprint="aaaa",
+            storage=["local"],
+            ceph_client=ceph_cfg,
+            ceph_secret_id="secret:ceph-1",
+        )
+        with (
+            patch("charm.snap.is_installed", return_value=False),
+            patch("charm.ceph_client.sync_host_files") as sync_local_only,
+            patch("charm.lxd_cluster.is_clustered", return_value=True),
+            patch("charm.lxd_cluster.certificate_fingerprint", return_value="aaaa"),
+        ):
+            assert MicroCloudCharm._reconcile_member_clustered(stub) is None
+        sync_local_only.assert_not_called()
+
+    def test_secret_changed_event_triggers_reconcile_on_ceph_key_rotation(self):
+        from charm import MicroCloudCharm
+
+        harness = ops.testing.Harness(MicroCloudCharm)
+        harness.begin()
+        rel_id = harness.add_relation("orchestrator", "microcloud")
+        secret_id = harness.add_user_secret({"keyring": "OLD-KEY=="})
+        harness.grant_secret(secret_id, "microcloud")
+        harness.update_relation_data(
+            rel_id,
+            "microcloud",
+            {"orchestrator": "true", "ceph-client-secret-id": secret_id},
+        )
+        with patch.object(harness.charm, "_reconcile") as reconcile:
+            harness.set_secret_content(secret_id, {"keyring": "NEW-KEY=="})
+
+        reconcile.assert_called_once_with()
+
     def test_a_joined_member_application_checks_only_its_own_units(self):
         from charm import MicroCloudCharm
         from cluster import PeerSystem
@@ -2242,6 +2447,62 @@ class TestMemberReconcile:
 
         with patch("charm.microcloud.list_members", return_value=members):
             assert MicroCloudCharm._reconcile_member_clustered(stub) is None
+
+
+class TestMicroCephModePinning:
+    def test_blocks_when_microceph_toggled_after_cluster_formed(self):
+        from charm import MicroCloudCharm
+
+        stub = _charm_stub()
+        stub.config = {"snap-channel-microceph": ""}
+        stub.unit.is_leader.return_value = True
+        stub._coordinator = MagicMock()
+        stub._coordinator.microceph_member.return_value = True
+        stub._coordinator.any_initialized.return_value = True
+
+        problem = MicroCloudCharm._check_microceph_mode(stub, True)
+
+        assert problem == (
+            "snap-channel-microceph cannot change between enabled and disabled "
+            "after the cluster formed"
+        )
+        stub._coordinator.record_microceph_member.assert_not_called()
+
+    def test_upgraded_formed_cluster_pins_from_installed_snap(self):
+        from charm import MicroCloudCharm
+
+        stub = _charm_stub()
+        stub.config = {"snap-channel-microceph": ""}
+        stub.unit.is_leader.return_value = True
+        stub._coordinator = MagicMock()
+        stub._coordinator.microceph_member.return_value = None
+        stub._coordinator.any_initialized.return_value = True
+
+        with patch("charm.snap.is_installed", return_value=True):
+            assert MicroCloudCharm._check_microceph_mode(stub, True) is None
+
+        stub._coordinator.record_microceph_member.assert_called_once_with(True)
+
+    @pytest.mark.parametrize(
+        ("installed", "member", "conf_exists", "expected"),
+        [
+            (True, True, False, "member"),
+            (False, False, True, "client"),
+            (False, False, False, "none"),
+        ],
+    )
+    def test_microceph_mode_reporting(self, tmp_path, installed, member, conf_exists, expected):
+        from charm import MicroCloudCharm
+
+        if conf_exists:
+            (tmp_path / "ceph.conf").write_text("[global]\n")
+        stub = _charm_stub()
+        stub._is_microceph_member.return_value = member
+        with (
+            patch("charm.snap.is_installed", return_value=installed),
+            patch("charm.ceph_client.HOST_CEPH_DIR", tmp_path),
+        ):
+            assert MicroCloudCharm._microceph_mode(stub) == expected
 
 
 class TestPublishToMembers:
@@ -2267,27 +2528,57 @@ class TestPublishToMembers:
         stub._coordinator.session.return_value = session
         stub._coordinator.joined_units.return_value = {}
         stub._coordinator.grant_passphrase.return_value = {7: "secret:1"}
+        stub._coordinator.grant_ceph_keyring.return_value = {7: "secret:ceph-1"}
         stub._relations = MagicMock(spec=ClusterRelation)
         stub._relations.members_relations.return_value = [_relation("arm")]
+        stub._relations.published_storage.return_value = None
         return stub
 
     def _publish(
-        self, stub, initialized, *, tracked=None, versions=None, clustered=True, held_back=False
+        self,
+        stub,
+        initialized,
+        *,
+        tracked=None,
+        initialized_daemons=None,
+        versions=None,
+        clustered=True,
+        held_back=False,
+        storage=None,
+        microceph_installed=True,
+        ceph_client_result=None,
     ):
         from charm import MicroCloudCharm
 
+        ceph_patch = (
+            patch("charm.ceph_client.read_microceph_client", **ceph_client_result)
+            if ceph_client_result is not None
+            else patch("charm.ceph_client.read_microceph_client")
+        )
+        daemon_init = (
+            (lambda name: name in initialized_daemons)
+            if initialized_daemons is not None
+            else (lambda name: True)
+        )
         with (
             patch("charm.snap.tracked_channels", **(tracked or {"return_value": {}})),
+            patch("charm.snap.is_daemon_initialized", side_effect=daemon_init),
+            patch("charm.snap.is_installed", return_value=microceph_installed),
             patch(
                 "charm.snap.service_versions",
                 return_value=versions if versions is not None else {"lxd": "6.9"},
             ) as service_versions,
             patch("charm.lxd_cluster.is_clustered", return_value=clustered),
             patch("charm.lxd_cluster.certificate_fingerprint", return_value="abcd"),
-            patch("charm.lxd_cluster.storage_pool_kinds", return_value=["local"]),
+            patch(
+                "charm.lxd_cluster.storage_pool_kinds",
+                return_value=storage if storage is not None else ["local"],
+            ),
+            ceph_patch as read_ceph,
         ):
             MicroCloudCharm._publish_to_members(stub, initialized, held_back=held_back)
         self.service_versions = service_versions
+        self.read_ceph = read_ceph
         return stub._relations.publish_facts.call_args.kwargs
 
     def test_a_clustered_leader_publishes_the_channels_its_snaps_track(self):
@@ -2329,6 +2620,27 @@ class TestPublishToMembers:
 
         assert facts["snap_channels"]["microceph"] == ""
 
+    def test_a_bird_only_microovn_snap_gets_no_channel(self):
+        """A MicroOVN snap installed for BIRD only (no daemon.yaml) is not published."""
+        tracked = {
+            "lxd": "6/stable",
+            "microceph": "tentacle/stable",
+            "microovn": "latest/edge",
+            "microcloud": "latest/edge",
+        }
+        versions = {"lxd": "6.10", "microceph": "20.2.1", "microcloud": "4.0"}
+
+        facts = self._publish(
+            self._stub(),
+            True,
+            tracked={"return_value": tracked},
+            initialized_daemons={"lxd", "microceph", "microcloud"},
+            versions=versions,
+        )
+
+        assert facts["snap_channels"]["microovn"] == ""
+        assert facts["service_versions"] == versions
+
     def test_unreadable_channels_stay_as_published(self):
         import snap
 
@@ -2366,6 +2678,185 @@ class TestPublishToMembers:
         facts = self._publish(self._stub(), True, tracked={"return_value": tracked})
 
         assert facts["service_versions"] is None
+
+    def test_publishes_ceph_client_config_and_secret_when_ceph_pools_exist(self):
+        from ceph_client import CephClientConfig
+
+        config = CephClientConfig(
+            fsid="a2f5dde8-b470-4a84-8826-4a52abe373ab",
+            monitors="[fd2b:5d1a:7c93:400::11]",
+            ipv4=False,
+            ipv6=True,
+        )
+        stub = self._stub()
+
+        facts = self._publish(
+            stub,
+            True,
+            storage=["ceph", "cephfs"],
+            ceph_client_result={"return_value": (config, "KEY==")},
+        )
+
+        assert facts["ceph_client"] == config
+        assert facts["ceph_secret_id"] == "secret:ceph-1"
+        stub._coordinator.grant_ceph_keyring.assert_called_once()
+
+    def test_refreshes_ceph_client_config_even_when_held_back(self):
+        """A grow session that just ended may have added a new Ceph monitor."""
+        from ceph_client import CephClientConfig
+
+        config = CephClientConfig(
+            fsid="a2f5dde8-b470-4a84-8826-4a52abe373ab",
+            monitors="[fd2b:5d1a:7c93:400::11],[fd2b:5d1a:7c93:400::12]",
+            ipv4=False,
+            ipv6=True,
+        )
+
+        facts = self._publish(
+            self._stub(),
+            True,
+            held_back=True,
+            storage=["ceph"],
+            ceph_client_result={"return_value": (config, "KEY==")},
+        )
+
+        assert facts["ceph_client"] == config
+        assert facts["ceph_secret_id"] == "secret:ceph-1"
+
+    def test_skips_ceph_client_config_without_ceph_pools(self):
+        facts = self._publish(self._stub(), True, storage=["local"])
+
+        assert facts["ceph_client"] is None
+        assert facts["ceph_secret_id"] is None
+        assert facts["clear_ceph_client"] is True
+        self.read_ceph.assert_not_called()
+
+    def test_unreadable_ceph_client_config_leaves_published_values_intact(self):
+        from ceph_client import CephClientError
+
+        stub = self._stub()
+        facts = self._publish(
+            stub,
+            True,
+            storage=["ceph"],
+            ceph_client_result={"side_effect": CephClientError("missing ceph.conf")},
+        )
+
+        assert facts["ceph_client"] is None
+        assert facts["ceph_secret_id"] is None
+        assert facts["clear_ceph_client"] is False
+        stub._coordinator.grant_ceph_keyring.assert_not_called()
+
+    def test_unknown_storage_leaves_published_ceph_client_values_intact(self):
+        opened = session.JoinSession("abc", "10.0.0.1", ["node0"], 2000.0)
+        facts = self._publish(self._stub(session=opened), True)
+
+        assert facts["storage"] is None
+        assert facts["ceph_client"] is None
+        assert facts["ceph_secret_id"] is None
+        assert facts["clear_ceph_client"] is False
+
+    def test_ceph_client_relation_data_cleared_only_when_storage_has_no_ceph(self):
+        """Full state transition against a real relation databag and member reconcile."""
+        from ceph_client import CephClientConfig, CephClientError
+        from charm import MicroCloudCharm
+        from cluster_relation import OrchestratorFacts
+
+        config = CephClientConfig(
+            fsid="a2f5dde8-b470-4a84-8826-4a52abe373ab",
+            monitors="[fd2b:5d1a:7c93:400::11]",
+            ipv4=False,
+            ipv6=True,
+        )
+        meta = "name: microcloud\nprovides:\n  members:\n    interface: microcloud_cluster\n"
+        harness = ops.testing.Harness(ops.CharmBase, meta=meta)
+        harness.set_leader(True)
+        harness.begin()
+        rel_id = harness.add_relation("members", "arm")
+        real_relations = ClusterRelation(harness.charm)
+        relation = real_relations.members_relation(rel_id)
+
+        stub = self._stub()
+        stub._relations = real_relations
+        stub._coordinator.grant_passphrase.return_value = {rel_id: "secret:1"}
+        stub._coordinator.grant_ceph_keyring.return_value = {rel_id: "secret:ceph-1"}
+        data = relation.data[harness.charm.app]
+
+        def publish(*, storage, ceph_result=None, open_session=None):
+            stub._coordinator.session.return_value = open_session
+            ceph_patch = (
+                patch("charm.ceph_client.read_microceph_client", **ceph_result)
+                if ceph_result is not None
+                else patch("charm.ceph_client.read_microceph_client")
+            )
+            with (
+                patch("charm.snap.tracked_channels", return_value={"lxd": "6/stable"}),
+                patch("charm.snap.is_daemon_initialized", return_value=True),
+                patch("charm.snap.is_installed", return_value=True),
+                patch("charm.snap.service_versions", return_value={"lxd": "6.9"}),
+                patch("charm.lxd_cluster.is_clustered", return_value=True),
+                patch("charm.lxd_cluster.certificate_fingerprint", return_value="abcd"),
+                patch("charm.lxd_cluster.storage_pool_kinds", return_value=storage),
+                ceph_patch,
+            ):
+                MicroCloudCharm._publish_to_members(stub, True)
+
+        # 1. Cluster initially publishes Ceph.
+        publish(storage=["ceph", "local"], ceph_result={"return_value": (config, "KEY==")})
+        assert "ceph-client-config" in data
+        assert data["ceph-client-secret-id"] == "secret:ceph-1"
+
+        # 2. Ceph config read fails while pools remain -> previous values stay.
+        publish(
+            storage=["ceph", "local"],
+            ceph_result={"side_effect": CephClientError("temporary failure")},
+        )
+        assert "ceph-client-config" in data
+        assert data["ceph-client-secret-id"] == "secret:ceph-1"
+
+        # 3. Storage is unknown during an open session -> previous values stay.
+        opened = session.JoinSession("abc", "10.0.0.1", ["node0"], 2000.0)
+        publish(
+            storage=["local"],
+            open_session=opened,
+            ceph_result={"side_effect": CephClientError("unreadable")},
+        )
+        assert "ceph-client-config" in data
+        assert data["ceph-client-secret-id"] == "secret:ceph-1"
+
+        # 4. Storage is known to be local-only -> config and secret ID are removed.
+        publish(storage=["local"])
+        assert "ceph-client-config" not in data
+        assert "ceph-client-secret-id" not in data
+        assert data["cluster-storage"] == '["local"]'
+
+        # 5. Member reconciles after storage becomes local-only -> stale files not written.
+        member_stub = _charm_stub()
+        member_stub.unit.is_leader.return_value = False
+        member_stub.config = {"snap-channel-microceph": ""}
+        member_stub._coordinator = MagicMock()
+        member_stub._coordinator.microceph_member.return_value = False
+        member_stub._is_microceph_member.side_effect = lambda: (
+            MicroCloudCharm._is_microceph_member(member_stub)
+        )
+        member_stub._sync_ceph_client.side_effect = lambda f, *, required: (
+            MicroCloudCharm._sync_ceph_client(member_stub, f, required=required)
+        )
+        member_stub._relations = MagicMock(spec=ClusterRelation)
+        member_stub._relations.facts.return_value = OrchestratorFacts(
+            fingerprint="abcd",
+            storage=["local"],
+            ceph_client=None,
+            ceph_secret_id="",
+        )
+        with (
+            patch("charm.snap.is_installed", return_value=False),
+            patch("charm.ceph_client.sync_host_files") as sync_files,
+            patch("charm.lxd_cluster.is_clustered", return_value=True),
+            patch("charm.lxd_cluster.certificate_fingerprint", return_value="abcd"),
+        ):
+            assert MicroCloudCharm._reconcile_member_clustered(member_stub) is None
+        sync_files.assert_not_called()
 
 
 class TestMembershipAcrossApplications:

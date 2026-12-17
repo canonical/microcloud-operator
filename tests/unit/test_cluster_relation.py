@@ -13,6 +13,7 @@ import ops.testing
 import pytest
 
 import session
+from ceph_client import CephClientConfig
 from cluster import ClusterCoordinator, JoinSession, PeerSystem, identity_fields
 from cluster_relation import (
     ClusterRelation,
@@ -76,6 +77,12 @@ class TestClusterRelation:
         relation = relations.members_relation(rel_id)
         opened = JoinSession("abc", "10.0.0.1", ["arm0"], 2000.0, relation_id=rel_id)
         relations.publish_role(True)
+        ceph_config = CephClientConfig(
+            fsid="a2f5dde8-b470-4a84-8826-4a52abe373ab",
+            monitors="[fd2b:5d1a:7c93:400::11]",
+            ipv4=False,
+            ipv6=True,
+        )
         relations.publish_facts(
             relation,
             snap_channels={"lxd": "6/stable", "microceph": "tentacle/stable"},
@@ -85,6 +92,8 @@ class TestClusterRelation:
             storage=["local", "ceph"],
             secret_id="secret:123",
             session_timeout=600,
+            ceph_client=ceph_config,
+            ceph_secret_id="secret:ceph-1",
         )
         relations.publish_session(relation, opened)
         relations.record_failures(relation, JoinFailures(1, "boom", {"arm0": "sig"}))
@@ -101,11 +110,32 @@ class TestClusterRelation:
             initialized=True,
             fingerprint="abcd",
             storage=["ceph", "local"],
+            ceph_client=ceph_config,
+            ceph_secret_id="secret:ceph-1",
             secret_id="secret:123",
             session=opened,
             session_timeout=600,
             failures=JoinFailures(1, "boom", {"arm0": "sig"}),
         )
+
+    def test_grant_ceph_keyring_creates_grants_and_updates_on_rotation(self):
+        orchestrator = _harness()
+        orchestrator.add_relation("cluster", "microcloud")
+        rel_id = orchestrator.add_relation("members", "arm")
+        coordinator = ClusterCoordinator(orchestrator.charm)
+        relations = ClusterRelation(orchestrator.charm)
+        members = relations.members_relations()
+
+        granted = coordinator.grant_ceph_keyring(members, "KEY_V1==")
+        secret_id = granted[rel_id]
+        assert secret_id
+        secret = orchestrator.model.get_secret(id=secret_id)
+        assert secret.get_content(refresh=True) == {"keyring": "KEY_V1=="}
+
+        # Rotating the key updates the existing secret rather than creating a second one.
+        granted_again = coordinator.grant_ceph_keyring(members, "KEY_V2==")
+        assert granted_again == {rel_id: secret_id}
+        assert secret.get_content(refresh=True) == {"keyring": "KEY_V2=="}
 
     @staticmethod
     def _refuse_reads(harness, rel_id):
@@ -192,6 +222,65 @@ class TestClusterRelation:
         assert data["cluster-fingerprint"] == "abcd"
         assert data["cluster-storage"] == '["local"]'
         assert data["session-passphrase-secret-id"] == "secret:1"
+
+    def test_clear_ceph_client_removes_keys_while_none_preserves_them(self):
+        orchestrator = _harness()
+        rel_id = orchestrator.add_relation("members", "arm")
+        relations = ClusterRelation(orchestrator.charm)
+        relation = relations.members_relation(rel_id)
+        ceph_config = CephClientConfig(
+            fsid="a2f5dde8-b470-4a84-8826-4a52abe373ab",
+            monitors="[fd2b:5d1a:7c93:400::11]",
+            ipv4=False,
+            ipv6=True,
+        )
+        relations.publish_facts(
+            relation,
+            snap_channels={"lxd": "6/stable"},
+            service_versions={"lxd": "6.9"},
+            initialized=True,
+            fingerprint="abcd",
+            storage=["ceph", "local"],
+            secret_id="secret:1",
+            session_timeout=300,
+            ceph_client=ceph_config,
+            ceph_secret_id="secret:ceph-1",
+        )
+        data = relation.data[orchestrator.charm.app]
+        assert "ceph-client-config" in data
+        assert data["ceph-client-secret-id"] == "secret:ceph-1"
+
+        # Passing None without clear_ceph_client leaves previously published values intact.
+        relations.publish_facts(
+            relation,
+            snap_channels=None,
+            service_versions=None,
+            initialized=True,
+            fingerprint=None,
+            storage=None,
+            secret_id=None,
+            session_timeout=300,
+            ceph_client=None,
+            ceph_secret_id=None,
+        )
+        assert "ceph-client-config" in data
+        assert data["ceph-client-secret-id"] == "secret:ceph-1"
+
+        # Passing clear_ceph_client=True explicitly removes both keys.
+        relations.publish_facts(
+            relation,
+            snap_channels=None,
+            service_versions=None,
+            initialized=True,
+            fingerprint=None,
+            storage=["local"],
+            secret_id=None,
+            session_timeout=300,
+            clear_ceph_client=True,
+        )
+        assert "ceph-client-config" not in data
+        assert "ceph-client-secret-id" not in data
+        assert data["cluster-storage"] == '["local"]'
 
     def test_set_writes_only_on_change(self):
         """Also for "", which Juju drops, so it never reads back as stored."""
@@ -296,12 +385,21 @@ class TestGoalState:
         assert json.loads(member.get_relation_data(rel_id, "arm")["units"]) == published
 
 
-def _candidate(name, address="10.0.1.1", *, versions=None, ready=True, initialized=False):
+def _candidate(
+    name,
+    address="10.0.1.1",
+    *,
+    versions=None,
+    ready=True,
+    initialized=False,
+    microceph_member=True,
+):
     return MemberSystem(
         unit=f"arm/{name[-1]}",
         system=PeerSystem(name=name, address=address, initialized=initialized),
         ready=ready,
         service_versions=versions or {"lxd": "6.9"},
+        microceph_member=microceph_member,
     )
 
 
@@ -359,6 +457,55 @@ class TestMemberSessions:
         candidates, _ = sessions.member_candidates(relation, {"node0", "arm4"})
 
         assert [member.system.name for member in candidates] == ["arm0"]
+
+    def test_non_microceph_member_matches_versions_without_microceph(self):
+        members = [
+            _candidate(
+                "arm0",
+                versions={"lxd": "6.9", "microcloud": "3.4"},
+                microceph_member=False,
+            ),
+            _candidate(
+                "arm1",
+                versions={"lxd": "6.9", "microcloud": "3.4"},
+                microceph_member=True,
+            ),
+            _candidate(
+                "arm2",
+                versions={"lxd": "6.8", "microcloud": "3.4"},
+                microceph_member=False,
+            ),
+        ]
+        sessions, relations, relation = self._sessions(members=members)
+        relations.published_service_versions.return_value = {
+            "lxd": "6.9",
+            "microcloud": "3.4",
+            "microceph": "20.2.1",
+        }
+
+        candidates, _ = sessions.member_candidates(relation, {"node0"})
+
+        assert [member.system.name for member in candidates] == ["arm0"]
+
+    def test_join_member_without_microceph_renders_preseed_without_ceph(self):
+        sessions, _, _ = self._sessions()
+        opened = JoinSession("sid", "10.0.0.1", ["arm0"], 2000.0, relation_id=7)
+        facts = OrchestratorFacts(
+            snap_channels={"lxd": "6/stable", "microceph": "tentacle/stable"},
+            session=opened,
+        )
+        own = PeerSystem(name="arm0", address="10.0.1.1", storage_ceph_paths=["/dev/sdb"])
+
+        with (
+            patch("session.microcloud.hostname", return_value="arm0"),
+            patch("session.result", return_value=None),
+        ):
+            problem = sessions.join_member("pass", facts, own, microceph_member=False)
+
+        assert problem is None
+        document = sessions._start_worker.call_args.args[1]
+        assert "ceph:" not in document
+        assert "/dev/sdb" not in document
 
     def test_failures_exclude_the_same_candidates_and_reset_when_fixed(self):
         members = [_candidate("arm0")]

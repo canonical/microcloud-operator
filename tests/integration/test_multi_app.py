@@ -178,7 +178,10 @@ def machine_agent(juju: jubilant.Juju, machine: str, action: str) -> None:
 
 @pytest.mark.juju_setup
 def test_members_related_before_bootstrap_join_the_one_cluster(
-    juju: jubilant.Juju, charm_path: Path, constraints: dict[str, str]
+    juju: jubilant.Juju,
+    charm_path: Path,
+    constraints: dict[str, str],
+    microcloud_snap_resources: dict[str, Path] | None,
 ) -> None:
     """Formation and ordering: member units never form a cluster of their own."""
     deploy_microcloud(
@@ -187,6 +190,7 @@ def test_members_related_before_bootstrap_join_the_one_cluster(
         num_units=ORCHESTRATOR_UNITS,
         constraints=constraints,
         config=microceph_config(),
+        resources=microcloud_snap_resources,
     )
     deploy_microcloud(
         juju,
@@ -195,15 +199,20 @@ def test_members_related_before_bootstrap_join_the_one_cluster(
         config=microceph_config(),
         app=MEMBER,
         orchestrator=False,
+        resources=microcloud_snap_resources,
     )
     relate(juju)
 
     wait_apps_active(juju, {ORCHESTRATOR: ORCHESTRATOR_UNITS, MEMBER: MEMBER_UNITS})
 
     assert_one_cluster(juju)
-    assert run_action(juju, "status", unit_names(juju, MEMBER)[0])["cluster-mode"] == "member"
-    assert run_action(juju, "status")["cluster-mode"] == "orchestrator"
-    joined = json.loads(run_action(juju, "status")["joined-units"])
+    member_status = run_action(juju, "status", unit_names(juju, MEMBER)[0])
+    orchestrator_status = run_action(juju, "status")
+    assert member_status["cluster-mode"] == "member"
+    assert member_status["microceph-mode"] == "member"
+    assert orchestrator_status["cluster-mode"] == "orchestrator"
+    assert orchestrator_status["microceph-mode"] == "member"
+    joined = json.loads(orchestrator_status["joined-units"])
     assert sorted(joined.values()) == unit_names(juju, MEMBER), joined
 
 
@@ -267,6 +276,26 @@ def test_orchestrator_cannot_change_after_the_cluster_formed(juju: jubilant.Juju
         error=lambda status: (
             jubilant.any_error(status, ORCHESTRATOR) or agent_lost(status, ORCHESTRATOR)
         ),
+        timeout=DEPLOY_TIMEOUT_IN_SECONDS,
+        delay=5,
+    )
+
+
+def test_microceph_cannot_change_after_the_cluster_formed(juju: jubilant.Juju) -> None:
+    default_channel = microceph_config()["snap-channel-microceph"]
+    juju.config(MEMBER, {"snap-channel-microceph": ""})
+    message = wait_message(
+        juju, lambda: leader_unit(juju, MEMBER), lambda m: "snap-channel-microceph" in m
+    )
+    assert message == (
+        "snap-channel-microceph cannot change between enabled and disabled "
+        "after the cluster formed"
+    )
+
+    juju.config(MEMBER, {"snap-channel-microceph": default_channel})
+    juju.wait(
+        lambda status: jubilant.all_active(status, MEMBER),
+        error=lambda status: jubilant.any_error(status, MEMBER) or agent_lost(status, MEMBER),
         timeout=DEPLOY_TIMEOUT_IN_SECONDS,
         delay=5,
     )
@@ -379,6 +408,53 @@ def test_a_failing_member_is_excluded_until_the_relation_is_readded(
     assert set(unit_hostnames(juju, "flaky").values()) <= names
 
     juju.config(ORCHESTRATOR, reset="session-timeout")
+
+
+@pytest.mark.partial_microceph
+def test_non_microceph_member_application_joins_without_microceph(
+    juju: jubilant.Juju,
+    charm_path: Path,
+    microcloud_snap_resources: dict[str, Path] | None,
+) -> None:
+    """A member app with snap-channel-microceph='' joins LXD/MicroCloud without MicroCeph."""
+    compute_app = "compute"
+    deploy_microcloud(
+        juju,
+        charm_path,
+        num_units=1,
+        config={"snap-channel-microceph": ""},
+        app=compute_app,
+        orchestrator=False,
+        resources=microcloud_snap_resources,
+    )
+    relate(juju, member=compute_app)
+    compute_host = ""
+    try:
+        wait_apps_active(juju, {ORCHESTRATOR: ORCHESTRATOR_UNITS, compute_app: 1})
+
+        unit = unit_names(juju, compute_app)[0]
+        compute_host = unit_hostnames(juju, compute_app)[unit]
+        names = {member["name"] for member in cluster_members(juju)}
+        assert compute_host in names
+        assert compute_host in lxd_members(juju)
+
+        # MicroCeph must not be installed on the compute-only member or list it.
+        installed = ssh(juju, unit, "snap list microceph >/dev/null 2>&1 && echo yes || echo no")
+        assert installed.strip() == "no", installed
+        ceph_members = json.loads(
+            ssh(juju, leader_unit(juju, ORCHESTRATOR), "sudo microceph cluster list --format json")
+        )
+        assert compute_host not in {entry["name"] for entry in ceph_members}, ceph_members
+        assert run_action(juju, "status", unit)["microceph-mode"] == "none"
+    finally:
+        unrelate(juju, member=compute_app)
+        if compute_host:
+            ssh(
+                juju,
+                leader_unit(juju, ORCHESTRATOR),
+                f"sudo microcloud remove {compute_host} || true",
+            )
+        juju.remove_application(compute_app, force=True, destroy_storage=True)
 
 
 # ---------------------------------------------------------------------------

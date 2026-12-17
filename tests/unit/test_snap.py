@@ -111,6 +111,15 @@ def test_install_file_leaves_the_file_it_already_runs():
     mock_run.assert_not_called()
 
 
+def test_is_daemon_initialized_checks_daemon_yaml(tmp_path):
+    sock = tmp_path / "control.socket"
+    with patch.dict(snap._CONTROL_SOCKETS, {"microovn": str(sock)}):
+        assert snap.is_daemon_initialized("lxd") is True
+        assert snap.is_daemon_initialized("microovn") is False
+        (tmp_path / "daemon.yaml").write_text("name: node1\n")
+        assert snap.is_daemon_initialized("microovn") is True
+
+
 def test_tracked_channels_reads_snapd():
     body = {
         "result": [

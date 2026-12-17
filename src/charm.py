@@ -83,6 +83,7 @@ import ops
 from charms.grafana_agent.v0.cos_agent import COSAgentProvider
 from charms.loki_k8s.v1.loki_push_api import LokiPushApiConsumer
 
+import ceph_client
 import loopback
 import lxd_cluster
 import lxd_proxy
@@ -377,6 +378,16 @@ class MicroCloudCharm(ops.CharmBase):
         # Before anything that can block this unit: the mode belongs to the
         # application, and its other units wait for the leader to record it.
         mode_problem = self._check_cluster_mode(initialized)
+        mode_problem = mode_problem or self._check_microceph_mode(initialized)
+        if (
+            not self._is_orchestrator()
+            and not self._is_microceph_member()
+            and str(self.config.get("ceph-internal-network", "")).strip()
+        ):
+            self.unit.status = self._problem_status(
+                "ceph-internal-network cannot be set when MicroCeph is disabled"
+            )
+            return
 
         if not initialized:
             ovn_problem = self._ovn_access.before_formation()
@@ -572,6 +583,34 @@ class MicroCloudCharm(ops.CharmBase):
                 return f"{relation.app.name} on orchestrator has orchestrator=false"
         return None
 
+    def _is_microceph_member(self) -> bool:
+        """Return whether this application participates in the MicroCeph cluster."""
+        recorded = self._coordinator.microceph_member()
+        if isinstance(recorded, bool):
+            return recorded
+        return bool(snap.channel(self.config, "microceph"))
+
+    def _check_microceph_mode(self, initialized: bool) -> str | None:
+        """Pin whether this application participates in MicroCeph once formed."""
+        configured = bool(snap.channel(self.config, "microceph"))
+        recorded = self._coordinator.microceph_member()
+        if not isinstance(recorded, bool):
+            recorded = None
+        formed = initialized or self._coordinator.any_initialized()
+        if formed and recorded is not None and recorded != configured:
+            return (
+                "snap-channel-microceph cannot change between enabled and disabled "
+                "after the cluster formed"
+            )
+        if self.unit.is_leader():
+            if formed and recorded is None and initialized:
+                # Existing cluster upgrading to a charm that records this key:
+                # pin from what is installed rather than drifted config.
+                self._coordinator.record_microceph_member(snap.is_installed("microceph"))
+            elif not formed and recorded != configured:
+                self._coordinator.record_microceph_member(configured)
+        return None
+
     def _publish_to_members(self, initialized: bool, *, held_back: bool = False) -> None:
         """Leader publishes cluster facts on every "members" relation.
 
@@ -622,6 +661,28 @@ class MicroCloudCharm(ops.CharmBase):
                 logger.warning("Cannot read the cluster facts for member units: %s", exc)
 
         secret_ids = {} if held_back else self._coordinator.grant_passphrase(relations)
+        ceph_config: ceph_client.CephClientConfig | None = None
+        ceph_secret_ids: dict[int, str] = {}
+        has_ceph_pools = bool(
+            {"ceph", "cephfs"} & set(storage)
+            if storage is not None
+            else any(
+                {"ceph", "cephfs"} & set(self._relations.published_storage(relation) or ())
+                for relation in relations
+            )
+        )
+        # Re-read even on held_back=True: a grow session that just ended on
+        # this leader may have added a Ceph monitor whose address must reach
+        # non-MicroCeph members straight away.
+        if initialized and has_ceph_pools and snap.is_installed("microceph"):
+            try:
+                ceph_config, keyring = ceph_client.read_microceph_client()
+            except ceph_client.CephClientError as exc:
+                logger.warning("Cannot read Ceph client config for member units: %s", exc)
+            else:
+                ceph_secret_ids = self._coordinator.grant_ceph_keyring(relations, keyring)
+
+        clear_ceph_client = storage is not None and not has_ceph_pools
         for relation in relations:
             self._relations.publish_facts(
                 relation,
@@ -632,6 +693,9 @@ class MicroCloudCharm(ops.CharmBase):
                 storage=storage,
                 secret_id=secret_ids.get(relation.id),
                 session_timeout=int(self.config.get("session-timeout", 300)),
+                ceph_client=ceph_config,
+                ceph_secret_id=ceph_secret_ids.get(relation.id),
+                clear_ceph_client=clear_ceph_client,
             )
 
     def _record_cluster_channels(self) -> None:
@@ -670,7 +734,9 @@ class MicroCloudCharm(ops.CharmBase):
             logger.warning("Cannot read the tracked snap channels: %s", exc)
             return None
         channels = {
-            name: (tracked[name] or channel) if name in tracked else ""
+            name: (tracked[name] or channel)
+            if name in tracked and snap.is_daemon_initialized(name)
+            else ""
             for name, channel in configured.items()
         }
         # A DPU deployment may have the snap installed for BIRD on the host.
@@ -719,7 +785,8 @@ class MicroCloudCharm(ops.CharmBase):
         """
         identity = identity_fields(**system)
         relation = self._relations.orchestrator_relation()
-        self._relations.publish_member(identity)
+        microceph_member = self._is_microceph_member()
+        self._relations.publish_member(identity, microceph_member=microceph_member)
         if self.unit.is_leader() and relation is not None:
             peer = self._coordinator.relation
             units = [self.unit.name] + ([unit.name for unit in peer.units] if peer else [])
@@ -764,7 +831,9 @@ class MicroCloudCharm(ops.CharmBase):
                 f"{facts.failures.error}"
             )
 
-        return self._sessions.join_member(passphrase, facts, own)
+        return self._sessions.join_member(
+            passphrase, facts, own, microceph_member=microceph_member
+        )
 
     def _member_prerequisites(
         self, facts: OrchestratorFacts | None, system: dict[str, Any]
@@ -775,10 +844,27 @@ class MicroCloudCharm(ops.CharmBase):
         the unit is ready to be listed in a session; otherwise the problem is
         the block message, or None when a waiting status was held.
         """
+        microceph_member = self._is_microceph_member()
+        if not microceph_member:
+            if system.get("storage_ceph_paths"):
+                return "ceph storage attached but MicroCeph is disabled on this application", None
+            if str(self.config.get("ceph-internal-network", "")).strip():
+                return "ceph-internal-network cannot be set when MicroCeph is disabled", None
+            if snap.is_installed("microceph"):
+                return (
+                    "microceph snap is installed while snap-channel-microceph is empty; "
+                    "remove it before joining",
+                    None,
+                )
+
         if facts is None or facts.snap_channels is None:
             self._hold_status(ops.WaitingStatus("Waiting for the orchestrator"))
             return None, None
-        channels = facts.snap_channels
+        channels = (
+            facts.snap_channels
+            if microceph_member
+            else {name: ch for name, ch in facts.snap_channels.items() if name != "microceph"}
+        )
         if channels.get("microovn") and self._dpus.relations():
             return ovn_access.CLEAR_CHANNEL, None
 
@@ -793,7 +879,16 @@ class MicroCloudCharm(ops.CharmBase):
             self._hold_status(ops.WaitingStatus("Waiting for microcloud daemon"))
             return None, None
 
-        problem, waiting = self._match_service_versions(channels, facts.service_versions)
+        wanted_versions = (
+            facts.service_versions
+            if microceph_member
+            else {
+                name: version
+                for name, version in facts.service_versions.items()
+                if name != "microceph"
+            }
+        )
+        problem, waiting = self._match_service_versions(channels, wanted_versions)
         if problem or waiting:
             return problem, None
 
@@ -817,6 +912,11 @@ class MicroCloudCharm(ops.CharmBase):
             self._hold_status(ops.WaitingStatus("Waiting for the cluster's storage pools"))
             return None, None
 
+        if not microceph_member and ({"ceph", "cephfs"} & set(facts.storage)):
+            problem, waiting = self._sync_ceph_client(facts, required=True)
+            if problem or waiting:
+                return problem, None
+
         passphrase = self._relations.passphrase(facts)
         if not passphrase:
             self._hold_status(ops.WaitingStatus("Waiting for session passphrase"))
@@ -824,13 +924,38 @@ class MicroCloudCharm(ops.CharmBase):
 
         # Joining pins this application as a member, so the leader must have
         # recorded that first.
-        if self._coordinator.cluster_mode() != MODE_MEMBER:
+        if (
+            self._coordinator.cluster_mode() != MODE_MEMBER
+            or self._coordinator.microceph_member() is None
+        ):
             self._hold_status(
                 ops.WaitingStatus("Waiting for the leader to record the cluster mode")
             )
             return None, None
 
         return None, passphrase
+
+    def _sync_ceph_client(
+        self, facts: OrchestratorFacts, *, required: bool
+    ) -> tuple[str | None, bool]:
+        """Write /etc/ceph client files on a non-MicroCeph member.
+
+        Returns ``(problem, waiting)``. Never writes on a host with MicroCeph installed.
+        """
+        if snap.is_installed("microceph"):
+            return None, False
+        config = facts.ceph_client
+        keyring = self._relations.ceph_keyring(facts) if config is not None else None
+        if config is None or not keyring:
+            if required:
+                self._hold_status(ops.WaitingStatus("Waiting for Ceph client configuration"))
+                return None, True
+            return None, False
+        try:
+            ceph_client.sync_host_files(config, keyring)
+        except ceph_client.CephClientError as exc:
+            return f"Cannot write Ceph client configuration: {exc}", False
+        return None, False
 
     def _match_service_versions(
         self, channels: dict[str, str], wanted: dict[str, str]
@@ -898,6 +1023,11 @@ class MicroCloudCharm(ops.CharmBase):
         """Check a clustered member unit against the orchestrator's cluster."""
         facts = self._relations.facts()
         if facts is not None:
+            has_ceph_pools = facts.storage is None or bool({"ceph", "cephfs"} & set(facts.storage))
+            if not self._is_microceph_member() and has_ceph_pools:
+                problem, _ = self._sync_ceph_client(facts, required=False)
+                if problem:
+                    return problem
             fingerprint = ""
             try:
                 if lxd_cluster.is_clustered():
@@ -1269,7 +1399,7 @@ class MicroCloudCharm(ops.CharmBase):
         """
         local_path = self._storage_local_path()
         ceph_paths, _ = self._storage_ceph_paths()
-        if not snap.channel(self.config, "microceph"):
+        if not snap.is_installed("microceph"):
             ceph_paths = []
         if not local_path and not ceph_paths:
             return None
@@ -1374,12 +1504,24 @@ class MicroCloudCharm(ops.CharmBase):
     # Action handlers
     # ------------------------------------------------------------------
 
+    def _microceph_mode(self) -> str:
+        """Return whether this unit runs MicroCeph as a member, Ceph client, or neither."""
+        if snap.is_installed("microceph"):
+            return "member"
+        if (
+            not self._is_microceph_member()
+            and (ceph_client.HOST_CEPH_DIR / ceph_client.CEPH_CONF_FILE).exists()
+        ):
+            return "client"
+        return "none"
+
     def _on_status_action(self, event: ops.ActionEvent) -> None:
         initialized = microcloud.is_initialized()
         result: dict[str, Any] = {
             "mode": "observe-only" if initialized else "deploy",
             "initialized": initialized,
             "cluster-mode": MODE_ORCHESTRATOR if self._is_orchestrator() else MODE_MEMBER,
+            "microceph-mode": self._microceph_mode(),
         }
         if self._is_orchestrator() and self.unit.is_leader():
             related = {

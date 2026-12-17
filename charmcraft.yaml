@@ -254,9 +254,13 @@ config:
       type: string
       default: "tentacle/stable"
       description: >
-        Snap channel for the microceph snap. Leave empty to deploy a
-        MicroCloud without MicroCeph; the ceph preseed section is then
-        omitted.
+        Snap channel for the microceph snap. On the orchestrator, leave empty
+        to deploy a MicroCloud without MicroCeph. On a member application
+        (orchestrator=false), any non-empty value joins MicroCeph using the
+        orchestrator's tracked channel, while an empty value opts out of
+        MicroCeph and configures LXD as a Ceph client via /etc/ceph when the
+        cluster has Ceph pools. Cannot change between enabled and disabled
+        once the cluster has formed.
 
     snap-channel-microovn:
       type: string
@@ -474,9 +478,10 @@ actions:
       Print the detected charm mode and the cluster members as seen by this
       unit: a table of their names, database roles, failure domains and
       architectures, LXD's control-plane mode, the MicroCloud membership,
-      and whether this application is the orchestrator or a member. On the
-      orchestrator leader, also the joined member units, marking those whose
-      application is no longer related as detached.
+      whether this application is the orchestrator or a member, and this
+      unit's MicroCeph mode (member, client, or none). On the orchestrator
+      leader, also the joined member units, marking those whose application
+      is no longer related as detached.
 
   dump-metrics-config:
     description: >

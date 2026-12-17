@@ -34,12 +34,15 @@ from dataclasses import dataclass, field
 
 import ops
 
+from ceph_client import CephClientConfig
 from cluster import (
+    APP_KEY_CEPH_SECRET_ID,
     APP_KEY_SECRET_ID,
     APP_KEY_SESSION,
     JoinSession,
     PeerSystem,
     is_ready,
+    read_ceph_keyring,
     read_passphrase,
     readable,
     ready_fields,
@@ -60,11 +63,15 @@ _KEY_SERVICE_VERSIONS = "service-versions"
 _KEY_CLUSTER_INITIALIZED = "cluster-initialized"
 _KEY_CLUSTER_FINGERPRINT = "cluster-fingerprint"
 _KEY_CLUSTER_STORAGE = "cluster-storage"
+_KEY_CEPH_CLIENT_CONFIG = "ceph-client-config"
 _KEY_SESSION_TIMEOUT = "session-timeout"
 _KEY_JOIN_FAILURES = "join-failures"
 
 # Application data, member leader.
 _KEY_UNITS = "units"
+
+# Unit data, member units.
+_KEY_MICROCEPH_MEMBER = "microcloud-microceph-member"
 
 
 @dataclass
@@ -90,6 +97,7 @@ class MemberSystem:
     ready: bool = False
     service_versions: dict[str, str] = field(default_factory=dict)
     fingerprint: str = ""
+    microceph_member: bool = True
 
 
 @dataclass
@@ -102,6 +110,8 @@ class OrchestratorFacts:
     fingerprint: str = ""
     # None until the cluster has published it.
     storage: list[str] | None = None
+    ceph_client: CephClientConfig | None = None
+    ceph_secret_id: str = ""
     secret_id: str = ""
     session: JoinSession | None = None
     session_timeout: int = 300
@@ -125,6 +135,7 @@ def candidate_signatures(systems: list[MemberSystem]) -> dict[str, str]:
                     member.system.storage_ceph_paths,
                     member.system.storage_wipe,
                     member.system.storage_encrypt,
+                    member.microceph_member,
                 ],
                 sort_keys=True,
             ).encode()
@@ -249,11 +260,16 @@ class ClusterRelation:
         storage: list[str] | None,
         secret_id: str | None,
         session_timeout: int,
+        ceph_client: CephClientConfig | None = None,
+        ceph_secret_id: str | None = None,
+        clear_ceph_client: bool = False,
     ) -> None:
         """Leader publishes the cluster facts member units need to join.
 
         ``None`` leaves a value as last published, for values this hook could
-        not read or this unit does not know.
+        not read or this unit does not know. ``clear_ceph_client=True``
+        explicitly removes the Ceph client keys when storage is known to have
+        no Ceph pools.
         """
         data = relation.data[self._charm.app]
         if snap_channels is not None:
@@ -265,6 +281,18 @@ class ClusterRelation:
             _set(data, _KEY_CLUSTER_FINGERPRINT, fingerprint)
         if storage is not None:
             _set(data, _KEY_CLUSTER_STORAGE, json.dumps(sorted(storage)))
+        if clear_ceph_client:
+            _set(data, _KEY_CEPH_CLIENT_CONFIG, "")
+            _set(data, APP_KEY_CEPH_SECRET_ID, "")
+        else:
+            if ceph_client is not None:
+                _set(
+                    data,
+                    _KEY_CEPH_CLIENT_CONFIG,
+                    json.dumps(ceph_client.to_dict(), sort_keys=True),
+                )
+            if ceph_secret_id is not None:
+                _set(data, APP_KEY_CEPH_SECRET_ID, ceph_secret_id)
         if secret_id is not None:
             _set(data, APP_KEY_SECRET_ID, secret_id)
         _set(data, _KEY_SESSION_TIMEOUT, str(session_timeout))
@@ -276,6 +304,11 @@ class ClusterRelation:
     def published_fingerprint(self, relation: ops.Relation) -> str:
         """Return the cluster fingerprint this application published on ``relation``."""
         return relation.data[self._charm.app].get(_KEY_CLUSTER_FINGERPRINT, "")
+
+    def published_storage(self, relation: ops.Relation) -> list[str] | None:
+        """Return the storage pool kinds this application published on ``relation``."""
+        raw = _loads(relation.data[self._charm.app].get(_KEY_CLUSTER_STORAGE), None)
+        return [str(kind) for kind in raw] if isinstance(raw, list) else None
 
     def member_systems(self, relation: ops.Relation) -> list[MemberSystem]:
         """Return the identity of each member unit on ``relation`` that published one.
@@ -306,6 +339,7 @@ class ClusterRelation:
                     ready=is_ready(data),
                     service_versions=_str_dict(_loads(data.get(_KEY_SERVICE_VERSIONS), {})),
                     fingerprint=data.get(_KEY_CLUSTER_FINGERPRINT, ""),
+                    microceph_member=data.get(_KEY_MICROCEPH_MEMBER, "true") != "false",
                 )
             )
         return systems
@@ -368,6 +402,10 @@ class ClusterRelation:
             initialized=data.get(_KEY_CLUSTER_INITIALIZED) == "true",
             fingerprint=data.get(_KEY_CLUSTER_FINGERPRINT, ""),
             storage=[str(kind) for kind in storage] if isinstance(storage, list) else None,
+            ceph_client=CephClientConfig.from_dict(
+                _loads(data.get(_KEY_CEPH_CLIENT_CONFIG), None)
+            ),
+            ceph_secret_id=data.get(APP_KEY_CEPH_SECRET_ID, ""),
             secret_id=data.get(APP_KEY_SECRET_ID, ""),
             session=JoinSession.from_json(data.get(APP_KEY_SESSION)),
             session_timeout=timeout,
@@ -381,6 +419,7 @@ class ClusterRelation:
         service_versions: dict[str, str] | None = None,
         fingerprint: str | None = None,
         ready: bool | None = None,
+        microceph_member: bool | None = None,
     ) -> None:
         """Member unit publishes its identity on the orchestrator relation.
 
@@ -400,6 +439,8 @@ class ClusterRelation:
             _set(data, _KEY_SERVICE_VERSIONS, json.dumps(service_versions, sort_keys=True))
         if fingerprint is not None:
             _set(data, _KEY_CLUSTER_FINGERPRINT, fingerprint)
+        if microceph_member is not None:
+            _set(data, _KEY_MICROCEPH_MEMBER, "true" if microceph_member else "false")
 
     def publish_units(self, units: list[str]) -> None:
         """Member leader publishes the names of its application's units.
@@ -418,6 +459,10 @@ class ClusterRelation:
     def passphrase(self, facts: OrchestratorFacts) -> str | None:
         """Read the session passphrase the orchestrator granted, or None."""
         return read_passphrase(self._charm.model, facts.secret_id)
+
+    def ceph_keyring(self, facts: OrchestratorFacts) -> str | None:
+        """Read the Ceph client keyring the orchestrator granted, or None."""
+        return read_ceph_keyring(self._charm.model, facts.ceph_secret_id)
 
 
 def _parse_failures(raw: str | None) -> JoinFailures:
