@@ -90,6 +90,7 @@ import microcloud
 import ovn_access
 import session
 import snap
+import steering
 import storage_health
 from cluster import (
     MODE_MEMBER,
@@ -151,6 +152,7 @@ class MicroCloudCharm(ops.CharmBase):
             lxd_join_since=0.0,
             transient_since=0.0,
             dpu_agent_address="",
+            osd_steering_active=False,
         )
         # Set while a hook reports a transient problem; see _reconcile.
         self._transient_seen = False
@@ -180,6 +182,8 @@ class MicroCloudCharm(ops.CharmBase):
         self._status_held = False
         # Problems with this unit's DPUs, reported in its status.
         self._dpu_notes: list[str] = []
+        # Added to the active status when this host deploys without NUMA steering.
+        self._steering_note = ""
 
         self._cos_agent = COSAgentProvider(
             self,
@@ -396,6 +400,11 @@ class MicroCloudCharm(ops.CharmBase):
         problem = self._network.resolve_service_networks()
         if problem:
             self.unit.status = self._problem_status(problem)
+            return
+
+        _, problem = steering.numa_networks(self.config)
+        if problem:
+            self.unit.status = ops.BlockedStatus(problem)
             return
 
         addresses = self._network.service_addresses()
@@ -969,7 +978,7 @@ class MicroCloudCharm(ops.CharmBase):
                     # Not while a join is in flight: MicroCloud adds the disks
                     # and creates the pools after the systems have joined.
                     if not problem and not self._join_pending and current is None:
-                        problem = self._storage_problem()
+                        problem = self._storage_problem() or self._osd_steering_problem()
                     if not problem:
                         problem = self._reconcile_dpu_agent_address()
                     if not problem:
@@ -1261,6 +1270,175 @@ class MicroCloudCharm(ops.CharmBase):
 
         return paths, None
 
+    def _osd_steering_problem(self) -> str | None:
+        """Bind this unit's OSDs to their NUMA node's addresses, or unbind them when cleared.
+
+        The NUMA network maps name each node's /64; this host's steered
+        address for a node is the one on "lo" inside it. A steered public
+        address outside Ceph's public_network is not bound, and the status
+        says so. Clearing both maps removes per-OSD steering bindings and
+        mgr/mds pins. Restarts at most one OSD per hook, and only while every
+        other OSD is up, to stay inside Juju's hook timeout. Returns a problem
+        to block on, or None.
+        """
+        self._steering_note = ""
+        maps, problem = steering.numa_networks(self.config)
+        if problem:
+            return problem
+        if not self.config.get("snap-channel-microceph", ""):
+            if maps:
+                self._steering_note = "NUMA steering ignored: MicroCeph is disabled"
+            return None
+
+        hostname = microcloud.hostname()
+        if not maps:
+            try:
+                return self._unbind_osds(hostname)
+            except steering.SteeringError as exc:
+                return f"Cannot unbind the Ceph OSDs: {exc}"
+
+        unsteered = steering.Addresses(
+            self._network.space_address("ceph-public"),
+            self._network.space_address("ceph-internal"),
+        )
+        if not unsteered.public or not unsteered.cluster:
+            # Not known yet, or neither an option nor a binding gives one.
+            return (
+                "NUMA steering needs the unsteered Ceph addresses: set ceph-public-network "
+                "and ceph-internal-network, or bind ceph-public and ceph-internal"
+            )
+
+        try:
+            steered, problem = steering.steered_addresses(
+                maps, loopback.host_addresses().get("lo", set())
+            )
+            if problem:
+                return problem
+            if not steered:
+                # The machine's deployment found no card per NUMA node.
+                self._steering_note = f"NUMA steering disabled on {hostname}"
+
+            networks = steering.public_networks()
+            dump = steering.config_dump()
+            if any(steering.covers(networks, a.public) for a in steered.values()):
+                self._stored.osd_steering_active = True
+                self._pin_public_daemons(hostname, unsteered.public, dump)
+
+            disks = steering.local_disks(hostname)
+            if not disks:
+                return None
+            # Ceph raises OSD_UNREACHABLE, a HEALTH_ERR, for an OSD whose public
+            # address is outside public_network, which cannot change once the
+            # cluster is bootstrapped.
+            wanted, outside = steering.inside_public_network(
+                steering.bindings(steered, unsteered, disks), networks, unsteered.public
+            )
+            if outside:
+                self._steering_note = (
+                    "Ceph's public_network does not cover the steered public addresses "
+                    + ", ".join(outside)
+                )
+
+            self._stored.osd_steering_active = True
+            steering.ensure_bind_before_connect(dump)
+            pending = steering.changes(
+                wanted,
+                steering.osd_options(dump, sorted(disks)),
+                {osd: steering.running_osd_options(osd) for osd in sorted(disks)},
+            )
+            self._apply_one_osd_change(pending, action="steer")
+        except (steering.SteeringError, loopback.LoopbackError) as exc:
+            return f"Cannot steer the Ceph OSDs: {exc}"
+        return None
+
+    def _unbind_osds(self, hostname: str) -> str | None:
+        """Revert NUMA steering options on this host when both NUMA maps are cleared."""
+        if not self._stored.osd_steering_active:
+            return None
+
+        dump = steering.config_dump()
+        disks = steering.local_disks(hostname)
+        self._unpin_public_daemons(hostname, dump)
+        pending = steering.unbind_changes(
+            disks,
+            steering.osd_options(dump, sorted(disks)),
+            {osd: steering.running_osd_options(osd) for osd in sorted(disks)},
+        )
+        if not pending:
+            self._stored.osd_steering_active = False
+            return None
+
+        if self._apply_one_osd_change(pending, action="unbind"):
+            self._stored.osd_steering_active = False
+        return None
+
+    def _apply_one_osd_change(self, pending: dict[int, steering.Change], *, action: str) -> bool:
+        """Apply and restart at most one pending OSD per hook.
+
+        Returns True when no pending OSDs remain after this hook.
+        """
+        if not pending:
+            return True
+        all_down = steering.down_osds()
+        # Handle an already-down local OSD first (for example after an
+        # interrupted restart) so it does not keep the remaining OSDs waiting.
+        pending_items = sorted(
+            pending.items(), key=lambda item: (item[0] not in all_down, item[0])
+        )
+        osd, change = pending_items[0]
+        down = [other for other in all_down if other != osd]
+        if down:
+            self._hold_status(
+                ops.WaitingStatus(f"Waiting for osd.{down[0]} to be up to restart osd.{osd}")
+            )
+            return False
+        # Another unit may be restarting one of its OSDs at the same time.
+        # If this OSD is already down, reloading microceph.osd brings it back up.
+        if osd not in all_down and not steering.ok_to_stop(osd):
+            self._hold_status(ops.WaitingStatus(f"Waiting for Ceph to allow restarting osd.{osd}"))
+            return False
+        steering.apply(osd, change)
+        steering.restart(osd)
+        logger.info(
+            "Restarted osd.%d with %s%s",
+            osd,
+            change.set,
+            f", without {', '.join(change.remove)}" if change.remove else "",
+        )
+        remaining = [f"osd.{other}" for other, _ in pending_items[1:]]
+        if remaining:
+            self._hold_status(ops.WaitingStatus(f"Waiting to {action} {', '.join(remaining)}"))
+            return False
+        return True
+
+    def _pin_public_daemons(
+        self, hostname: str, public: str, dump: dict[str, dict[str, str]]
+    ) -> None:
+        """Keep this host's Ceph manager and metadata server on the unsteered address."""
+        running = {
+            d: steering.running_public_addr(f"{d}.{hostname}") for d in steering.PUBLIC_DAEMONS
+        }
+        to_set, to_restart = steering.daemon_pins(hostname, public, dump, running)
+        for daemon in to_set:
+            steering.pin_daemon(daemon, hostname, public)
+        for daemon in to_restart:
+            steering.restart_daemon(daemon)
+            logger.info(
+                "Restarted the Ceph %s on %s with public_addr %s", daemon, hostname, public
+            )
+
+    def _unpin_public_daemons(self, hostname: str, dump: dict[str, dict[str, str]]) -> None:
+        """Remove mgr/mds public_addr pins when NUMA steering is turned off."""
+        running = {
+            d: steering.running_public_addr(f"{d}.{hostname}") for d in steering.PUBLIC_DAEMONS
+        }
+        to_remove, to_restart = steering.daemon_unpins(hostname, dump, running)
+        for daemon in to_remove:
+            steering.unpin_daemon(daemon, hostname)
+        for daemon in to_restart:
+            steering.restart_daemon(daemon)
+            logger.info("Restarted the Ceph %s on %s without public_addr pin", daemon, hostname)
+
     def _storage_problem(self) -> str | None:
         """Return what storage attached to this unit is missing from the cluster, or None.
 
@@ -1367,6 +1545,9 @@ class MicroCloudCharm(ops.CharmBase):
             warning = self._control_plane.coverage_warning()
             if warning:
                 message += f"; {warning}"
+
+        if self._steering_note:
+            message += f"; {self._steering_note}"
 
         self.unit.status = ops.ActiveStatus(message)
 
