@@ -48,6 +48,7 @@ from typing import Any
 
 import ops
 
+import encryption
 import microcloud
 import snap
 from cluster import ClusterCoordinator, JoinSession, PeerSystem
@@ -336,6 +337,11 @@ class JoinSessions:
         # Units already in the cluster have nothing left to get ready for,
         # and in a cluster formed outside Juju they never report ready.
         ready = bool(pending) and self._coordinator.all_ready(pending if initialized else None)
+        # A unit that has not caught up with a storage-encryption change still
+        # publishes storage prepared for the old mode.
+        mode, _ = encryption.resolve_mode(self._config)
+        if any(not system.initialized and system.storage_encryption != mode for system in pending):
+            ready = False
 
         # This application's own units are listed first. Member applications
         # wait for them only while they can be: not for a unit that is not
@@ -611,16 +617,15 @@ class JoinSessions:
     def _peer_entries(self, systems: list[PeerSystem]) -> list[SystemEntry]:
         """Return the preseed entries of this application's own units.
 
-        "storage-wipe" and "storage-encrypt" are read from the config here.
-        They are the same for every unit of the application, and what a unit
-        published lags behind a config change until that unit's next hook.
+        "storage-wipe" is read from the config here. It is the same for every
+        unit of the application, and what a unit published lags behind a
+        config change until that unit's next hook. Each unit's own encrypt
+        flag is kept: it published that flag in the hook that prepared
+        MicroCeph to encrypt, so a unit that has not caught up with a change
+        is not asked to encrypt before it can.
         """
         wipe = bool(self._config.get("storage-wipe", True))
-        encrypt = bool(self._config.get("storage-encrypt", False))
-        return [
-            replace(entry, storage_wipe=wipe, storage_encrypt=encrypt)
-            for entry in _system_entries(systems)
-        ]
+        return [replace(entry, storage_wipe=wipe) for entry in _system_entries(systems)]
 
     def join(self, passphrase: str) -> str | None:
         """Joiner side: dial in to the published join session if listed in it.

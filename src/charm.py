@@ -75,6 +75,7 @@ logging-relation-broken
 import json
 import logging
 import platform
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -83,7 +84,11 @@ import ops
 from charms.grafana_agent.v0.cos_agent import COSAgentProvider
 from charms.loki_k8s.v1.loki_push_api import LokiPushApiConsumer
 
+import ceph_encryption
+import devices
+import encryption
 import loopback
+import luks
 import lxd_cluster
 import lxd_proxy
 import microcloud
@@ -91,6 +96,11 @@ import ovn_access
 import session
 import snap
 import storage_health
+import storage_unlock
+import vault
+import vault_client
+import zfs
+import zfs_encryption
 from cluster import (
     MODE_MEMBER,
     MODE_ORCHESTRATOR,
@@ -118,6 +128,14 @@ _MACHINE_TO_ARCH = {
     "armv7l": "armhf",
     "ppc64le": "ppc64el",
 }
+
+
+def host_release() -> str:
+    """Return the host's Ubuntu release, such as "26.04", or "" if it is unknown."""
+    try:
+        return platform.freedesktop_os_release().get("VERSION_ID", "")
+    except OSError:
+        return ""
 
 
 def host_architecture() -> str:
@@ -151,6 +169,14 @@ class MicroCloudCharm(ops.CharmBase):
             lxd_join_since=0.0,
             transient_since=0.0,
             dpu_agent_address="",
+            storage_encrypt_warned=False,
+            # The encryption mode the unit's disks were enrolled with, recorded
+            # once it has joined; "" before then.
+            storage_encryption_mode="",
+            # The mode this unit last published its storage with before joining.
+            storage_encryption_published="",
+            # Set from connecting microceph:dm-crypt until MicroCeph restarts.
+            microceph_restart_pending=False,
         )
         # Set while a hook reports a transient problem; see _reconcile.
         self._transient_seen = False
@@ -159,6 +185,7 @@ class MicroCloudCharm(ops.CharmBase):
         self._relations = ClusterRelation(self)
         self._dpus = DPURelation(self)
         self._ovn_access = ovn_access.OVNAccess(self, self._dpus, self._coordinator)
+        self._vault = vault.VaultKv(self)
         self._control_plane = ControlPlane()
         self._failure_domains = FailureDomains()
         self._network = UnitNetwork(self.model, self.config)
@@ -180,6 +207,7 @@ class MicroCloudCharm(ops.CharmBase):
         self._status_held = False
         # Problems with this unit's DPUs, reported in its status.
         self._dpu_notes: list[str] = []
+        self._vault_notes: list[str] = []
 
         self._cos_agent = COSAgentProvider(
             self,
@@ -224,6 +252,14 @@ class MicroCloudCharm(ops.CharmBase):
             dpu_events.relation_broken,
         ):
             self.framework.observe(event, self._on_cluster_relation_changed)
+        vault_events = self.on[vault.RELATION]
+        for event in (
+            vault_events.relation_joined,
+            vault_events.relation_changed,
+            vault_events.relation_broken,
+        ):
+            self.framework.observe(event, self._on_cluster_relation_changed)
+        # Vault issues a new secret ID by changing the credentials secret.
         self.framework.observe(self.on.secret_changed, self._on_cluster_relation_changed)
         self.framework.observe(self.on.secret_expired, self._on_secret_expired)
         self.framework.observe(self.on.stop, self._on_stop)
@@ -370,6 +406,12 @@ class MicroCloudCharm(ops.CharmBase):
         limit = int(self.config.get("session-timeout", 300)) + session.SESSION_GRACE
         return problem_status(problem, now - float(self._stored.transient_since), limit)
 
+    def _withdraw_ready(self) -> None:
+        """Take back this unit's readiness to join, which it might already have signalled."""
+        self._coordinator.publish_ready(ready=False)
+        self._relations.publish_member({}, ready=False)
+        self._sessions.stand_down(None)
+
     def _reconcile_unit(self) -> None:
         """Drive deployment or observe-only mode, then set status."""
         initialized = microcloud.is_initialized()
@@ -381,10 +423,7 @@ class MicroCloudCharm(ops.CharmBase):
         if not initialized:
             ovn_problem = self._ovn_access.before_formation()
             if ovn_problem:
-                # This unit might already have signalled it could join.
-                self._coordinator.publish_ready(ready=False)
-                self._relations.publish_member({}, ready=False)
-                self._sessions.stand_down(None)
+                self._withdraw_ready()
                 self.unit.status = self._problem_status(ovn_problem)
                 return
 
@@ -400,8 +439,33 @@ class MicroCloudCharm(ops.CharmBase):
 
         addresses = self._network.service_addresses()
 
+        problem = self._reconcile_vault()
+        if problem:
+            self.unit.status = self._problem_status(problem)
+            return
+
+        # The options only decide how disks are enrolled before a unit joins:
+        # a joined unit reports a problem with them and carries on.
+        problem = self._check_storage_encryption(initialized)
+        if problem and not initialized:
+            self._withdraw_ready()
+            self.unit.status = self._problem_status(problem)
+            return
+
         storage_ceph_paths, problem = self._storage_ceph_paths()
         if problem:
+            self.unit.status = self._problem_status(problem)
+            return
+
+        # In vault mode, the LUKS mappers stand in for the Ceph disks, and the
+        # encrypted zpool's name for the local disk.
+        storage_local_path, storage_ceph_paths, problem = self._encrypted_storage(
+            self._storage_local_path(), storage_ceph_paths, initialized
+        )
+        if problem:
+            if not initialized:
+                # What it published was for storage it can no longer offer.
+                self._withdraw_ready()
             self.unit.status = self._problem_status(problem)
             return
 
@@ -411,10 +475,11 @@ class MicroCloudCharm(ops.CharmBase):
             "address": self._network.bind_address(),
             "ovn_uplink_interface": ovn_uplink_interface,
             "ovn_underlay_ip": self._network.space_address("ovn-underlay"),
-            "storage_local_path": self._storage_local_path(),
+            "storage_local_path": storage_local_path,
             "storage_ceph_paths": storage_ceph_paths,
             "storage_wipe": bool(self.config.get("storage-wipe", True)),
-            "storage_encrypt": bool(self.config.get("storage-encrypt", False)),
+            "storage_encrypt": encryption.encrypts_ceph(self.config),
+            "storage_encryption": encryption.resolve_mode(self.config)[0],
             "loopback_addresses": {
                 str(network): str(address) for network, address in addresses.items()
             },
@@ -789,6 +854,10 @@ class MicroCloudCharm(ops.CharmBase):
         except snap.SnapError as exc:
             return f"Snap install: {exc}", None
 
+        problem = self._ensure_ceph_encryption(channels)
+        if problem:
+            return problem, None
+
         if not microcloud.waitready(timeout=60):
             self._hold_status(ops.WaitingStatus("Waiting for microcloud daemon"))
             return None, None
@@ -1033,6 +1102,40 @@ class MicroCloudCharm(ops.CharmBase):
             return f"Cannot configure {lxd_cluster.DPU_AGENT_ADDRESS_KEY}: {exc}"
         return None
 
+    def _reconcile_vault(self) -> str | None:
+        """Ask Vault for this unit's credentials, and keep them for the unlock service.
+
+        Returns a problem to block on, or None. Waiting for Vault does not
+        block: nothing needs it until a disk is enrolled.
+        """
+        self._vault_notes = []
+        if self._vault.relation() is None:
+            return None
+
+        egress_subnets = self._vault_egress_subnets()
+        if not egress_subnets:
+            self._vault_notes.append("no egress subnet for vault-kv")
+            return None
+        self._vault.request(egress_subnets)
+
+        credentials = self._vault.credentials()
+        if credentials is None:
+            self._vault_notes.append("waiting for Vault credentials")
+            return None
+        try:
+            if vault.write_config(credentials, self.unit.name):
+                logger.info("Wrote the Vault settings for the storage unlock service")
+        except vault.VaultConfigError as exc:
+            return str(exc)
+        return None
+
+    def _vault_egress_subnets(self) -> list[str]:
+        """Return the subnets this unit's requests to Vault come from."""
+        network = self._network.binding_network(vault.RELATION)
+        if network is None:
+            return []
+        return [str(subnet) for subnet in network.egress_subnets]
+
     def _reconcile_dpus(self) -> str | None:
         """Pair the DPUs in this unit's host, once its LXD is a cluster member."""
         if not self._dpus.relations() and not self._dpus.pending_cleanup():
@@ -1140,6 +1243,10 @@ class MicroCloudCharm(ops.CharmBase):
             except snap.SnapError as exc:
                 return f"Snap install: {exc}"
 
+            problem = self._ensure_ceph_encryption(channels)
+            if problem:
+                return problem
+
         if not microcloud.waitready(timeout=60):
             self._hold_status(ops.WaitingStatus("Waiting for microcloud daemon"))
             return None
@@ -1216,6 +1323,242 @@ class MicroCloudCharm(ops.CharmBase):
                 source = own.get(cidr)
                 if source and not loopback.reachable(source, target):
                     return f"Waiting for {system.name} to answer on {target}"
+        return None
+
+    def _storage_encryption_notes(self) -> list[str]:
+        """Return what the active status says about this unit's disk encryption."""
+        mode, problem = encryption.resolve_mode(self.config)
+        if problem:
+            return [problem]
+
+        notes = []
+        if mode == encryption.MODE_MICROCEPH and self._storage_local_path():
+            notes.append("local storage not encrypted")
+        enrolled = self._enrolled_mode()
+        if enrolled and enrolled != mode:
+            notes.append("storage encryption change applies to new units only")
+        if enrolled == encryption.MODE_VAULT and self._vault.relation() is None:
+            notes.append("Vault relation removed, boot unlock still configured")
+        return notes
+
+    def _enrolled_mode(self) -> str:
+        """Return the mode this unit's disks were enrolled with, "" before it joins.
+
+        The unlock manifest is what the unit enrolled in vault mode, and
+        outlasts the charm's own state.
+        """
+        if storage_unlock.has_manifest():
+            return encryption.MODE_VAULT
+        return self._stored.storage_encryption_mode
+
+    def _encrypted_storage(
+        self, local: str, ceph: list[str], initialized: bool
+    ) -> tuple[str, list[str], str | None]:
+        """Return the local and Ceph paths to give MicroCloud for ``local`` and ``ceph``.
+
+        In vault mode these are the encrypted zpool's name and the LUKS
+        mappers. Before the unit joins, this checks every device, then
+        encrypts the Ceph disks and creates the pool. Once it has joined, it
+        only reads each disk's LUKS UUID, and starts the unlock service if
+        anything is still locked. Returns (local, ceph, problem).
+        """
+        if not snap.channel(self.config, "microceph"):
+            ceph_disks: list[str] = []
+        else:
+            ceph_disks = ceph
+        if initialized:
+            if self._enrolled_mode() != encryption.MODE_VAULT:
+                return local, ceph, None
+            if storage_unlock.locked():
+                self._vault_notes.append("waiting for storage unlock")
+                try:
+                    storage_unlock.start()
+                except storage_unlock.StorageUnlockError as exc:
+                    logger.error("Cannot start the storage unlock service: %s", exc)
+            return (
+                zfs.POOL if local else "",
+                self._opened_ceph_paths(ceph_disks) if ceph_disks else ceph,
+                None,
+            )
+
+        mode, _ = encryption.resolve_mode(self.config)
+        if mode != encryption.MODE_VAULT or not (local or ceph_disks):
+            return local, ceph, None
+        if host_release() != encryption.VAULT_RELEASE:
+            return "", [], f"storage-encryption=vault requires Ubuntu {encryption.VAULT_RELEASE}"
+        if self._vault.relation() is None:
+            return "", [], "storage-encryption=vault requires the vault-kv relation"
+        if ceph_disks and not shutil.which("cryptsetup"):
+            return "", [], "storage-encryption=vault requires cryptsetup"
+        if local:
+            problem = self._local_encryption_problem()
+            if problem:
+                return "", [], problem
+
+        credentials = self._vault.credentials()
+        if credentials is None:
+            return "", [], Transient("Waiting for Vault credentials")
+        client = vault_client.VaultClient(credentials.url, credentials.ca_certificate)
+        try:
+            client.login(credentials.role_id, credentials.secret_id)
+        except vault_client.VaultError as exc:
+            return "", [], Transient(f"Cannot reach Vault: {exc}")
+
+        try:
+            storage_unlock.install()
+            luks.protect_memory()
+        except storage_unlock.StorageUnlockError as exc:
+            return "", [], str(exc)
+        except OSError as exc:
+            logger.warning("Cannot lock memory before handling keys: %s", exc)
+
+        prefix = vault.key_prefix(self.unit.name)
+        wipe = bool(self.config.get("storage-wipe", True))
+
+        # Checked before the Ceph disks are enrolled: nothing is erased until
+        # every device has passed.
+        plan = None
+        if local:
+            plan, problem = zfs_encryption.check(
+                devices.stable_path(local), client, credentials.mount, prefix, wipe=wipe
+            )
+            if problem:
+                return "", [], problem
+
+        def formatting(path: str) -> None:
+            self.unit.status = ops.MaintenanceStatus(f"Encrypting {path}")
+
+        uuids: list[str] = []
+        if ceph_disks:
+            uuids, problem = ceph_encryption.enroll(
+                [devices.stable_path(path) for path in ceph_disks],
+                client,
+                credentials.mount,
+                prefix,
+                wipe=wipe,
+                formatting=formatting,
+            )
+            if problem:
+                return "", [], problem
+        if plan is not None:
+            if not plan.keep:
+                formatting(plan.device)
+            problem = zfs_encryption.enroll(plan, client, credentials.mount, prefix, wipe=wipe)
+            if problem:
+                return "", [], problem
+
+        # Before the paths are published: the unit never offers storage that
+        # its unlock service would not open at boot.
+        try:
+            storage_unlock.write_manifest(uuids, local=plan is not None)
+        except storage_unlock.StorageUnlockError as exc:
+            return "", [], str(exc)
+        return (
+            zfs.POOL if plan is not None else "",
+            [luks.mapper_path(uuid) for uuid in uuids] if ceph_disks else ceph,
+            None,
+        )
+
+    def _local_encryption_problem(self) -> str | None:
+        """Return what keeps this unit from encrypting its local storage, or None.
+
+        LXD is otherwise installed after the unit publishes its identity, but
+        the pool is created before, with the LXD snap's ZFS tools, and only an
+        LXD with storage_zfs_encryption adopts it. A member application's
+        units install the channels its orchestrator published.
+        """
+        if self._is_orchestrator():
+            channels = self._install_channels()
+        else:
+            facts = self._relations.facts()
+            channels = facts.snap_channels if facts is not None else None
+        if channels is None:
+            return Transient("Waiting for the cluster's snap channels")
+        try:
+            snap.ensure_installed({"lxd": channels.get("lxd", "")}, self._snap_files())
+        except snap.SnapError as exc:
+            return f"Snap install: {exc}"
+        try:
+            _, extensions = lxd_cluster.server_version()
+        except lxd_cluster.LXDClusterUnavailableError as exc:
+            return Transient(f"Waiting for LXD: {exc}")
+        except lxd_cluster.LXDClusterError as exc:
+            return str(exc)
+        if zfs_encryption.EXTENSION not in extensions:
+            return (
+                f"LXD lacks {zfs_encryption.EXTENSION}; "
+                "set snap-channel-lxd to a channel that has it"
+            )
+        try:
+            zfs.tools_dir()
+        except zfs.ZFSError as exc:
+            return str(exc)
+        return None
+
+    def _opened_ceph_paths(self, paths: list[str]) -> list[str]:
+        """Return the mapper of each enrolled disk in ``paths``."""
+        mappers = []
+        for path in paths:
+            try:
+                uuid = luks.luks_uuid(path)
+            except luks.LUKSError as exc:
+                logger.warning("Cannot read the LUKS header of %s: %s", path, exc)
+                uuid = None
+            mappers.append(luks.mapper_path(uuid) if uuid else path)
+        return mappers
+
+    def _ensure_ceph_encryption(self, channels: dict[str, str]) -> str | None:
+        """Let MicroCeph encrypt disks, before any is added, when it is asked to.
+
+        "microceph disk add --encrypt" needs the dm-crypt interface, which the
+        snap does not connect on its own. Only called before the unit joins,
+        since the daemon restarts to pick the interface up.
+        """
+        if not channels.get("microceph") or not encryption.needs_dm_crypt(self.config):
+            return None
+        try:
+            if not snap.plug_connected("microceph:dm-crypt"):
+                snap.connect("microceph:dm-crypt")
+                # Kept until the restart succeeds: a later hook finds the plug
+                # connected, and must still restart the daemon.
+                self._stored.microceph_restart_pending = True
+            if self._stored.microceph_restart_pending:
+                snap.restart("microceph.daemon")
+                self._stored.microceph_restart_pending = False
+                if not snap.wait_for_daemon("microceph", timeout=60):
+                    return Transient("Waiting for MicroCeph to restart")
+        except snap.SnapError as exc:
+            return f"Snap connect: {exc}"
+        return None
+
+    def _check_storage_encryption(self, initialized: bool) -> str | None:
+        """Return the problem with the encryption options, or None.
+
+        Logs once while the deprecated "storage-encrypt" is in use. Records
+        the mode once the unit has joined: the one it last published its
+        storage with, since its disks were enrolled with it and a later
+        change only applies to new units. A unit that joined before the
+        option existed records what "storage-encrypt" maps to.
+        """
+        mode, problem = encryption.resolve_mode(self.config)
+        if problem:
+            return problem
+
+        # The mode the unit published its storage with is the one its join
+        # session used, even if the config changed while the session ran.
+        if not initialized:
+            self._stored.storage_encryption_published = mode
+        elif not self._stored.storage_encryption_mode:
+            self._stored.storage_encryption_mode = (
+                self._stored.storage_encryption_published or mode
+            )
+
+        deprecated = encryption.uses_deprecated_option(self.config)
+        if deprecated and not self._stored.storage_encrypt_warned:
+            logger.warning(
+                "storage-encrypt is deprecated; set storage-encryption=microceph instead"
+            )
+        self._stored.storage_encrypt_warned = deprecated
         return None
 
     def _storage_local_path(self) -> str:
@@ -1360,6 +1703,12 @@ class MicroCloudCharm(ops.CharmBase):
             message += "; observability active"
 
         for note in self._dpu_notes:
+            message += f"; {note}"
+
+        for note in self._vault_notes:
+            message += f"; {note}"
+
+        for note in self._storage_encryption_notes():
             message += f"; {note}"
 
         # The leader alone reports control-plane coverage, so it shows once.

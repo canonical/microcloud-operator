@@ -46,6 +46,45 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         ),
     )
     parser.addoption(
+        "--encryption",
+        action="store_true",
+        help=(
+            "Run the tests marked encryption, which need Ubuntu 26.04 virtual "
+            "machines with block storage and deploy Vault. Skipped otherwise."
+        ),
+    )
+    parser.addoption(
+        "--local-storage",
+        default="loop,1,4G",
+        action="store",
+        help='Juju storage directive for the encryption tests\' "local" storage.',
+    )
+    parser.addoption(
+        "--ceph-storage",
+        default="loop,1,8G",
+        action="store",
+        help='Juju storage directive for the encryption tests\' "ceph" storage.',
+    )
+    parser.addoption(
+        "--storage-pool",
+        default=[],
+        action="append",
+        help=(
+            "Create a Juju storage pool in the encryption tests' model before "
+            'deploying, from the arguments of "juju create-storage-pool": e.g. '
+            '"maas-local maas tags=partition,local". Repeat for each pool.'
+        ),
+    )
+    parser.addoption(
+        "--vault-to",
+        default="",
+        action="store",
+        help=(
+            'Deploy Vault to this machine, added with "juju add-machine": e.g. '
+            "ssh:ubuntu@10.0.0.5. Default: a new machine of the model's cloud."
+        ),
+    )
+    parser.addoption(
         "--ceph-storage-pool",
         default="maas",
         action="store",
@@ -65,15 +104,23 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "prodstack: needs Prodstack MAAS machines with disks")
+    config.addinivalue_line(
+        "markers", "encryption: needs Ubuntu 26.04 virtual machines with block storage"
+    )
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    if config.getoption("--prodstack"):
-        return
-    skip = pytest.mark.skip(reason="needs --prodstack (tox -e integration-prodstack)")
-    for item in items:
-        if "prodstack" in item.keywords:
-            item.add_marker(skip)
+    gates = {
+        "prodstack": "needs --prodstack (tox -e integration-prodstack)",
+        "encryption": "needs --encryption (tox -e integration-encryption)",
+    }
+    for marker, reason in gates.items():
+        if config.getoption(f"--{marker}"):
+            continue
+        skip = pytest.mark.skip(reason=reason)
+        for item in items:
+            if marker in item.keywords:
+                item.add_marker(skip)
 
 
 @pytest.fixture(scope="module")

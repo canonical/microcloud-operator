@@ -152,6 +152,10 @@ requires:
     interface: loki_push_api
     limit: 1
     optional: true
+  vault-kv:
+    interface: vault-kv
+    limit: 1
+    optional: true
 
 storage:
   local:
@@ -311,12 +315,27 @@ config:
         joins the cluster, and to this application's disks only, including
         when it is a member application.
 
+    storage-encryption:
+      type: string
+      default: "none"
+      description: |
+        How to encrypt disks attached via Juju storage: "none", "microceph"
+        or "vault". With "microceph", MicroCeph encrypts Ceph disks with its
+        own keys, and local storage stays unencrypted. With "vault", the
+        charm encrypts Ceph disks with LUKS2 and local storage with ZFS
+        native encryption, and keeps their keys in Vault. It needs Ubuntu
+        26.04, the vault-kv relation and, for local storage, an LXD channel
+        with the storage_zfs_encryption API extension. Applies only to disks added
+        when a unit forms or joins the cluster, and to this application's
+        disks only, including when it is a member application.
+
     storage-encrypt:
       type: boolean
       default: false
-      description: >
-        Encrypt disks attached via Juju storage. Applies to this application's
-        disks only, including when it is a member application.
+      description: |
+        Deprecated: use storage-encryption. With storage-encryption left at
+        "none", true means "microceph", which never encrypted local storage.
+        Combined with any other storage-encryption value, the unit blocks.
 
     # ------------------------------------------------------------------
     # OVN uplink preseed options

@@ -15,6 +15,8 @@ What it adds over the charm module:
 - **`risk`**, one knob for every charm's channel.
 - **COS.** Given COS offers, it deploys an `opentelemetry-collector`
   subordinate on every MicroCloud machine and relates it to them.
+- **Vault.** Given a `vault-kv` offer, it relates MicroCloud to it and turns
+  on storage encryption with keys in Vault.
 
 ## Usage
 
@@ -120,6 +122,29 @@ creates. With COS in the same Terraform root, use its `offers` output instead,
 e.g. `url = module.cos.offers.grafana_dashboards.url`. That url is only known
 after apply, which is fine: whether each integration is set is known at plan.
 
+### Storage encryption with keys in Vault
+
+Offer `vault-kv` from an initialized, unsealed and authorized `vault` charm,
+then give the offer to the module. Vault mode needs Ubuntu 26.04:
+
+```hcl
+module "microcloud" {
+  source = "git::https://github.com/canonical/charm-microcloud//terraform/product?ref=<tag>"
+
+  microcloud = { base = "ubuntu@26.04" }
+  vault      = { url = "admin/vault.vault-kv" }
+}
+```
+
+`vault` has the same shape as each COS entry, and its `controller` needs an
+`offering_controllers` entry in the same way. The module sets the charm's
+`storage-encryption` to `"vault"` and `snap-channel-lxd` to
+`"latest/edge/eken"`, unless `microcloud.config` sets them. That channel is
+the daily build of lxd-eken's `staging` branch, which has the LXD API
+extension that vault mode needs until an LXD release has it. The
+[charm's README](../../README.md#vault) describes what vault mode does to
+each disk.
+
 ## How the COS wiring works
 
 The COS stack lives in a Kubernetes model, so everything leaving the MicroCloud
@@ -151,6 +176,10 @@ controller with the integration's `controller`.
 **A COS `controller` must also be in the provider's `offering_controllers`.**
 The module only passes the name on. Plan succeeds without it, and the
 cross-model integrations then fail at apply.
+
+**Vault mode only encrypts disks added when a unit joins.** Adding `vault`
+to a deployed cluster relates it, but its existing units keep their disks as
+they are. Set it before the first apply.
 
 **Whether `model.uuid` is set must be known at plan time.** Whether the module
 creates a model depends on it, so a UUID that comes from a `juju_model` created
@@ -229,6 +258,7 @@ module; the `metadata` output reports it.
 | [juju_integration.cos_metrics](https://registry.terraform.io/providers/juju/juju/latest/docs/resources/integration) | resource |
 | [juju_integration.microcloud_cos_agent](https://registry.terraform.io/providers/juju/juju/latest/docs/resources/integration) | resource |
 | [juju_integration.microcloud_logging](https://registry.terraform.io/providers/juju/juju/latest/docs/resources/integration) | resource |
+| [juju_integration.vault_kv](https://registry.terraform.io/providers/juju/juju/latest/docs/resources/integration) | resource |
 | [juju_model.microcloud](https://registry.terraform.io/providers/juju/juju/latest/docs/resources/model) | resource |
 | [juju_storage_pool.microcloud](https://registry.terraform.io/providers/juju/juju/latest/docs/resources/storage_pool) | resource |
 | [terraform_data.deployed_at](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
@@ -247,6 +277,7 @@ module; the `metadata` output reports it.
 | <a name="input_proxy"></a> [proxy](#input\_proxy) | Proxies for a model this module creates. They are set as the model's<br/>juju-, apt- and snap- proxy config, which is what the charm's snap<br/>installs go through, and the charm passes the juju- ones on to LXD.<br/>snapd has no no-proxy setting, so no-proxy only reaches Juju, apt and<br/>LXD. | <pre>object({<br/>    http     = optional(string)<br/>    https    = optional(string)<br/>    no-proxy = optional(string)<br/>  })</pre> | `{}` | no |
 | <a name="input_risk"></a> [risk](#input\_risk) | Risk every charm is deployed from, unless its own channel is set. The<br/>MicroCloud charm is only published to edge so far. | `string` | `"edge"` | no |
 | <a name="input_storage_pools"></a> [storage\_pools](#input\_storage\_pools) | Juju storage pools to create in the model, keyed by name, for<br/>microcloud.storage\_directives to refer to. On MAAS, e.g.<br/>{ maas-ceph = { storage\_provider = "maas", attributes = { tags = "ceph" } } }. | <pre>map(object({<br/>    storage_provider = string<br/>    attributes       = optional(map(string))<br/>  }))</pre> | `{}` | no |
+| <a name="input_vault"></a> [vault](#input\_vault) | A vault-kv offer from the vault charm, in CC008's external integration<br/>shape, to keep MicroCloud's storage encryption keys in. Setting it<br/>relates MicroCloud to the offer and sets the charm's storage-encryption<br/>to "vault" unless microcloud.config sets it. Vault mode needs Ubuntu<br/>26.04, so microcloud.base must be "ubuntu@26.04". Takes the offer url,<br/>and controller when the offer lives on another controller; that name<br/>must be configured in the provider's offering\_controllers. Only kind<br/>"offer" is supported. | <pre>object({<br/>    kind       = optional(string, "offer")<br/>    url        = string<br/>    controller = optional(string)<br/>  })</pre> | `null` | no |
 
 ## Outputs
 

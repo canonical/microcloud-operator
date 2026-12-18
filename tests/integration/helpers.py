@@ -62,6 +62,7 @@ def deploy_microcloud(
     app: str = MICROCLOUD_CHARM,
     orchestrator: bool = True,
     storage: dict[str, str] | None = None,
+    base: str | None = None,
 ) -> None:
     """Deploy MicroCloud without waiting, so callers can test blocked states.
 
@@ -81,6 +82,7 @@ def deploy_microcloud(
             **(config or {}),
         },
         storage=storage,
+        base=base,
     )
 
 
@@ -390,3 +392,132 @@ def wait_for_roles(
             return current
         assert time.monotonic() < deadline, f"timed out waiting for {what}: {current}"
         time.sleep(5)
+
+
+# ---- Vault ----
+
+VAULT = "vault"
+
+# Runs on the Vault unit, as root. Initializes Vault with one key share on the
+# first call, keeps the init output readable by root only, and unseals it.
+_VAULT_ENV = (
+    'export VAULT_ADDR="https://$(hostname -I | cut -d" " -f1):8200" VAULT_SKIP_VERIFY=true; '
+)
+_VAULT_INIT = (
+    _VAULT_ENV
+    + "umask 077; "
+    + "[ -s /root/vault-init.json ] || "
+    + "vault operator init -key-shares=1 -key-threshold=1 -format=json | cat > /root/vault-init.json; "
+    + "vault operator unseal "
+    + '"$(python3 -c \'import json; print(json.load(open("/root/vault-init.json"))["unseal_keys_b64"][0])\')"'
+    + " >/dev/null"
+)
+_VAULT_TOKEN = (
+    'python3 -c \'import json; print(json.load(open("/root/vault-init.json"))["root_token"])\''
+)
+
+
+def vault_unit(juju: jubilant.Juju) -> str:
+    """Return the name of the Vault unit."""
+    return unit_names(juju, VAULT)[0]
+
+
+def vault(juju: jubilant.Juju, command: str) -> str:
+    """Run the vault CLI on the Vault unit with the root token. Returns stdout."""
+    return ssh(
+        juju,
+        vault_unit(juju),
+        f'{_VAULT_ENV}VAULT_TOKEN="$({_VAULT_TOKEN})" vault {command}',
+    )
+
+
+def unseal_vault(juju: jubilant.Juju) -> None:
+    """Initialize Vault on the first call, and unseal it."""
+    ssh(juju, vault_unit(juju), _VAULT_INIT)
+
+
+def seal_vault(juju: jubilant.Juju) -> None:
+    """Seal Vault, so that it answers no request until it is unsealed."""
+    vault(juju, "operator seal")
+
+
+def deploy_vault(juju: jubilant.Juju, channel: str, to: str = "") -> None:
+    """Deploy the vault charm, initialize and unseal it, and authorize the charm.
+
+    ``to`` is a machine to add and deploy Vault to, such as "ssh:ubuntu@<ip>";
+    without it, Vault gets a new machine of the model's cloud.
+    """
+    machine = None
+    if to:
+        before = set(juju.status().machines)
+        juju.cli("add-machine", to)
+        (machine,) = set(juju.status().machines) - before
+    juju.deploy(VAULT, channel=channel, base="ubuntu@24.04", to=machine)
+    juju.wait(
+        lambda status: jubilant.all_blocked(status, VAULT),
+        error=lambda status: jubilant.any_error(status, VAULT) or machine_error(status),
+        timeout=DEPLOY_TIMEOUT_IN_SECONDS,
+        delay=10,
+    )
+    unseal_vault(juju)
+    token = ssh(juju, vault_unit(juju), _VAULT_TOKEN).strip()
+    secret = juju.add_secret("vault-token", {"token": token})
+    del token
+    juju.grant_secret(secret, VAULT)
+    juju.run(vault_unit(juju), "authorize-charm", {"secret-id": str(secret)}, wait=300)
+    juju.wait(
+        lambda status: jubilant.all_active(status, VAULT),
+        error=lambda status: jubilant.any_error(status, VAULT),
+        timeout=DEPLOY_TIMEOUT_IN_SECONDS,
+        delay=10,
+    )
+
+
+# The LXD snap's ZFS tools, run in LXD's mount namespace as the charm runs
+# them: the hosts have no zfsutils-linux.
+_SNAP_ZFS = (
+    "v=$(cut -d. -f1-2 /sys/module/zfs/version); t=/snap/lxd/current/zfs-$v; "
+    "nsenter --mount=/run/snapd/ns/lxd.mnt -- env "
+    'LD_LIBRARY_PATH="$t/lib:/snap/lxd/current/lib:/snap/lxd/current/lib/x86_64-linux-gnu" '
+    'PATH="$t/bin:/snap/lxd/current/bin:$PATH" '
+)
+
+
+def snap_zfs(juju: jubilant.Juju, unit: str, command: str) -> str:
+    """Run a ZFS command, such as "zfs get ...", on ``unit``. Returns stdout."""
+    return ssh(juju, unit, _SNAP_ZFS + command)
+
+
+def reboot(juju: jubilant.Juju, unit: str) -> None:
+    """Reboot ``unit``'s machine and wait until its agent answers again."""
+    before = ssh(juju, unit, "cat /proc/sys/kernel/random/boot_id").strip()
+    # In the background, so that "juju exec" returns before the machine goes.
+    ssh(juju, unit, "nohup sh -c 'sleep 5; systemctl reboot' >/dev/null 2>&1 &")
+    deadline = time.monotonic() + DEPLOY_TIMEOUT_IN_SECONDS
+    while True:
+        assert time.monotonic() < deadline, f"{unit} did not come back after a reboot"
+        time.sleep(15)
+        try:
+            after = ssh(juju, unit, "cat /proc/sys/kernel/random/boot_id").strip()
+        except (jubilant.CLIError, jubilant.TaskError):
+            continue
+        if after != before:
+            return
+
+
+def eventually(check: Callable[[], bool], timeout: float, what: str, delay: float = 10) -> None:
+    """Wait until ``check`` returns True, failing with ``what`` after ``timeout`` seconds.
+
+    A check that raises counts as not yet, because commands fail while a
+    machine boots, such as "zfs get" before LXD imports its pool.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if check():
+                return
+            last = None
+        except (jubilant.CLIError, jubilant.TaskError, ValueError, KeyError) as e:
+            last = e
+        assert time.monotonic() < deadline, f"timed out waiting for {what}: {last!r}"
+        time.sleep(delay)

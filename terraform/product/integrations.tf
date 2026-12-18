@@ -86,3 +86,21 @@ resource "juju_integration" "cos_metrics" {
     offering_controller = var.cos.metrics.controller
   }
 }
+
+# Cross-model: MicroCloud to Vault, which keeps its storage encryption keys.
+
+resource "juju_integration" "vault_kv" {
+  count = var.vault != null ? 1 : 0
+
+  model_uuid = local.model_uuid
+
+  application {
+    name     = module.microcloud.requires.vault_kv.name
+    endpoint = module.microcloud.requires.vault_kv.endpoint
+  }
+
+  application {
+    offer_url           = var.vault.url
+    offering_controller = var.vault.controller
+  }
+}

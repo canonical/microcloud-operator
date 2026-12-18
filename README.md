@@ -85,11 +85,12 @@ Member applications:
 
 * **Snaps.** Member units install the channels the cluster's snaps track and ignore their own `snap-channel-*` options. Once the cluster has formed, changing `snap-channel-*` on the orchestrator does not change what member units install, nor what a unit added to the orchestrator application installs: both follow the channels the cluster tracks. MicroCloud only joins a system whose services report the same versions, so a member unit refreshes a snap whose version differs, and blocks while it still does.
 * **MicroCeph across architectures.** Use a MicroCeph channel whose builds match on every architecture: `tentacle/stable` (the default) or `squid/edge`. `squid/stable` builds differ between amd64 and arm64.
-* **Storage.** A member unit's storage must match the cluster's pools, which the orchestrator created at bootstrap. A unit blocks if it has Ceph disks on a cluster without Ceph pools, has no local device on a cluster with a `local` pool, or has a local device on a cluster without one. Ceph disks also follow `ceph-osd-architectures`. `storage-wipe` and `storage-encrypt` apply to each application's own disks, so a member application sets them itself.
+* **Storage.** A member unit's storage must match the cluster's pools, which the orchestrator created at bootstrap. A unit blocks if it has Ceph disks on a cluster without Ceph pools, has no local device on a cluster with a `local` pool, or has a local device on a cluster without one. Ceph disks also follow `ceph-osd-architectures`. `storage-wipe` and `storage-encryption` apply to each application's own disks, so a member application sets them itself.
 * **Failed joins.** A member application whose join sessions fail 3 times in a row is excluded; its units block with `excluded after 3 failed join sessions: <error>`. Adding or removing one of its units, changing what a unit publishes (its address, service versions, OVN settings or storage), or removing and re-adding the relation clears the count.
 * **Relation removal.** Removing the relation leaves the cluster as it is. Member units report `Cluster ready; orchestrator relation removed`, and the orchestrator's `status` action marks them `(detached)`. Re-adding the relation opens no new session.
 * **Scale-down.** As for orchestrator units, `juju remove-unit` leaves the MicroCloud member behind. While the relation exists, the orchestrator leader blocks until you remove it with `microcloud remove <name>`. A unit of a detached application stays known, so its stale member is not flagged; remove it the same way.
 * **Observability.** Relate each application to its own `cos-agent`.
+* **Vault.** Relate each application to `vault-kv` itself. Each gets its own KV mount.
 * **Evacuation.** LXD only moves instances to members of the same architecture. Evacuating the only member of an architecture fails with `No suitable cluster member could be found`.
 
 Assign the `control-plane` role (below) to orchestrator units before relating member applications. Member units then join as spares and the cluster database stays on the orchestrator's hardware.
@@ -182,3 +183,23 @@ After its LXD joins the cluster, the MicroCloud leader sets the cluster-wide key
 | `OVN from both the hosts and the DPUs` | The cluster has formed with host MicroOVN services, and a DPU application publishes an OVN connection. |
 | `OVN from more than one DPU application` | Multiple related DPU applications publish OVN connections. |
 | `Relate the DPU OVN provider to the MicroCloud orchestrator` | A DPU provider publishes OVN data to a MicroCloud member application. |
+
+## Vault
+
+Relate the charm to the [`vault`](https://charmhub.io/vault) charm on `vault-kv` to keep storage encryption keys in Vault:
+
+```sh
+juju integrate microcloud:vault-kv vault:vault-kv
+```
+
+Each unit asks Vault for an AppRole on the application's KV version 2 mount, `charm-<app>-storage`, bound to the egress subnets of its `vault-kv` binding. Bind `vault-kv` to a space from which the unit reaches Vault, and behind NAT set the model's `egress-subnets` to the address Vault sees. Each application relates on its own, including member applications.
+
+Each unit writes the role ID, secret ID, Vault's URL and mount to `/var/lib/microcloud/storage-unlock/config.json`, and Vault's CA to `vault-ca.pem` beside it. Both files are readable by root only. They stay when the relation is removed. Until Vault has sent the credentials, the unit adds `waiting for Vault credentials` to its status.
+
+With `storage-encryption=vault`, each unit encrypts its disks before it joins the cluster. Vault mode needs Ubuntu 26.04. MicroCloud gets each Ceph disk's LUKS2 mapper, `/dev/mapper/crypt-<luks-uuid>`, and the encrypted zpool `local` in place of the local disk:
+
+* The unit stores a random 128-byte key for each disk at `<mount>/<unit>/luks/<luks-uuid>`, with the unit name dashed (`microcloud-0`), before it formats the disk. It never replaces a key.
+* It checks every disk before it erases any: a disk that is mounted, swap, held by anything else or under the root filesystem blocks the unit. Without `storage-wipe`, so does a disk with a signature or with a LUKS header whose key is not in the mount. A header whose key is in the mount is reopened, never reformatted.
+* The unit creates the zpool `local` on its local disk with ZFS native encryption (`aes-256-gcm`), with a random 32-byte key stored at `<mount>/<unit>/zfs/local` first. It uses the LXD snap's ZFS tools for the loaded kernel module, so it installs LXD at `snap-channel-lxd` first. That channel must have the `storage_zfs_encryption` API extension, which lets LXD adopt the pool. Until an LXD release has it, set `snap-channel-lxd` to `latest/edge/eken`, the daily build of lxd-eken's `staging` branch. Its database schema is ahead of `6/stable`, so a unit on it can only refresh to a newer LXD release, never back to `6/stable`. Units of a member application install the LXD channel their orchestrator publishes. An encrypted pool `local` on the disk with its key in the mount is kept, and imported first if a restart before the unit joined left it exported. Any other pool `local` blocks the unit without `storage-wipe`, and is destroyed with it.
+* `microcloud-storage-unlock.service` opens the disks at boot with their keys from Vault, and loads the key of the `local` pool once LXD has imported it. It retries until Vault answers. Nothing waits for it, so a Vault outage never holds up the boot. MicroCeph tries each OSD once when it starts, so the service restarts the OSDs after it opens a disk. LXD mounts the pool once its key is loaded. A unit with closed storage adds `waiting for storage unlock` to its status and starts the service again.
+* MicroCeph must accept an opened LUKS mapper as an OSD, which needs a channel with canonical/microceph#929.
