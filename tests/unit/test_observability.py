@@ -66,7 +66,9 @@ class TestScrapeConfigs:
         ):
             configs = observability.scrape_configs()
 
-        assert [c["job_name"] for c in configs] == ["microcloud-lxd"]
+        job_names = [c["job_name"] for c in configs]
+        assert job_names == ["microcloud-lxd"]
+        assert "microcloud-host-cpu-pool" not in job_names
         lxd_job = configs[0]
         assert lxd_job["scheme"] == "https"
         assert lxd_job["static_configs"][0]["targets"] == [_LXD_METRICS_ADDRESS]

@@ -14,6 +14,7 @@ import hashlib
 import http.client
 import json
 import logging
+import re
 import socket
 import subprocess
 from collections.abc import Mapping
@@ -64,6 +65,99 @@ _SNAPD_SNAPS = Path("/var/lib/snapd/snaps")
 
 class SnapError(Exception):
     """Raised when a snap operation fails."""
+
+
+def set_cpu_set_quota(
+    group: str, snap_name: str, cpu_set: str, *, group_exists: bool = False
+) -> None:
+    """Set a quota group's CPU set, adding ``snap_name`` unless the group already exists."""
+    if not re.fullmatch(r"[a-z][a-z0-9-]*", group) or not re.fullmatch(
+        r"[a-z][a-z0-9-]*", snap_name
+    ):
+        raise SnapError("Invalid snap quota group or snap name")
+
+    cpu_ids = set()
+    for item in cpu_set.split(","):
+        if not re.fullmatch(r"[0-9]+", item):
+            raise SnapError(f"Invalid CPU set: {cpu_set!r}")
+        cpu_id = int(item)
+        if cpu_id in cpu_ids:
+            raise SnapError(f"Invalid CPU set: {cpu_set!r}")
+        cpu_ids.add(cpu_id)
+
+    if not cpu_ids:
+        raise SnapError("CPU set cannot be empty")
+
+    command = ["snap", "set-quota", f"--cpu-set={cpu_set}", group]
+    if not group_exists:
+        command.append(snap_name)
+    _run(command)
+
+
+def quota_groups() -> frozenset[str]:
+    """Return all snapd quota group names."""
+    try:
+        body = _get_json(_SNAPD_SOCKET, "/v2/quotas")
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise SnapError(f"Cannot read snap quota groups: {exc}") from exc
+    groups = body.get("result") if isinstance(body, dict) else None
+    if not isinstance(groups, list):
+        raise SnapError("Cannot read snap quota groups: unexpected response from snapd")
+
+    names = set()
+    for group in groups:
+        name = group.get("group-name") if isinstance(group, dict) else None
+        if not isinstance(name, str) or not name:
+            raise SnapError("Cannot read snap quota groups: invalid group in response")
+        names.add(name)
+    return frozenset(names)
+
+
+def quota_group_matches(group: str, snap_name: str, cpu_set: str) -> bool:
+    """Return whether a quota group still has exactly the expected snap and CPU set."""
+    try:
+        body = _get_json(_SNAPD_SOCKET, "/v2/quotas")
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise SnapError(f"Cannot inspect snap quota group {group}: {exc}") from exc
+    groups = body.get("result") if isinstance(body, dict) else None
+    if not isinstance(groups, list):
+        raise SnapError("Cannot inspect snap quota group: unexpected response from snapd")
+
+    matches = [
+        item for item in groups if isinstance(item, dict) and item.get("group-name") == group
+    ]
+    if not matches:
+        return False
+    if len(matches) != 1:
+        raise SnapError(f"Cannot inspect snap quota group {group}: duplicate group records")
+
+    details = matches[0]
+    constraints = details.get("constraints")
+    snaps = details.get("snaps")
+    subgroups = details.get("subgroups", [])
+    if (
+        not isinstance(constraints, dict)
+        or not isinstance(snaps, list)
+        or not isinstance(subgroups, list)
+    ):
+        raise SnapError(f"Cannot inspect snap quota group {group}: invalid group details")
+    cpu_constraint = constraints.get("cpu-set")
+    if cpu_constraint is None:
+        return False
+    cpus = cpu_constraint.get("cpus") if isinstance(cpu_constraint, dict) else None
+    if (
+        not isinstance(cpus, list)
+        or any(type(cpu) is not int or cpu < 0 for cpu in cpus)
+        or len(set(cpus)) != len(cpus)
+    ):
+        raise SnapError(f"Cannot inspect snap quota group {group}: invalid CPU set")
+    expected = cpu_set.split(",")
+    if not all(re.fullmatch(r"[0-9]+", cpu) for cpu in expected):
+        raise SnapError(f"Invalid CPU set: {cpu_set!r}")
+    expected_cpus = [int(cpu) for cpu in expected]
+    if len(set(expected_cpus)) != len(expected_cpus):
+        raise SnapError(f"Invalid CPU set: {cpu_set!r}")
+    return set(cpus) == set(expected_cpus) and snaps == [snap_name] and not subgroups
 
 
 def _run(cmd: list[str]) -> str:
